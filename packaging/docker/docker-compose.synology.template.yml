@@ -1,0 +1,38 @@
+name: __RH_PROJECT_NAME__
+
+services:
+  db:
+    image: renamehub-postgres:16-alpine
+    environment:
+      POSTGRES_DB: renamehub
+      POSTGRES_USER: renamehub
+      POSTGRES_PASSWORD: "__RH_DB_PASSWORD__"
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U renamehub -d renamehub"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    volumes:
+      - renamehub_pgdata:/var/lib/postgresql/data
+
+  api:
+    image: renamehub-control-plane:0.1.0
+    environment:
+      RH_HTTP_ADDR: 0.0.0.0:8080
+      RH_DATABASE_URL: "postgres://renamehub:__RH_DB_PASSWORD__@db:5432/renamehub?sslmode=disable"
+      RH_WEB_ROOT: /app/web
+      RH_BOOTSTRAP_ADMIN_NAME: "admin"
+      RH_BOOTSTRAP_ADMIN_DISPLAY: "Administrator"
+      RH_BOOTSTRAP_ADMIN_PASSWORD: "__RH_BOOTSTRAP_ADMIN_PASSWORD__"
+      RH_SESSION_TTL_HOURS: "168"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "__RH_API_PORT__:8080"
+    restart: unless-stopped
+
+volumes:
+  renamehub_pgdata:

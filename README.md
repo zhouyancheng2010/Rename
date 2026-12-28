@@ -51,7 +51,7 @@ docs/       需求、架构、验收与参考文档
 
 M0 当前已实现的最小切片：
 
-- C++20 规则引擎：支持 13 类规则——去除前缀、去除后缀、去除首尾空白、查找替换、正则替换、添加前缀、添加后缀、大小写转换、序号编号、日期前缀/后缀、模板命名、父目录命名；支持按原始文件名的通配符包含/排除筛选（`*`、`?`，不区分大小写），不匹配的文件标记为“已过滤”并跳过；规则按流水线顺序执行，可组合使用。
+- C++20 规则引擎：支持 12 类规则——去除前缀、去除后缀、去除首尾空白、查找替换、正则替换、添加前缀、添加后缀、大小写转换、序号编号、日期前缀/后缀、模板命名、父目录命名；支持按原始文件名的通配符包含/排除筛选（`*`、`?`，不区分大小写），不匹配的文件标记为“已过滤”并跳过；规则按流水线顺序执行，可组合使用。
 - 计划器：文件身份快照、绝对路径/文件名校验、目标已存在冲突、重复目标拦截。
 - 执行：C++ 直接重命名、默认不覆盖、逐项状态、SQLite 事务/任务历史、撤销。
 - 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、预览/执行/撤销 API。
@@ -87,6 +87,7 @@ M0 当前已实现的最小切片：
 - `scripts/dev-web.ps1`
 - `scripts/build-cpp.ps1`
 - `scripts/start-desktop.ps1`
+- `scripts/build-docker-bundle.ps1`
 - `scripts/stop-all.ps1`
 
 启动脚本在缺少构建产物时会自动调用一次构建。启动后的默认地址：
@@ -96,6 +97,23 @@ M0 当前已实现的最小切片：
 - Go 控制面：`http://127.0.0.1:18081/`（账号信息在本地生成的 `.env` 中）
 
 `.env` 由启动脚本在首次运行时生成，已被 Git 忽略，不进入仓库、日志或证据。当前开发机镜像源不可直连 Docker Hub 时，可在 `.env` 中设置 `RH_POSTGRES_IMAGE` 等镜像变量。
+
+### Docker/Web 单 tar + Compose（群晖 Container Manager）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-docker-bundle.ps1
+```
+
+产物在 `artifacts/docker-synology/renamehub-docker-<版本>/`：
+
+- `renamehub-images-<版本>.tar`：单 tar 镜像包，含 `renamehub-control-plane:<版本>` 与 `renamehub-postgres:16-alpine`；
+- `docker-compose.yml`：群晖项目面板使用的编排文件，已写入本次随机生成的数据库/管理员口令；
+- `DEPLOY-NOTES.txt`：导入镜像、创建项目、访问地址与登录口令；
+- `SHA256SUMS.txt`：SHA256 校验和。
+
+群晖部署步骤见 [packaging/docker/README.md](packaging/docker/README.md)。M0 阶段的 Docker/Web 形态是 Go 中央控制面（健康检查、登录、会话 API、PostgreSQL、M0 控制台页面）；完整文件重命名工作台由 Windows 本机 Web / Electron 形态提供，中央 Web 的文件执行能力待后续接入 Agent。
+
+已在本机 Docker 上验证镜像导入、Compose 启动、健康检查与管理员登录；并已部署到群晖 DS923+ 的 Container Manager 项目 `renamehub`（访问端口 `18081`，管理员 `admin`，口令见群晖 `/volume1/docker/renamehub/DEPLOY-NOTES.txt`）。
 
 ### 手工构建与验证
 
@@ -117,7 +135,7 @@ node apps\web\scripts\ui-smoke.mjs http://127.0.0.1:18420 D:\ProgramData\RenameH
 # 布局与溢出审计（1600/1366/1120 三档视口）
 node apps\web\scripts\ui-audit.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo
 
-# 规则引擎 API 冒烟（13 类规则、日期/模板、通配符筛选、组合执行、逐项详情、撤销）
+# 规则引擎 API 冒烟（12 类规则、日期/模板、通配符筛选、组合执行、逐项详情、撤销）
 node scripts\rule-smoke.mjs http://127.0.0.1:18420
 
 # 规则构建器浏览器交互测试（查找替换、序号编号）

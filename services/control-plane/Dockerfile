@@ -1,4 +1,5 @@
 ARG GO_IMAGE=golang:1.27.5-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
 FROM ${GO_IMAGE} AS build
 
 WORKDIR /src
@@ -17,7 +18,6 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
     -ldflags="-s -w -X main.version=${VERSION} -X main.buildID=${BUILD_ID}" \
     -o /out/rh-server ./cmd/rh-server
 
-ARG RUNTIME_IMAGE=debian:bookworm-slim
 FROM ${RUNTIME_IMAGE}
 
 WORKDIR /app

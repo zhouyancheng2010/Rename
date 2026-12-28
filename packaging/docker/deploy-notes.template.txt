@@ -1,0 +1,45 @@
+RenameHub Docker/Web M0 部署包
+==============================
+
+版本：__VERSION__
+构建：__BUILD_ID__
+镜像包：__TAR_NAME__
+编排文件：docker-compose.yml
+访问端口：__API_PORT__
+项目名：__PROJECT_NAME__
+
+一、部署前准备
+1. 群晖需为 x86_64 机型，已安装 Container Manager（DSM 7.x）。
+2. 本包为 M0 中央控制面（Go + PostgreSQL）：提供健康检查、登录、会话 API 与 M0 控制台页面。
+   完整的本机文件重命名工作台由 Windows 本机 Web/Electron 形态提供；中央 Web 的文件执行能力将在后续版本接入 Agent。
+3. 将整个文件夹上传到群晖共享文件夹（例如 /volume1/docker/renamehub-docker/）。
+
+二、导入镜像（只需一次）
+1. 打开 Container Manager → 映像 → 导入 → 从文件导入。
+2. 选择 __TAR_NAME__，等待导入完成。
+3. 导入后应看到两个镜像：__API_IMAGE__ 与 __POSTGRES_TARGET__。
+
+三、从项目面板部署
+1. 打开 Container Manager → 项目 → 新增。
+2. 项目名称填写：__PROJECT_NAME__
+3. 路径选择上传后的文件夹（包含 docker-compose.yml）。
+4. 来源选择“使用现有 docker-compose.yml”，选择该文件，完成创建。
+5. 等待 db 与 api 容器启动；api 健康检查通过后即可访问。
+
+四、访问与登录
+地址：http://<群晖IP>:__API_PORT__/
+账号：admin
+口令：__ADMIN_PASSWORD__
+说明：首次启动时由 RH_BOOTSTRAP_ADMIN_PASSWORD 创建管理员；请登录后尽快在正式环境修改口令。
+
+五、常用操作
+- 停止项目：Container Manager → 项目 → 停止（保留数据库卷）。
+- 启动项目：Container Manager → 项目 → 启动。
+- 查看日志：项目 → 容器 → api → 日志。
+- 升级：导入新版本镜像包，修改 docker-compose.yml 中 api 的 image 标签，重新构建项目；数据库卷保留。
+- 数据卷：renamehub_pgdata（PostgreSQL 数据）。卸载项目不会自动删除卷。
+
+六、安全提示
+- 本包口令为随机生成，仅用于本次部署；请勿提交到仓库或公开分享。
+- 生产环境请通过反向代理启用 HTTPS，并限制访问来源。
+- 数据库端口未暴露到宿主机，仅在 Compose 内部网络访问。
