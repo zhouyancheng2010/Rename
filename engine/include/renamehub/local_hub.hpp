@@ -33,6 +33,8 @@ class LocalHub {
                       std::string& code, std::string& message);
   nlohmann::json Jobs(int limit, int& http_status, std::string& code,
                       std::string& message);
+  nlohmann::json Job(const std::string& job_id, int& http_status,
+                     std::string& code, std::string& message);
 
  private:
   bool ParseRequest(const nlohmann::json& request,

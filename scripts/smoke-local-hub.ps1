@@ -74,6 +74,9 @@ $result = [ordered]@{
   preview_ready = 0
   apply_state = $null
   renamed = $false
+  job_detail_items = 0
+  job_detail_old_name = $null
+  job_detail_can_undo = $false
   undo_state = $null
   restored = $false
   passed = $false
@@ -132,6 +135,11 @@ try {
   $result.renamed = (Test-Path -LiteralPath (Join-Path $filesDir "alpha.txt")) -and
     -not (Test-Path -LiteralPath $firstFile)
 
+  $detail = Invoke-Json -Path ("/api/v1/jobs/" + $job.data.id) -Headers $headers
+  $result.job_detail_items = $detail.data.items.Count
+  $result.job_detail_old_name = $detail.data.items[0].old_name
+  $result.job_detail_can_undo = [bool]$detail.data.can_undo
+
   $undo = Invoke-Json -Path ("/api/v1/jobs/" + $job.data.id + "/undo") -Method "POST" -Headers $headers -Body ([Text.Encoding]::UTF8.GetBytes("{}"))
   $result.undo_state = $undo.data.state
   $result.restored = Test-Path -LiteralPath $firstFile
@@ -145,6 +153,9 @@ try {
     ($result.preview_ready -eq 2) -and
     ($result.apply_state -eq "succeeded") -and
     $result.renamed -and
+    ($result.job_detail_items -eq 2) -and
+    ($result.job_detail_old_name -eq "001-alpha.txt") -and
+    $result.job_detail_can_undo -and
     ($result.undo_state -eq "undone") -and
     $result.restored
   if (-not $result.passed) {

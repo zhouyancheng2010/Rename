@@ -349,6 +349,20 @@ int main() {
     SendJson(response, status, result);
   });
 
+  server.Get(R"(/api/v1/jobs/([0-9a-f]+))",
+             [&](const httplib::Request& request, httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               int status = 200;
+               std::string errorCode;
+               std::string errorMessage;
+               const std::string jobId = request.matches[1].str();
+               const json result =
+                   hub.Job(jobId, status, errorCode, errorMessage);
+               SendJson(response, status, result);
+             });
+
   server.Post(R"(/api/v1/jobs/([0-9a-f]+)/undo)",
               [&](const httplib::Request& request, httplib::Response& response) {
                 if (!requireAuth(request, response)) {

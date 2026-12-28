@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <string>
 #include <utility>
 
@@ -11,6 +13,31 @@
 
 namespace rh {
 namespace {
+
+bool DebugApplyEnabled() {
+  static const bool enabled = []() {
+#ifdef _WIN32
+    char* value = nullptr;
+    std::size_t length = 0;
+    const bool present =
+        _dupenv_s(&value, &length, "RH_DEBUG_APPLY") == 0 && value != nullptr;
+    const bool on = present && *value != '\0';
+    std::free(value);
+    return on;
+#else
+    const char* value = std::getenv("RH_DEBUG_APPLY");
+    return value != nullptr && *value != '\0';
+#endif
+  }();
+  return enabled;
+}
+
+void DebugApplyLog(const std::string& message) {
+  if (!DebugApplyEnabled()) {
+    return;
+  }
+  std::cerr << "[apply] " << message << std::endl;
+}
 
 nlohmann::json MakeError(int& http_status, int status,
                          const std::string& error_code,
@@ -210,10 +237,14 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   int undoFailedCount = 0;
   int pendingCount = 0;
   for (const JobItemRecord& item : job.items) {
+    const FsPath sourcePath = Utf8ToPath(item.source);
+    const FsPath targetPath = Utf8ToPath(item.target);
     items.push_back({
         {"index", item.index},
         {"source", item.source},
         {"target", item.target},
+        {"old_name", PathToUtf8(sourcePath.filename())},
+        {"new_name", PathToUtf8(targetPath.filename())},
         {"status", item.status},
         {"code", item.code},
         {"message", item.message},
@@ -336,6 +367,7 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
     if (item.state != PlanState::Ready) {
       continue;
     }
+    DebugApplyLog("start index=" + std::to_string(index) + " source=" + item.source);
     JobItemRecord& record = job.items[index];
     std::string failureCode;
     std::string failureMessage;
@@ -379,9 +411,12 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
     if (!store_.SetItemStatus(job.id, record.index, record.status, record.code,
                               record.message, storeErrorCode,
                               storeErrorMessage)) {
+      DebugApplyLog("set status failed index=" + std::to_string(index) + " code=" + storeErrorCode);
       break;
     }
+    DebugApplyLog("done index=" + std::to_string(index) + " status=" + record.status);
   }
+  DebugApplyLog("loop finished");
 
   if (!storeErrorCode.empty()) {
     std::string ignoredCode;
@@ -497,6 +532,17 @@ nlohmann::json LocalHub::Jobs(int limit, int& http_status, std::string& code,
     });
   }
   return MakeOk(nlohmann::json{{"jobs", std::move(jobs)}});
+}
+
+nlohmann::json LocalHub::Job(const std::string& job_id, int& http_status,
+                             std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(job_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  return MakeOk(JobToJson(job));
 }
 
 }  // namespace rh
