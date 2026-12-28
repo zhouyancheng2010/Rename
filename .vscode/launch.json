@@ -9,6 +9,11 @@
       "webRoot": "${workspaceFolder}/apps/web",
       "sourceMaps": true,
       "userDataDir": "${workspaceFolder}/build/vscode-edge-profile",
+      "runtimeArgs": [
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=msEdgeFirstRunExperience"
+      ],
       "preLaunchTask": "RenameHub: 准备本机 Web 服务（调试）"
     },
     {
@@ -19,6 +24,11 @@
       "webRoot": "${workspaceFolder}/apps/web",
       "sourceMaps": true,
       "userDataDir": "${workspaceFolder}/build/vscode-edge-profile-full",
+      "runtimeArgs": [
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=msEdgeFirstRunExperience"
+      ],
       "preLaunchTask": "RenameHub: 准备全部服务（调试）"
     },
     {
