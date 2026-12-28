@@ -1,0 +1,36 @@
+# Build outputs
+build/
+out/
+dist/
+obj/
+bin/
+node_modules/
+vcpkg_installed/
+
+# Local artifacts and evidence bundles
+artifacts/
+coverage/
+*.log
+*.pdb
+*.tmp
+
+# Secrets and local state
+.env
+.env.*
+*.secret
+.secrets/
+.work/
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+
+# Package-manager caches
+.pnpm-store/
+.nuget/
+.gocache/
