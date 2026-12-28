@@ -1,0 +1,219 @@
+import { ApiError } from "./api";
+import type { PlanItem } from "./api";
+
+const CODE_TEXT: Record<string, string> = {
+  target_exists: "目标名称已存在，默认不会覆盖",
+  duplicate_target: "多个源文件会改成同一个名称",
+  path_not_absolute: "必须使用绝对路径",
+  path_empty: "路径不能为空",
+  not_found: "文件或目录不存在",
+  unsupported_directory: "当前验证版本暂不支持目录改名",
+  unsupported_source: "不支持的源文件类型",
+  invalid_target_name: "目标名称不合法",
+  empty_name: "名称不能为空",
+  reserved_name: "使用了 Windows 保留名称",
+  illegal_character: "名称包含非法字符",
+  trailing_space_or_dot: "名称不能以空格或点结尾",
+  name_too_long: "名称过长",
+  invalid_utf8: "名称编码无效",
+  parent_name_unavailable: "无法取得父目录名，根目录下的文件不适用",
+  invalid_rule: "规则格式无效",
+  invalid_rules: "规则列表无效",
+  unsupported_rule: "不支持的规则类型",
+  invalid_request: "请求内容无效",
+  invalid_json: "JSON 格式无效",
+  source_changed: "文件在预览后发生了变化",
+  source_not_found: "源文件已不存在",
+  access_denied: "没有权限访问该路径",
+  file_in_use: "文件正在被占用",
+  rename_failed: "重命名失败",
+  identity_failed: "无法读取文件身份",
+  source_invalid: "源文件路径无效",
+  invalid_path: "路径无效",
+  no_items: "没有可处理的文件",
+  plan_blocked: "预览存在冲突或错误，不能执行",
+  not_a_directory: "输入的路径不是文件夹",
+  list_failed: "读取目录失败",
+  unauthorized: "本地会话已失效，请刷新页面",
+  invalid_query: "查询参数无效",
+  internal_error: "服务内部发生错误",
+  network_error: "无法连接本机 Hub",
+  job_not_found: "任务不存在",
+  nothing_to_undo: "该任务没有可以撤销的操作",
+  undo_target_missing: "已改名的文件已不存在",
+  undo_target_changed: "文件在改名后又发生了变化",
+  undo_source_exists: "原路径已被其他文件占用",
+  unchanged: "名称不会发生变化",
+  db_error: "本地任务存储异常",
+  random_failed: "无法创建任务编号",
+};
+
+export function describeCode(code: string, fallback?: string): string {
+  if (!code) {
+    return fallback || "操作失败";
+  }
+  return CODE_TEXT[code] ?? fallback ?? code;
+}
+
+export function errorText(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "invalid_target_name" && error.message) {
+      return `目标名称不合法：${describeCode(error.message)}`;
+    }
+    return describeCode(error.code, error.message);
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return "操作失败";
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
+export function formatFileTime(filetime: number): string {
+  if (!Number.isFinite(filetime) || filetime <= 0) {
+    return "—";
+  }
+  const millis = filetime / 10000 - 11644473600000;
+  return formatDate(new Date(millis).toISOString());
+}
+
+export function formatDate(value: string): string {
+  if (!value) {
+    return "—";
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
+  const formatter = new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  return formatter.format(date);
+}
+
+export function shortenId(id: string): string {
+  if (!id) {
+    return "—";
+  }
+  return id.length > 10 ? `${id.slice(0, 8)}…` : id;
+}
+
+export function planStatusLabel(status: PlanItem["status"]): string {
+  switch (status) {
+    case "ready":
+      return "可执行";
+    case "conflict":
+      return "冲突";
+    case "error":
+      return "错误";
+    case "unchanged":
+      return "未变化";
+  }
+}
+
+export function planStatusType(
+  status: PlanItem["status"],
+): "success" | "warning" | "danger" | "info" {
+  switch (status) {
+    case "ready":
+      return "success";
+    case "conflict":
+      return "warning";
+    case "error":
+      return "danger";
+    case "unchanged":
+      return "info";
+  }
+}
+
+export function stateLabel(state: string): string {
+  switch (state) {
+    case "running":
+      return "执行中";
+    case "succeeded":
+      return "执行成功";
+    case "partial":
+      return "部分成功";
+    case "failed":
+      return "执行失败";
+    case "undone":
+      return "已撤销";
+    case "undo_partial":
+      return "撤销部分失败";
+    default:
+      return state || "未知";
+  }
+}
+
+export function stateType(state: string): "success" | "warning" | "danger" | "info" {
+  switch (state) {
+    case "succeeded":
+      return "success";
+    case "partial":
+      return "warning";
+    case "failed":
+    case "undo_partial":
+      return "danger";
+    case "undone":
+    case "running":
+      return "info";
+    default:
+      return "info";
+  }
+}
+
+export function driveRootOf(path: string): string | null {
+  const match = /^([A-Za-z]:)[\\/]?/.exec(path);
+  return match ? `${match[1].toUpperCase()}\\` : null;
+}
+
+export function getParentPath(current: string): string | null {
+  if (!current) {
+    return null;
+  }
+  const trimmed = current.replace(/[\\/]+$/, "");
+  if (/^[A-Za-z]:$/.test(trimmed)) {
+    return null;
+  }
+  if (trimmed.startsWith("\\\\")) {
+    const parts = trimmed
+      .slice(2)
+      .split(/[\\/]/)
+      .filter(Boolean);
+    if (parts.length <= 2) {
+      return null;
+    }
+    parts.pop();
+    return `\\\\${parts.join("\\")}`;
+  }
+  const index = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  if (index < 0) {
+    return null;
+  }
+  if (index === 0) {
+    return trimmed.startsWith("/") ? "/" : null;
+  }
+  const parent = trimmed.slice(0, index);
+  if (/^[A-Za-z]:$/.test(parent)) {
+    return `${parent}\\`;
+  }
+  return parent || null;
+}

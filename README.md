@@ -9,7 +9,7 @@
 |---|---|
 | 阶段 | M0 进行中 |
 | 日期 | 2026-12-28 |
-| 代码 | C++ 引擎/本机 Hub 最小切片已构建并通过测试；Go 控制面、Vue/Electron、五形态打包待做 |
+| 代码 | C++ 引擎/本机 Hub、Go 控制面、Vue 3 + Element Plus 前端已构建并通过测试；Electron 壳、Windows 服务/右键、五形态打包待做 |
 | 验收平台 | 已注册 dev 账号并确认 `RENAME` 项目成员；项目当前无候选、无工单 |
 | 大型目录基准 | `H:` 为本地 NTFS 机械盘，卷容量 927.73 GB，已用约 798.8 GB；仅作只读性能参照 |
 
@@ -49,17 +49,42 @@ scripts/    构建、打包、证据与基准脚本
 docs/       需求、架构、验收与参考文档
 ```
 
-M0 当前已实现 `engine/` 的最小切片：
+M0 当前已实现的最小切片：
 
 - C++20 规则引擎：`strip_prefix`（去前缀正则）和 `parent_name`（父目录命名）。
 - 计划器：文件身份快照、绝对路径/文件名校验、目标已存在冲突、重复目标拦截。
 - 执行：C++ 直接重命名、默认不覆盖、逐项状态、SQLite 事务/任务历史、撤销。
 - 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、预览/执行/撤销 API。
-- 验证：`rh_core_tests` 通过；`scripts/smoke-local-hub.ps1` 完成端到端 HTTP 闭环。
+- Vue 3 + Element Plus 工作台：文件浏览/多选、规则流水线、预览、冲突拦截、执行、撤销、任务记录页。
+- Go 控制面：PostgreSQL、健康检查、登录、`/auth/me`、退出登录；接口测试通过。
+- 验证：C++ CTest、Go 测试、Docker PostgreSQL 接口冒烟和本机 Hub 冒烟均通过。
 
-仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Go 控制面、Vue/Electron 界面、Windows 服务/右键和五种打包尚未完成。
+仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Electron 壳、Windows 服务/右键、五种打包、Go 控制面和本地 Vue 工作台的数据打通尚未完成。
 
-### 本地构建与验证
+### VS Code 一键构建与启动
+
+打开项目后：
+
+- `Ctrl+Shift+B`：运行默认构建任务 **RenameHub: 一键构建全部（前端 + C++ + Go）**。
+- `Ctrl+Shift+P` → `Tasks: Run Task`：
+  - **RenameHub: 一键启动全部（前端 + C++ + Go + PostgreSQL）**：需要 Docker Desktop；启动本机 Vue 工作台、Go 控制面和 Docker PostgreSQL，并打开浏览器。
+  - **RenameHub: 仅启动本机 Web（前端 + C++ 后端）**：不需要 Docker，只启动 Vue 工作台和 C++ Hub。
+  - **RenameHub: 停止全部**：停止本机进程和项目 PostgreSQL 容器。
+
+脚本位置：
+
+- `scripts/build-all.ps1`
+- `scripts/start-all.ps1`
+- `scripts/stop-all.ps1`
+
+启动脚本在缺少构建产物时会自动调用一次构建。启动后的默认地址：
+
+- 本机工作台：`http://127.0.0.1:18420/`
+- Go 控制面：`http://127.0.0.1:18081/`（账号信息在本地生成的 `.env` 中）
+
+`.env` 由启动脚本在首次运行时生成，已被 Git 忽略，不进入仓库、日志或证据。当前开发机镜像源不可直连 Docker Hub 时，可在 `.env` 中设置 `RH_POSTGRES_IMAGE` 等镜像变量。
+
+### 手工构建与验证
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
