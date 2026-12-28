@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -372,4 +373,141 @@ TEST_CASE("numbering gives each batch item a distinct target") {
   CHECK(plan.items[0].new_name == "01-a.pdf");
   CHECK(plan.items[1].state == PlanState::Ready);
   CHECK(plan.items[1].new_name == "02-b.pdf");
+}
+
+TEST_CASE("date and template rules render file metadata") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"metadata";
+  std::filesystem::create_directories(folder);
+  const auto file = WriteFile(folder, L"report.pdf", "x");
+  RuleSet rules;
+  std::string code;
+  std::string message;
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"date","format":"yyyyMMdd","position":"prefix","separator":"-"}])"),
+      rules, code, message));
+  const NameOutcome dated = ApplyRuleSet(file, rules);
+  REQUIRE(dated.ok);
+  CHECK(std::regex_match(dated.new_name,
+                         std::regex(R"(^[0-9]{8}-report\.pdf$)")));
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"template","text":"{name}-{index:3}{ext}"}])"),
+      rules, code, message));
+  const NameOutcome indexed = ApplyRuleSet(file, rules, 4);
+  REQUIRE(indexed.ok);
+  CHECK(indexed.new_name == "report-005.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"template","text":"{parent}-{name}{ext}"}])"),
+      rules, code, message));
+  const NameOutcome parented = ApplyRuleSet(file, rules);
+  REQUIRE(parented.ok);
+  CHECK(parented.new_name == "metadata-report.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"template","text":"{name}-{date:yyyy}{ext}"}])"),
+      rules, code, message));
+  const NameOutcome yearTemplate = ApplyRuleSet(file, rules);
+  REQUIRE(yearTemplate.ok);
+  CHECK(std::regex_match(yearTemplate.new_name,
+                         std::regex(R"(^report-[0-9]{4}\.pdf$)")));
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"template","text":"{name}-{size}{ext}"}])"),
+      rules, code, message));
+  const NameOutcome sized = ApplyRuleSet(file, rules);
+  REQUIRE(sized.ok);
+  CHECK(sized.new_name == "report-1.pdf");
+}
+
+TEST_CASE("template and date definitions are validated") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  const std::vector<std::string> invalid = {
+      R"([{"type":"template"}])",
+      R"([{"type":"template","text":"{unknown}"}])",
+      R"([{"type":"template","text":"{name"}])",
+      R"([{"type":"template","text":"{name:x}"}])",
+      R"([{"type":"template","text":"{index:0}"}])",
+      R"([{"type":"template","text":"{index:99999999999999999999}"}])",
+      R"([{"type":"template","text":"name}"}])",
+      R"([{"type":"date","format":"yyyy{MM}"}])",
+      R"([{"type":"date","position":"middle"}])",
+  };
+  for (const std::string& definition : invalid) {
+    CHECK_FALSE(ParseRuleSet(json::parse(definition), rules, code, message));
+    CHECK(code == "invalid_rules");
+  }
+}
+
+TEST_CASE("filters skip files by include and exclude globs") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"filters";
+  std::filesystem::create_directories(folder);
+  const auto pdf = WriteFile(folder, L"a.pdf");
+  const auto txt = WriteFile(folder, L"b.txt");
+  const auto lock = WriteFile(folder, L"~$a.pdf");
+  const auto upper = WriteFile(folder, L"c.PDF");
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"add_prefix","text":"new-"}])"), rules, code,
+      message));
+  Filters filters;
+  filters.include = {"*.pdf"};
+  filters.exclude = {"~$*"};
+  const Plan plan = BuildPlan(
+      {PathToUtf8(pdf), PathToUtf8(txt), PathToUtf8(lock), PathToUtf8(upper)},
+      rules, filters);
+  REQUIRE(plan.items.size() == 4);
+  CHECK(plan.items[0].state == PlanState::Ready);
+  CHECK(plan.items[1].state == PlanState::Skipped);
+  CHECK(plan.items[1].code == "filtered_out");
+  CHECK(plan.items[2].state == PlanState::Skipped);
+  CHECK(plan.items[3].state == PlanState::Ready);
+  CHECK(plan.summary.ready == 2);
+  CHECK(plan.summary.skipped == 2);
+}
+
+TEST_CASE("local hub applies filters and records skipped items") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"filter-hub";
+  std::filesystem::create_directories(folder);
+  const auto pdf = WriteFile(folder, L"a.pdf");
+  const auto txt = WriteFile(folder, L"b.txt");
+  const auto lock = WriteFile(folder, L"~$a.pdf");
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = {PathToUtf8(pdf), PathToUtf8(txt), PathToUtf8(lock)};
+  request["rules"] = json::parse(R"([{"type":"add_prefix","text":"new-"}])");
+  request["filters"] = json::parse(R"({"include":"*.pdf","exclude":["~$*"]})");
+
+  int status = 200;
+  const json preview = hub.Preview(request, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(preview["data"]["summary"]["ready"] == 1);
+  CHECK(preview["data"]["summary"]["skipped"] == 2);
+
+  const json applied = hub.Apply(request, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(applied["data"]["state"] == "succeeded");
+  CHECK(applied["data"]["summary"]["done"] == 1);
+  CHECK(applied["data"]["summary"]["skipped"] == 2);
+  CHECK(std::filesystem::exists(folder / L"new-a.pdf"));
+  CHECK(std::filesystem::exists(txt));
+  CHECK(std::filesystem::exists(lock));
+
+  const std::string jobId = applied["data"]["id"].get<std::string>();
+  const json undone = hub.Undo(jobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(pdf));
 }

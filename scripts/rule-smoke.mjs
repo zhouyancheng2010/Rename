@@ -174,6 +174,52 @@ try {
   const restored = batch.every((name) => readdirSync(folder).includes(name));
   expect("undo_restored", restored, true);
 
+  const dated = await preview("report_v2.pdf", [
+    { type: "date", format: "yyyyMMdd", position: "prefix", separator: "-" },
+  ]);
+  const dateOk = /^\d{8}-report_v2\.pdf$/.test(dated.new_name);
+  result.checks.date_prefix = { actual: dated.new_name, expected: "yyyyMMdd-report_v2.pdf", ok: dateOk };
+  if (!dateOk) {
+    throw new Error(`date rule produced unexpected name: ${dated.new_name}`);
+  }
+  expect(
+    "template_index",
+    (await preview("note.txt", [{ type: "template", text: "{name}-{index:2}{ext}" }])).new_name,
+    "note-01.txt",
+  );
+  expect(
+    "template_parent",
+    (await preview("note.txt", [{ type: "template", text: "{parent}-{name}{ext}" }])).new_name,
+    `${path.basename(folder)}-note.txt`,
+  );
+
+  const filterPaths = [filePath("note.txt"), filePath("report_v2.pdf"), filePath(" 001-Alpha Report.pdf")];
+  const filterRules = [{ type: "add_prefix", text: "x-" }];
+  const filterRequest = {
+    paths: filterPaths,
+    rules: filterRules,
+    filters: { include: ["*.pdf"], exclude: ["~$*"] },
+  };
+  const filterPreview = await api("/api/v1/preview", {
+    method: "POST",
+    body: JSON.stringify(filterRequest),
+  });
+  expect("filter_preview_ready", filterPreview.summary.ready, 2);
+  expect("filter_preview_skipped", filterPreview.summary.skipped, 1);
+  const filterJob = await api("/api/v1/jobs", {
+    method: "POST",
+    body: JSON.stringify(filterRequest),
+  });
+  expect("filter_job_done", filterJob.summary.done, 2);
+  expect("filter_job_skipped", filterJob.summary.skipped, 1);
+  const filterDetail = await api(`/api/v1/jobs/${filterJob.id}`);
+  expect("filter_detail_skipped", filterDetail.summary.skipped, 1);
+  const skippedItem = filterDetail.items.find((item) => item.old_name === "note.txt");
+  expect("filter_item_status", skippedItem?.status, "skipped");
+  const filterUndo = await api(`/api/v1/jobs/${filterJob.id}/undo`, { method: "POST", body: "{}" });
+  expect("filter_undo_state", filterUndo.state, "undone");
+  expect("filter_undo_restored", readdirSync(folder).includes("note.txt"), true);
+
   result.passed = true;
   console.log("RULE_SMOKE_PASS=yes");
 } catch (error) {

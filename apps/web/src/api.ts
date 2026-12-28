@@ -61,6 +61,8 @@ export type RuleType =
   | "add_suffix"
   | "case"
   | "numbering"
+  | "date"
+  | "template"
   | "parent_name";
 
 export interface ApiRule {
@@ -78,6 +80,12 @@ export interface ApiRule {
   padding?: number;
   separator?: string;
   position?: "prefix" | "suffix";
+  format?: string;
+}
+
+export interface Filters {
+  include?: string[];
+  exclude?: string[];
 }
 
 export interface PlanItem {
@@ -86,7 +94,7 @@ export interface PlanItem {
   target: string;
   old_name: string;
   new_name: string;
-  status: "ready" | "conflict" | "error" | "unchanged";
+  status: "ready" | "conflict" | "error" | "unchanged" | "skipped";
   code: string;
   message: string;
 }
@@ -96,6 +104,7 @@ export interface PlanSummary {
   conflict: number;
   error: number;
   unchanged: number;
+  skipped: number;
 }
 
 export interface PlanResult {
@@ -183,17 +192,29 @@ export function listDirectory(path: string, offset = 0, limit = 200): Promise<Di
   return request<DirectoryPage>(`/fs/list?${query.toString()}`);
 }
 
-export function previewChanges(paths: string[], rules: ApiRule[]): Promise<PlanResult> {
+function requestBody(paths: string[], rules: ApiRule[], filters?: Filters) {
+  const body: { paths: string[]; rules: ApiRule[]; filters?: Filters } = { paths, rules };
+  if (filters && ((filters.include?.length ?? 0) > 0 || (filters.exclude?.length ?? 0) > 0)) {
+    body.filters = filters;
+  }
+  return JSON.stringify(body);
+}
+
+export function previewChanges(
+  paths: string[],
+  rules: ApiRule[],
+  filters?: Filters,
+): Promise<PlanResult> {
   return request<PlanResult>("/preview", {
     method: "POST",
-    body: JSON.stringify({ paths, rules }),
+    body: requestBody(paths, rules, filters),
   });
 }
 
-export function applyChanges(paths: string[], rules: ApiRule[]): Promise<Job> {
+export function applyChanges(paths: string[], rules: ApiRule[], filters?: Filters): Promise<Job> {
   return request<Job>("/jobs", {
     method: "POST",
-    body: JSON.stringify({ paths, rules }),
+    body: requestBody(paths, rules, filters),
   });
 }
 

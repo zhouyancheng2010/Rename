@@ -2,8 +2,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <optional>
 #include <regex>
 #include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "renamehub/filesystem.hpp"
 
@@ -12,9 +21,12 @@ namespace {
 
 constexpr const char* kDefaultStripPattern = "^[0-9]+[-_ ]+";
 constexpr const char* kDefaultStripSuffixPattern = "[-_ ][0-9]+$";
+constexpr const char* kDefaultDateFormat = "yyyyMMdd";
 constexpr std::size_t kMaxRules = 64;
 constexpr std::size_t kMaxPatternLength = 1024;
 constexpr std::size_t kMaxTextLength = 512;
+constexpr std::size_t kMaxTemplateLength = 512;
+constexpr std::size_t kMaxDateFormatLength = 64;
 constexpr int kMaxNumberStart = 999999;
 constexpr int kMaxNumberStep = 10000;
 constexpr int kMaxNumberPadding = 12;
@@ -236,6 +248,230 @@ std::string FormatNumber(int value, int padding) {
   return digits;
 }
 
+std::string TwoDigits(int value) {
+  char buffer[8];
+  std::snprintf(buffer, sizeof(buffer), "%02d", value);
+  return std::string(buffer);
+}
+
+std::string FourDigits(int value) {
+  char buffer[12];
+  std::snprintf(buffer, sizeof(buffer), "%04d", value);
+  return std::string(buffer);
+}
+
+std::string FormatDateTime(const std::tm& time, const std::string& format) {
+  std::string output;
+  output.reserve(format.size() + 8);
+  for (std::size_t index = 0; index < format.size();) {
+    if (format.compare(index, 4, "yyyy") == 0) {
+      output += FourDigits(time.tm_year + 1900);
+      index += 4;
+    } else if (format.compare(index, 2, "yy") == 0) {
+      output += TwoDigits((time.tm_year + 1900) % 100);
+      index += 2;
+    } else if (format.compare(index, 2, "MM") == 0) {
+      output += TwoDigits(time.tm_mon + 1);
+      index += 2;
+    } else if (format.compare(index, 2, "dd") == 0) {
+      output += TwoDigits(time.tm_mday);
+      index += 2;
+    } else if (format.compare(index, 2, "HH") == 0) {
+      output += TwoDigits(time.tm_hour);
+      index += 2;
+    } else if (format.compare(index, 2, "mm") == 0) {
+      output += TwoDigits(time.tm_min);
+      index += 2;
+    } else if (format.compare(index, 2, "ss") == 0) {
+      output += TwoDigits(time.tm_sec);
+      index += 2;
+    } else {
+      output += format[index];
+      ++index;
+    }
+  }
+  return output;
+}
+
+bool ValidateDateFormat(const std::string& format, std::string& message) {
+  if (format.size() > kMaxDateFormatLength) {
+    message = "date format is too long";
+    return false;
+  }
+  if (format.find('{') != std::string::npos ||
+      format.find('}') != std::string::npos) {
+    message = "date format must not contain braces";
+    return false;
+  }
+  return true;
+}
+
+bool GetModifiedLocalTime(const std::filesystem::path& source, std::tm& out) {
+  out = std::tm{};
+#ifdef _WIN32
+  const std::optional<FileIdentity> identity = GetFileIdentity(source);
+  if (!identity.has_value()) {
+    return false;
+  }
+  ULARGE_INTEGER value;
+  value.QuadPart =
+      static_cast<ULONGLONG>(identity->last_write_filetime);
+  FILETIME fileTime;
+  fileTime.dwLowDateTime = value.LowPart;
+  fileTime.dwHighDateTime = value.HighPart;
+  FILETIME localTime;
+  if (!FileTimeToLocalFileTime(&fileTime, &localTime)) {
+    return false;
+  }
+  SYSTEMTIME systemTime;
+  if (!FileTimeToSystemTime(&localTime, &systemTime)) {
+    return false;
+  }
+  out.tm_year = static_cast<int>(systemTime.wYear) - 1900;
+  out.tm_mon = static_cast<int>(systemTime.wMonth) - 1;
+  out.tm_mday = static_cast<int>(systemTime.wDay);
+  out.tm_hour = static_cast<int>(systemTime.wHour);
+  out.tm_min = static_cast<int>(systemTime.wMinute);
+  out.tm_sec = static_cast<int>(systemTime.wSecond);
+  out.tm_isdst = -1;
+  return true;
+#else
+  std::error_code error;
+  const auto fileTime = std::filesystem::last_write_time(source, error);
+  if (error) {
+    return false;
+  }
+  const auto systemTime =
+      std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+          fileTime - std::filesystem::file_time_type::clock::now() +
+          std::chrono::system_clock::now());
+  const std::time_t seconds = std::chrono::system_clock::to_time_t(systemTime);
+  std::tm local{};
+#ifdef _MSC_VER
+  if (localtime_s(&local, &seconds) != 0) {
+    return false;
+  }
+#else
+  if (localtime_r(&seconds, &local) == nullptr) {
+    return false;
+  }
+#endif
+  out = local;
+  return true;
+#endif
+}
+
+struct TemplateToken {
+  bool variable = false;
+  std::string literal;
+  std::string name;
+  std::string argument;
+};
+
+bool IsDigits(const std::string& value) {
+  if (value.empty()) {
+    return false;
+  }
+  for (const char character : value) {
+    if (!IsAsciiDigit(character)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParseTemplate(const std::string& text,
+                   std::vector<TemplateToken>& tokens,
+                   std::string& message) {
+  tokens.clear();
+  std::string literal;
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const char character = text[index];
+    if (character == '{') {
+      if (!literal.empty()) {
+        TemplateToken token;
+        token.literal = literal;
+        tokens.push_back(std::move(token));
+        literal.clear();
+      }
+      const std::size_t close = text.find('}', index + 1);
+      if (close == std::string::npos) {
+        message = "unclosed template variable";
+        return false;
+      }
+      const std::string expression = text.substr(index + 1, close - index - 1);
+      if (expression.empty()) {
+        message = "empty template variable";
+        return false;
+      }
+      const std::size_t colon = expression.find(':');
+      TemplateToken token;
+      token.variable = true;
+      token.name = expression.substr(0, colon);
+      if (colon != std::string::npos) {
+        token.argument = expression.substr(colon + 1);
+      }
+      if (token.name == "name" || token.name == "ext" ||
+          token.name == "parent" || token.name == "size") {
+        if (!token.argument.empty()) {
+          message = "template variable " + token.name +
+                    " does not take an argument";
+          return false;
+        }
+      } else if (token.name == "index") {
+        if (!token.argument.empty()) {
+          if (!IsDigits(token.argument)) {
+            message = "index padding must be a number";
+            return false;
+          }
+          int padding = 0;
+          for (const char digit : token.argument) {
+            padding = padding * 10 + (digit - '0');
+            if (padding > 12) {
+              break;
+            }
+          }
+          if (padding < 1 || padding > 12) {
+            message = "index padding must be between 1 and 12";
+            return false;
+          }
+        }
+      } else if (token.name == "date") {
+        if (!token.argument.empty()) {
+          std::string dateMessage;
+          if (!ValidateDateFormat(token.argument, dateMessage)) {
+            message = dateMessage;
+            return false;
+          }
+        }
+      } else {
+        message = "unknown template variable: {" + expression + "}";
+        return false;
+      }
+      tokens.push_back(std::move(token));
+      index = close + 1;
+    } else if (character == '}') {
+      message = "unexpected '}' in template";
+      return false;
+    } else {
+      literal += character;
+      ++index;
+    }
+  }
+  if (!literal.empty()) {
+    TemplateToken token;
+    token.literal = literal;
+    tokens.push_back(std::move(token));
+  }
+  return true;
+}
+
+bool ValidateTemplate(const std::string& text, std::string& message) {
+  std::vector<TemplateToken> tokens;
+  return ParseTemplate(text, tokens, message);
+}
+
 }  // namespace
 
 bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
@@ -343,6 +579,30 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
         ok = ReadEnumField(item, "position", {"prefix", "suffix"}, "prefix",
                            op.position, field_message);
       }
+    } else if (op.type == "date") {
+      op.format = kDefaultDateFormat;
+      ok = ReadStringField(item, "format", op.format, false,
+                           kMaxDateFormatLength, field_message);
+      if (ok && op.format.empty()) {
+        op.format = kDefaultDateFormat;
+      }
+      if (ok) {
+        ok = ValidateDateFormat(op.format, field_message);
+      }
+      if (ok) {
+        ok = ReadEnumField(item, "position", {"prefix", "suffix"}, "prefix",
+                           op.position, field_message);
+      }
+      if (ok) {
+        ok = ReadStringField(item, "separator", op.separator, false, 16,
+                             field_message);
+      }
+    } else if (op.type == "template") {
+      ok = ReadStringField(item, "text", op.text, true, kMaxTemplateLength,
+                           field_message);
+      if (ok) {
+        ok = ValidateTemplate(op.text, field_message);
+      }
     } else {
       ok = false;
       field_message = "unsupported rule type: " + op.type;
@@ -373,7 +633,7 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
   }
   const std::string oldName = PathToUtf8(filename);
   std::string stem = PathToUtf8(filename.stem());
-  const std::string extension = PathToUtf8(filename.extension());
+  std::string extension = PathToUtf8(filename.extension());
   for (const RuleOp& op : rules.ops) {
     if (op.type == "strip_prefix") {
       const std::string pattern =
@@ -443,6 +703,76 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       } else {
         stem = digits + op.separator + stem;
       }
+    } else if (op.type == "date") {
+      std::tm modified{};
+      if (!GetModifiedLocalTime(source, modified)) {
+        outcome.code = "date_unavailable";
+        outcome.message = "could not read source modified time";
+        return outcome;
+      }
+      const std::string value = FormatDateTime(
+          modified, op.format.empty() ? kDefaultDateFormat : op.format);
+      if (op.position == "suffix") {
+        stem = stem + op.separator + value;
+      } else {
+        stem = value + op.separator + stem;
+      }
+    } else if (op.type == "template") {
+      std::vector<TemplateToken> tokens;
+      std::string templateMessage;
+      if (!ParseTemplate(op.text, tokens, templateMessage)) {
+        outcome.code = "invalid_rule";
+        outcome.message = templateMessage;
+        return outcome;
+      }
+      std::string rendered;
+      rendered.reserve(op.text.size() + 32);
+      for (const TemplateToken& token : tokens) {
+        if (!token.variable) {
+          rendered += token.literal;
+          continue;
+        }
+        if (token.name == "name") {
+          rendered += stem;
+        } else if (token.name == "ext") {
+          rendered += extension;
+        } else if (token.name == "parent") {
+          const std::filesystem::path parent = source.parent_path().filename();
+          if (parent.empty()) {
+            outcome.code = "parent_name_unavailable";
+            outcome.message = "source parent folder has no usable name";
+            return outcome;
+          }
+          rendered += PathToUtf8(parent);
+        } else if (token.name == "index") {
+          int padding = 0;
+          for (const char digit : token.argument) {
+            padding = padding * 10 + (digit - '0');
+          }
+          rendered += FormatNumber(static_cast<int>(item_index + 1), padding);
+        } else if (token.name == "date") {
+          std::tm modified{};
+          if (!GetModifiedLocalTime(source, modified)) {
+            outcome.code = "date_unavailable";
+            outcome.message = "could not read source modified time";
+            return outcome;
+          }
+          rendered += FormatDateTime(
+              modified,
+              token.argument.empty() ? kDefaultDateFormat : token.argument);
+        } else if (token.name == "size") {
+          const std::optional<FileIdentity> identity =
+              GetFileIdentity(source);
+          if (!identity.has_value()) {
+            outcome.code = "metadata_unavailable";
+            outcome.message = "could not read source file metadata";
+            return outcome;
+          }
+          rendered += std::to_string(identity->size);
+        }
+      }
+      stem = rendered;
+      extension.clear();
     } else {
       outcome.code = "unsupported_rule";
       outcome.message = "unsupported rule type: " + op.type;

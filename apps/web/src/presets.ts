@@ -117,6 +117,43 @@ export const RULE_PRESETS: RulePreset[] = [
     },
     accent: "teal",
   },
+  {
+    id: "date-prefix-archive",
+    name: "按修改日期加前缀",
+    tagline: "用文件修改日期生成 yyyyMMdd 前缀，便于按时间归档",
+    description:
+      "适用于病历、报告、扫描件等需要按日期排序的资料。日期取自文件修改时间，使用本机时区；可自定义日期格式与分隔符。",
+    scenario: "归档 / 按日期排序",
+    tags: ["日期", "前缀", "元数据"],
+    rules: [
+      { type: "date", format: "yyyyMMdd", position: "prefix", separator: "-" },
+    ],
+    example: {
+      before: "临床路径说明.pdf",
+      after: "20261228-临床路径说明.pdf",
+    },
+    accent: "amber",
+  },
+  {
+    id: "template-project-file",
+    name: "模板组合命名",
+    tagline: "用父目录、原名称、序号与扩展名组合出规范文件名",
+    description:
+      "适用于项目归档中的多份资料。模板直接生成完整文件名，可用 {name}、{ext}、{parent}、{index}、{date}、{size} 等字段自由组合。",
+    scenario: "项目归档 / 规范命名",
+    tags: ["模板", "字段", "序号"],
+    rules: [
+      {
+        type: "template",
+        text: "{parent}-{name}-{index:2}{ext}",
+      },
+    ],
+    example: {
+      before: "设备清单.xlsx",
+      after: "外科项目-设备清单-01.xlsx",
+    },
+    accent: "violet",
+  },
 ];
 
 export function findPreset(id: string): RulePreset | undefined {

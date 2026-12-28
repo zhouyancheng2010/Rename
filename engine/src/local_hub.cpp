@@ -66,6 +66,71 @@ FileIdentity IdentityFrom(const JobItemRecord& item) {
   return identity;
 }
 
+std::string TrimWhitespace(const std::string& value) {
+  std::size_t begin = 0;
+  std::size_t end = value.size();
+  while (begin < end && (value[begin] == ' ' || value[begin] == '\t' ||
+                         value[begin] == '\r' || value[begin] == '\n')) {
+    ++begin;
+  }
+  while (end > begin && (value[end - 1] == ' ' || value[end - 1] == '\t' ||
+                         value[end - 1] == '\r' || value[end - 1] == '\n')) {
+    --end;
+  }
+  return value.substr(begin, end - begin);
+}
+
+void AppendPatterns(const std::string& value, std::vector<std::string>& out) {
+  std::size_t start = 0;
+  for (std::size_t index = 0; index <= value.size(); ++index) {
+    const bool separator =
+        index == value.size() || value[index] == ';' || value[index] == ',' ||
+        value[index] == '\n' || value[index] == '\r';
+    if (!separator) {
+      continue;
+    }
+    const std::string pattern = TrimWhitespace(value.substr(start, index - start));
+    if (!pattern.empty()) {
+      out.push_back(pattern);
+    }
+    start = index + 1;
+  }
+}
+
+bool ReadPatternList(const nlohmann::json& filters, const char* key,
+                     std::vector<std::string>& out, std::string& message) {
+  out.clear();
+  if (!filters.contains(key) || filters[key].is_null()) {
+    return true;
+  }
+  const auto& value = filters[key];
+  if (value.is_string()) {
+    AppendPatterns(value.get<std::string>(), out);
+  } else if (value.is_array()) {
+    for (const auto& entry : value) {
+      if (!entry.is_string()) {
+        message = std::string(key) + " patterns must be strings";
+        return false;
+      }
+      AppendPatterns(entry.get<std::string>(), out);
+    }
+  } else {
+    message = std::string(key) + " must be a string or an array of strings";
+    return false;
+  }
+  if (out.size() > 64) {
+    message = std::string(key) + " has too many patterns";
+    return false;
+  }
+  for (const std::string& pattern : out) {
+    if (pattern.size() > 256) {
+      message = std::string(key) + " pattern is too long";
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 LocalHub::LocalHub(std::string data_dir)
@@ -161,9 +226,10 @@ nlohmann::json LocalHub::ListDir(const std::string& path, int offset,
 
 bool LocalHub::ParseRequest(const nlohmann::json& request,
                             std::vector<std::string>& paths, RuleSet& rules,
-                            std::string& raw_rules, std::string& code,
-                            std::string& message) const {
+                            Filters& filters, std::string& raw_rules,
+                            std::string& code, std::string& message) const {
   paths.clear();
+  filters = Filters{};
   raw_rules.clear();
   if (!request.is_object()) {
     code = "invalid_request";
@@ -197,6 +263,23 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
   if (!ParseRuleSet(rulesJson, rules, code, message)) {
     return false;
   }
+  if (request.contains("filters") && !request["filters"].is_null()) {
+    if (!request["filters"].is_object()) {
+      code = "invalid_filters";
+      message = "filters must be an object";
+      return false;
+    }
+    const auto& filtersJson = request["filters"];
+    std::string filtersMessage;
+    if (!ReadPatternList(filtersJson, "include", filters.include,
+                         filtersMessage) ||
+        !ReadPatternList(filtersJson, "exclude", filters.exclude,
+                         filtersMessage)) {
+      code = "invalid_filters";
+      message = filtersMessage;
+      return false;
+    }
+  }
   raw_rules = rulesJson.dump();
   return true;
 }
@@ -222,6 +305,7 @@ nlohmann::json LocalHub::PlanToJson(const Plan& plan) const {
           {"conflict", plan.summary.conflict},
           {"error", plan.summary.error},
           {"unchanged", plan.summary.unchanged},
+          {"skipped", plan.summary.skipped},
       }},
   };
   return data;
@@ -236,6 +320,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   int undoneCount = 0;
   int undoFailedCount = 0;
   int pendingCount = 0;
+  int skippedCount = 0;
   for (const JobItemRecord& item : job.items) {
     const FsPath sourcePath = Utf8ToPath(item.source);
     const FsPath targetPath = Utf8ToPath(item.target);
@@ -264,6 +349,8 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
       ++undoFailedCount;
     } else if (item.status == "pending") {
       ++pendingCount;
+    } else if (item.status == "skipped") {
+      ++skippedCount;
     }
   }
   nlohmann::json rules = nlohmann::json::array();
@@ -285,6 +372,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
           {"undone", undoneCount},
           {"undo_failed", undoFailedCount},
           {"pending", pendingCount},
+          {"skipped", skippedCount},
       }},
   };
 }
@@ -294,11 +382,12 @@ nlohmann::json LocalHub::Preview(const nlohmann::json& request,
                                  std::string& message) {
   std::vector<std::string> paths;
   RuleSet rules;
+  Filters filters;
   std::string rawRules;
-  if (!ParseRequest(request, paths, rules, rawRules, code, message)) {
+  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message)) {
     return MakeError(http_status, 422, code, message);
   }
-  const Plan plan = BuildPlan(paths, rules);
+  const Plan plan = BuildPlan(paths, rules, filters);
   return MakeOk(PlanToJson(plan));
 }
 
@@ -307,15 +396,16 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
                                std::string& message) {
   std::vector<std::string> paths;
   RuleSet rules;
+  Filters filters;
   std::string rawRules;
-  if (!ParseRequest(request, paths, rules, rawRules, code, message)) {
+  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message)) {
     return MakeError(http_status, 422, code, message);
   }
   if (paths.empty()) {
     return MakeError(http_status, 422, "no_items", "no paths were provided");
   }
   std::lock_guard<std::mutex> lock(job_mutex_);
-  const Plan plan = BuildPlan(paths, rules);
+  const Plan plan = BuildPlan(paths, rules, filters);
   if (plan.summary.conflict > 0 || plan.summary.error > 0) {
     return MakeError(http_status, 409, "plan_blocked",
                      "preview contains conflicts or errors", PlanToJson(plan));
@@ -341,6 +431,10 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
       record.status = "unchanged";
       record.code = "unchanged";
       record.message = "name would not change";
+    } else if (item.state == PlanState::Skipped) {
+      record.status = "skipped";
+      record.code = "filtered_out";
+      record.message = "file did not match the include/exclude filters";
     } else {
       record.status = "pending";
     }

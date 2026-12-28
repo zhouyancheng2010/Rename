@@ -83,6 +83,8 @@ function itemStatusLabel(status: string): string {
       return "撤销失败";
     case "pending":
       return "待处理";
+    case "skipped":
+      return "已过滤";
     default:
       return status || "未知";
   }
@@ -101,6 +103,8 @@ function itemStatusType(status: string): "success" | "warning" | "danger" | "inf
       return "accent";
     case "pending":
       return "warning";
+    case "skipped":
+      return "info";
     default:
       return "info";
   }
@@ -389,6 +393,10 @@ onMounted(async () => {
             <span class="detail-stat-value">{{ detail.summary.undo_failed ?? 0 }}</span>
             <span class="detail-stat-label">撤销失败</span>
           </div>
+          <div class="detail-stat">
+            <span class="detail-stat-value">{{ detail.summary.skipped ?? 0 }}</span>
+            <span class="detail-stat-label">已过滤</span>
+          </div>
         </div>
 
         <div class="detail-section">
@@ -604,7 +612,7 @@ onMounted(async () => {
 
 .detail-stats {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 18px;
 }

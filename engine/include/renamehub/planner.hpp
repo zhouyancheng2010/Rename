@@ -14,6 +14,7 @@ enum class PlanState {
   Conflict,
   Error,
   Unchanged,
+  Skipped,
 };
 
 const char* PlanStateName(PlanState state);
@@ -36,6 +37,7 @@ struct PlanSummary {
   std::size_t conflict = 0;
   std::size_t error = 0;
   std::size_t unchanged = 0;
+  std::size_t skipped = 0;
 };
 
 struct Plan {
@@ -43,6 +45,12 @@ struct Plan {
   PlanSummary summary;
 };
 
-Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules);
+struct Filters {
+  std::vector<std::string> include;
+  std::vector<std::string> exclude;
+};
+
+Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
+               const Filters& filters = {});
 
 }  // namespace rh

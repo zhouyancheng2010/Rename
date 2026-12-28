@@ -19,6 +19,11 @@ const CODE_TEXT: Record<string, string> = {
   parent_name_unavailable: "无法取得父目录名，根目录下的文件不适用",
   invalid_rule: "规则格式无效",
   invalid_rules: "规则列表无效",
+  invalid_filters: "文件筛选条件无效",
+  invalid_template: "模板格式无效",
+  date_unavailable: "无法读取文件修改时间",
+  metadata_unavailable: "无法读取文件元数据",
+  filtered_out: "未匹配文件筛选条件，已跳过",
   unsupported_rule: "不支持的规则类型",
   invalid_request: "请求内容无效",
   invalid_json: "JSON 格式无效",
@@ -62,6 +67,9 @@ export function errorText(error: unknown): string {
     }
     if ((error.code === "invalid_rules" || error.code === "invalid_rule") && error.message) {
       return `规则无效：${error.message}`;
+    }
+    if (error.code === "invalid_filters" && error.message) {
+      return `文件筛选无效：${error.message}`;
     }
     return describeCode(error.code, error.message);
   }
@@ -129,6 +137,8 @@ export function planStatusLabel(status: PlanItem["status"]): string {
       return "错误";
     case "unchanged":
       return "未变化";
+    case "skipped":
+      return "已过滤";
   }
 }
 
@@ -143,6 +153,8 @@ export function planStatusType(
     case "error":
       return "danger";
     case "unchanged":
+      return "info";
+    case "skipped":
       return "info";
   }
 }

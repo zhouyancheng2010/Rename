@@ -71,6 +71,45 @@ try {
     fullPage: false,
   });
 
+  await chooseRuleType("模板命名");
+  const templateInput = page.locator(".rule-card textarea");
+  await templateInput.waitFor({ timeout: 10000 });
+  await templateInput.fill("{name}-{index:2}{ext}");
+  await page.getByRole("button", { name: "预览改名" }).click();
+  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
+  const templateFirst = await page.locator(".preview-table .el-table__row").first().innerText();
+  console.log(`TEMPLATE_PREVIEW_FIRST=${templateFirst.replace(/\s+/g, " ")}`);
+  if (!templateFirst.includes("-01.pdf")) {
+    throw new Error("template preview did not apply");
+  }
+
+  await chooseRuleType("日期前缀/后缀");
+  await page.locator(".date-grid").waitFor({ timeout: 10000 });
+  await page.getByRole("button", { name: "预览改名" }).click();
+  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
+  const dateFirst = await page.locator(".preview-table .el-table__row").first().innerText();
+  console.log(`DATE_PREVIEW_FIRST=${dateFirst.replace(/\s+/g, " ")}`);
+  if (!/\d{8}-/.test(dateFirst)) {
+    throw new Error("date preview did not apply");
+  }
+
+  const filterInputs = page.locator(".filter-box .filter-row .el-input__inner");
+  await filterInputs.nth(0).fill("*.pdf");
+  await filterInputs.nth(1).fill("~$*");
+  await page.getByRole("button", { name: "预览改名" }).click();
+  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
+  const skippedCount = (
+    await page.locator(".preview-tile.is-skipped .tile-value").innerText()
+  ).trim();
+  console.log(`FILTER_SKIPPED=${skippedCount}`);
+  if (skippedCount !== "3") {
+    throw new Error(`filter skipped count expected 3, got ${skippedCount}`);
+  }
+  await page.screenshot({
+    path: path.resolve(outputDir, "workbench-date-filter.png"),
+    fullPage: false,
+  });
+
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) console.log(error);
   if (errors.length > 0) throw new Error("Renderer reported errors.");

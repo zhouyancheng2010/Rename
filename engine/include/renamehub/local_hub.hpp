@@ -39,8 +39,8 @@ class LocalHub {
  private:
   bool ParseRequest(const nlohmann::json& request,
                     std::vector<std::string>& paths, RuleSet& rules,
-                    std::string& raw_rules, std::string& code,
-                    std::string& message) const;
+                    Filters& filters, std::string& raw_rules,
+                    std::string& code, std::string& message) const;
   nlohmann::json PlanToJson(const Plan& plan) const;
   nlohmann::json JobToJson(const JobRecord& job) const;
 

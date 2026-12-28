@@ -1,10 +1,115 @@
 #include "renamehub/planner.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace rh {
+namespace {
+
+std::vector<std::uint32_t> DecodeUtf8(const std::string& text) {
+  std::vector<std::uint32_t> result;
+  result.reserve(text.size());
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    std::uint32_t value = lead;
+    std::size_t length = 1;
+    if ((lead & 0xE0) == 0xC0) {
+      value = lead & 0x1F;
+      length = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+      value = lead & 0x0F;
+      length = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+      value = lead & 0x07;
+      length = 4;
+    }
+    if (index + length > text.size()) {
+      length = 1;
+      value = lead;
+    } else {
+      for (std::size_t offset = 1; offset < length; ++offset) {
+        const unsigned char continuation =
+            static_cast<unsigned char>(text[index + offset]);
+        if ((continuation & 0xC0) != 0x80) {
+          length = 1;
+          value = lead;
+          break;
+        }
+        value = (value << 6) | (continuation & 0x3F);
+      }
+    }
+    result.push_back(value);
+    index += length;
+  }
+  return result;
+}
+
+std::uint32_t FoldAscii(std::uint32_t value) {
+  if (value >= 'A' && value <= 'Z') {
+    return value - 'A' + 'a';
+  }
+  return value;
+}
+
+bool GlobMatch(const std::string& pattern, const std::string& text) {
+  const std::vector<std::uint32_t> patternChars = DecodeUtf8(pattern);
+  const std::vector<std::uint32_t> textChars = DecodeUtf8(text);
+  std::size_t patternIndex = 0;
+  std::size_t textIndex = 0;
+  std::size_t starIndex = std::string::npos;
+  std::size_t starTextIndex = 0;
+  while (textIndex < textChars.size()) {
+    if (patternIndex < patternChars.size() &&
+        (patternChars[patternIndex] == '?' ||
+         FoldAscii(patternChars[patternIndex]) ==
+             FoldAscii(textChars[textIndex]))) {
+      ++patternIndex;
+      ++textIndex;
+    } else if (patternIndex < patternChars.size() &&
+               patternChars[patternIndex] == '*') {
+      starIndex = patternIndex++;
+      starTextIndex = textIndex;
+    } else if (starIndex != std::string::npos) {
+      patternIndex = starIndex + 1;
+      textIndex = ++starTextIndex;
+    } else {
+      return false;
+    }
+  }
+  while (patternIndex < patternChars.size() &&
+         patternChars[patternIndex] == '*') {
+    ++patternIndex;
+  }
+  return patternIndex == patternChars.size();
+}
+
+bool MatchesFilters(const std::string& name, const Filters& filters) {
+  if (!filters.include.empty()) {
+    bool included = false;
+    for (const std::string& pattern : filters.include) {
+      if (GlobMatch(pattern, name)) {
+        included = true;
+        break;
+      }
+    }
+    if (!included) {
+      return false;
+    }
+  }
+  for (const std::string& pattern : filters.exclude) {
+    if (GlobMatch(pattern, name)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 const char* PlanStateName(PlanState state) {
   switch (state) {
@@ -16,11 +121,14 @@ const char* PlanStateName(PlanState state) {
       return "error";
     case PlanState::Unchanged:
       return "unchanged";
+    case PlanState::Skipped:
+      return "skipped";
   }
   return "error";
 }
 
-Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules) {
+Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
+               const Filters& filters) {
   Plan plan;
   plan.items.reserve(sources.size());
   for (std::size_t index = 0; index < sources.size(); ++index) {
@@ -74,6 +182,15 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules) {
     item.identity = *identity;
     item.has_identity = true;
     item.old_name = PathToUtf8(sourcePath.filename());
+
+    if (!MatchesFilters(item.old_name, filters)) {
+      item.state = PlanState::Skipped;
+      item.code = "filtered_out";
+      item.message = "file did not match the include/exclude filters";
+      item.new_name = item.old_name;
+      plan.items.push_back(std::move(item));
+      continue;
+    }
 
     const NameOutcome outcome = ApplyRuleSet(sourcePath, rules, index);
     if (!outcome.ok) {
@@ -151,6 +268,9 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules) {
         break;
       case PlanState::Unchanged:
         ++plan.summary.unchanged;
+        break;
+      case PlanState::Skipped:
+        ++plan.summary.skipped;
         break;
     }
   }

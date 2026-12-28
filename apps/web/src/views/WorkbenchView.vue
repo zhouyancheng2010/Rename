@@ -28,6 +28,7 @@ import {
   undoJob,
   type DirectoryEntry,
   type DriveInfo,
+  type Filters,
   type Job,
   type PlanResult,
   type RuleType,
@@ -79,6 +80,8 @@ const loadingMore = ref(false);
 const selectedPaths = ref<string[]>([]);
 const rules = ref<RuleItem[]>([createRule("strip_prefix")]);
 const presetSelection = ref("");
+const filterInclude = ref("");
+const filterExclude = ref("");
 const ruleTypeMenu = computed(() =>
   RULE_TYPE_GROUPS.flatMap((group, groupIndex) =>
     group.options.map((option, optionIndex) => ({
@@ -87,6 +90,33 @@ const ruleTypeMenu = computed(() =>
     })),
   ),
 );
+
+const TEMPLATE_HINTS = [
+  { token: "{name}", desc: "原文件名主体" },
+  { token: "{ext}", desc: "扩展名（含点）" },
+  { token: "{parent}", desc: "父文件夹名" },
+  { token: "{index}", desc: "序号（从 1 开始）" },
+  { token: "{index:3}", desc: "补零到 3 位的序号" },
+  { token: "{date}", desc: "修改日期 yyyyMMdd" },
+  { token: "{date:yyyy-MM-dd}", desc: "自定义日期格式" },
+  { token: "{size}", desc: "文件字节数" },
+];
+
+function splitPatterns(value: string): string[] {
+  return value
+    .split(/[;,\r\n]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function filtersToApi(): Filters | undefined {
+  const include = splitPatterns(filterInclude.value);
+  const exclude = splitPatterns(filterExclude.value);
+  if (include.length === 0 && exclude.length === 0) {
+    return undefined;
+  }
+  return { include, exclude };
+}
 
 const previewResult = ref<PlanResult | null>(null);
 const previewLoading = ref(false);
@@ -407,7 +437,7 @@ async function previewChangesClicked() {
   const sequence = ++previewSequence;
   previewLoading.value = true;
   try {
-    const result = await previewChanges(selectedPaths.value, rulesToApi());
+    const result = await previewChanges(selectedPaths.value, rulesToApi(), filtersToApi());
     if (sequence !== previewSequence) {
       return;
     }
@@ -434,7 +464,7 @@ async function executeChanges() {
   const apiRules = rulesToApi();
   applying.value = true;
   try {
-    const job = await applyChanges(paths, apiRules);
+    const job = await applyChanges(paths, apiRules, filtersToApi());
     lastJob.value = job;
     if (job.state === "succeeded") {
       ElMessage.success(
@@ -495,6 +525,10 @@ watch(
 );
 
 watch(selectedPaths, () => {
+  invalidatePreview();
+});
+
+watch([filterInclude, filterExclude], () => {
   invalidatePreview();
 });
 
@@ -917,6 +951,50 @@ onMounted(async () => {
                   </div>
                 </template>
 
+                <template v-else-if="rule.type === 'date'">
+                  <div class="date-grid">
+                    <label class="number-field">
+                      <span>日期格式</span>
+                      <el-input v-model="rule.format" class="pattern-input mono" placeholder="yyyyMMdd" />
+                    </label>
+                    <label class="number-field">
+                      <span>分隔符</span>
+                      <el-input v-model="rule.separator" maxlength="16" />
+                    </label>
+                    <label class="number-field">
+                      <span>位置</span>
+                      <el-select v-model="rule.position">
+                        <el-option label="放在名称开头" value="prefix" />
+                        <el-option label="放在名称末尾" value="suffix" />
+                      </el-select>
+                    </label>
+                  </div>
+                </template>
+
+                <template v-else-if="rule.type === 'template'">
+                  <el-input
+                    v-model="rule.text"
+                    type="textarea"
+                    :rows="2"
+                    resize="none"
+                    class="pattern-input mono"
+                    spellcheck="false"
+                    placeholder="例如 {name}-{date:yyyyMMdd}{ext}"
+                  />
+                  <div class="template-vars">
+                    <button
+                      v-for="item in TEMPLATE_HINTS"
+                      :key="item.token"
+                      type="button"
+                      class="template-var"
+                      :title="item.desc"
+                      @click="rule.text = rule.text + item.token"
+                    >
+                      {{ item.token }}
+                    </button>
+                  </div>
+                </template>
+
                 <div v-else class="rule-note">
                   <el-icon><Document /></el-icon>
                   保留扩展名，将文件名替换为所在文件夹的名称；适合项目归档、受控图纸等资料。
@@ -925,6 +1003,29 @@ onMounted(async () => {
                   {{ ruleTypeHint(rule.type) }}
                 </p>
               </div>
+            </div>
+          </div>
+
+          <div class="filter-box">
+            <div class="filter-box-head">
+              <span class="filter-box-title">文件筛选（可选）</span>
+              <span class="filter-box-hint">按原始文件名匹配，不匹配的文件会被跳过；多个模式用 ; 分隔</span>
+            </div>
+            <div class="filter-row">
+              <el-input
+                v-model="filterInclude"
+                placeholder="包含，例如 *.pdf;*.docx"
+                clearable
+              >
+                <template #prefix><span class="pattern-prefix">包含</span></template>
+              </el-input>
+              <el-input
+                v-model="filterExclude"
+                placeholder="排除，例如 ~$*;*.tmp"
+                clearable
+              >
+                <template #prefix><span class="pattern-prefix">排除</span></template>
+              </el-input>
             </div>
           </div>
 
@@ -982,6 +1083,7 @@ onMounted(async () => {
               <span>
                 成功 {{ lastJob.summary.done ?? 0 }} 项
                 <template v-if="lastJob.summary.unchanged"> · 未变化 {{ lastJob.summary.unchanged }} 项</template>
+                <template v-if="lastJob.summary.skipped"> · 已过滤 {{ lastJob.summary.skipped }} 项</template>
                 <template v-if="lastJob.summary.failed"> · 失败 {{ lastJob.summary.failed }} 项</template>
                 <template v-if="lastJob.summary.undone"> · 已撤销 {{ lastJob.summary.undone }} 项</template>
               </span>
@@ -1019,6 +1121,10 @@ onMounted(async () => {
               <div class="preview-tile is-error">
                 <span class="tile-value">{{ previewResult.summary.error }}</span>
                 <span class="tile-label">错误</span>
+              </div>
+              <div class="preview-tile is-skipped">
+                <span class="tile-value">{{ previewResult.summary.skipped }}</span>
+                <span class="tile-label">已过滤</span>
               </div>
             </div>
 
@@ -1589,6 +1695,75 @@ onMounted(async () => {
   grid-column: 1 / -1;
 }
 
+.date-grid {
+  display: grid;
+  grid-template-columns: 1.1fr 0.7fr 1fr;
+  gap: 8px;
+}
+
+.template-vars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.template-var {
+  height: 22px;
+  padding: 0 6px;
+  color: var(--rh-accent-strong);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 10px;
+  cursor: pointer;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 6px;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.template-var:hover {
+  background: var(--rh-blue-soft);
+  border-color: var(--rh-accent);
+}
+
+.filter-box {
+  padding: 11px 12px;
+  margin-bottom: 12px;
+  background: var(--rh-surface-2);
+  border: 1px dashed var(--rh-border);
+  border-radius: 11px;
+}
+
+.filter-box-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.filter-box-title {
+  color: var(--rh-ink-2);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.filter-box-hint {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.filter-row {
+  display: flex;
+  gap: 8px;
+}
+
+.filter-row > * {
+  flex: 1;
+  min-width: 0;
+}
+
 .rule-hint {
   margin: 7px 2px 0;
   color: var(--rh-faint);
@@ -1713,7 +1888,7 @@ onMounted(async () => {
 
 .preview-summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 12px;
 }
@@ -1766,6 +1941,15 @@ onMounted(async () => {
 
 .preview-tile.is-error .tile-value {
   color: var(--rh-danger-ink);
+}
+
+.preview-tile.is-skipped {
+  background: var(--rh-surface-2);
+  border-color: var(--rh-border-soft);
+}
+
+.preview-tile.is-skipped .tile-value {
+  color: var(--rh-muted);
 }
 
 .preview-alert {

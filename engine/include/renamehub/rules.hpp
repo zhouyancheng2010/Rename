@@ -19,6 +19,7 @@ struct RuleOp {
   bool case_sensitive = true;
   std::string mode;
   std::string text;
+  std::string format;
   int start = 1;
   int step = 1;
   int padding = 0;

@@ -16,6 +16,7 @@ export interface RuleItem {
   padding: number;
   separator: string;
   position: "prefix" | "suffix";
+  format: string;
 }
 
 export interface RuleTypeOption {
@@ -100,6 +101,21 @@ export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
       },
     ],
   },
+  {
+    label: "日期与模板",
+    options: [
+      {
+        value: "date",
+        label: "日期前缀/后缀",
+        hint: "使用文件修改日期生成日期文本，可放在名称开头或末尾。",
+      },
+      {
+        value: "template",
+        label: "模板命名",
+        hint: "用 {name}、{ext}、{parent}、{index}、{date}、{size} 组合出完整文件名。",
+      },
+    ],
+  },
 ];
 
 const RULE_LABELS: Record<RuleType, string> = {
@@ -112,6 +128,8 @@ const RULE_LABELS: Record<RuleType, string> = {
   add_suffix: "添加后缀",
   case: "大小写转换",
   numbering: "序号编号",
+  date: "日期前缀/后缀",
+  template: "模板命名",
   parent_name: "使用父目录名",
 };
 
@@ -150,6 +168,7 @@ const BASE_RULE: Omit<RuleItem, "id" | "type"> = {
   padding: 3,
   separator: "-",
   position: "prefix",
+  format: "yyyyMMdd",
 };
 
 export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): RuleItem {
@@ -174,6 +193,14 @@ export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): R
       rule.separator = "-";
       rule.position = "prefix";
       break;
+    case "date":
+      rule.format = "yyyyMMdd";
+      rule.position = "prefix";
+      rule.separator = "-";
+      break;
+    case "template":
+      rule.text = "{name}-{date:yyyyMMdd}{ext}";
+      break;
     default:
       break;
   }
@@ -195,6 +222,7 @@ export function createRuleFromApi(api: ApiRule): RuleItem {
   if (api.padding !== undefined) overrides.padding = api.padding;
   if (api.separator !== undefined) overrides.separator = api.separator;
   if (api.position !== undefined) overrides.position = api.position;
+  if (api.format !== undefined) overrides.format = api.format;
   return createRule(api.type, overrides);
 }
 
@@ -230,6 +258,15 @@ export function ruleToApi(rule: RuleItem): ApiRule {
         separator: rule.separator,
         position: rule.position,
       };
+    case "date":
+      return {
+        type: rule.type,
+        format: rule.format,
+        position: rule.position,
+        separator: rule.separator,
+      };
+    case "template":
+      return { type: rule.type, text: rule.text };
   }
 }
 
@@ -274,9 +311,48 @@ export function validateRule(rule: RuleItem): string | null {
         return "补零位数必须在 0 到 12 之间";
       }
       return null;
+    case "date":
+      if (!rule.format) {
+        return "请输入日期格式";
+      }
+      if (/[{}]/.test(rule.format)) {
+        return "日期格式不能包含花括号";
+      }
+      return null;
+    case "template":
+      if (!rule.text) {
+        return "请输入模板内容";
+      }
+      return validateTemplateText(rule.text);
     default:
       return null;
   }
+}
+
+const TEMPLATE_VARIABLES = new Set(["name", "ext", "parent", "index", "date", "size"]);
+
+function validateTemplateText(text: string): string | null {
+  let index = 0;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === "{") {
+      const close = text.indexOf("}", index + 1);
+      if (close < 0) {
+        return "模板变量未闭合";
+      }
+      const expression = text.slice(index + 1, close);
+      const name = expression.split(":")[0];
+      if (!TEMPLATE_VARIABLES.has(name)) {
+        return `不支持的模板变量：{${expression}}`;
+      }
+      index = close + 1;
+    } else if (character === "}") {
+      return "模板中存在多余的 }";
+    } else {
+      index += 1;
+    }
+  }
+  return null;
 }
 
 export interface RuleParameter {
@@ -330,6 +406,14 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
         { label: "分隔符", value: rule.separator ?? "-", code: true },
         { value: rule.position === "suffix" ? "放在末尾" : "放在开头" },
       ];
+    case "date":
+      return [
+        { label: "格式", value: rule.format ?? "yyyyMMdd", code: true },
+        { label: "分隔符", value: rule.separator ?? "-", code: true },
+        { value: rule.position === "suffix" ? "放在末尾" : "放在开头" },
+      ];
+    case "template":
+      return [{ label: "模板", value: rule.text ?? "", code: true }];
     case "parent_name":
       return [];
     default:
