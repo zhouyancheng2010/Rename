@@ -1,0 +1,9 @@
+#pragma once
+
+namespace rh::version {
+
+inline constexpr char kProductName[] = "RenameHub";
+inline constexpr char kVersion[] = "@PROJECT_VERSION@";
+inline constexpr char kGitCommit[] = "@RH_GIT_COMMIT@";
+
+}  // namespace rh::version

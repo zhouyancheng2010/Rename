@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="rh-token" content="__RH_TOKEN__" />
+    <title>RenameHub M0 Local Hub</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <h1>RenameHub <span>M0 Local Hub</span></h1>
+      <p class="subtitle">本页是技术验证页，用于验证 C++ Local Hub 与本地磁盘访问；正式业务界面将由 Vue 3 + Element Plus 提供。</p>
+    </header>
+    <main>
+      <section class="card">
+        <div class="row">
+          <span id="health" class="pill">检查中…</span>
+          <span id="summary" class="muted"></span>
+        </div>
+        <div class="row">
+          <label for="drives">磁盘</label>
+          <select id="drives"></select>
+          <label for="path">路径</label>
+          <input id="path" type="text" spellcheck="false" placeholder="例如 D:\资料" />
+          <button id="refresh" type="button">打开目录</button>
+        </div>
+        <p id="pathHint" class="muted"></p>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <strong>规则</strong>
+          <label><input id="enablePrefix" type="checkbox" checked /> 去前缀（正则）</label>
+          <input id="pattern" type="text" value="^[0-9]+[-_ ]+" spellcheck="false" />
+        </div>
+        <div class="row">
+          <label><input id="parentName" type="checkbox" /> 用父目录名作为新文件名</label>
+          <span class="muted">按规则顺序执行：先去前缀，再按父目录命名</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <strong id="listTitle">目录内容</strong>
+          <span id="selectionInfo" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th></th><th>名称</th><th>类型</th><th>大小</th></tr>
+            </thead>
+            <tbody id="listing"></tbody>
+          </table>
+        </div>
+        <div class="row">
+          <button id="preview" type="button" class="primary">预览</button>
+          <button id="apply" type="button" class="primary">执行</button>
+          <button id="undo" type="button" disabled>撤销上一任务</button>
+          <button id="selectAllFiles" type="button">全选文件</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <strong>结果</strong>
+        <pre id="output">尚未开始</pre>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

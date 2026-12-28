@@ -7,9 +7,9 @@
 
 | 项 | 状态 |
 |---|---|
-| 阶段 | V1.0 需求、功能矩阵与技术架构基线 |
+| 阶段 | M0 进行中 |
 | 日期 | 2026-12-28 |
-| 代码 | 尚未开始业务实现；下一步进入 M0 |
+| 代码 | C++ 引擎/本机 Hub 最小切片已构建并通过测试；Go 控制面、Vue/Electron、五形态打包待做 |
 | 验收平台 | 已注册 dev 账号并确认 `RENAME` 项目成员；项目当前无候选、无工单 |
 | 大型目录基准 | `H:` 为本地 NTFS 机械盘，卷容量 927.73 GB，已用约 798.8 GB；仅作只读性能参照 |
 
@@ -49,7 +49,26 @@ scripts/    构建、打包、证据与基准脚本
 docs/       需求、架构、验收与参考文档
 ```
 
-当前目录尚未创建上述代码目录；M0 从最小可打包切片开始。
+M0 当前已实现 `engine/` 的最小切片：
+
+- C++20 规则引擎：`strip_prefix`（去前缀正则）和 `parent_name`（父目录命名）。
+- 计划器：文件身份快照、绝对路径/文件名校验、目标已存在冲突、重复目标拦截。
+- 执行：C++ 直接重命名、默认不覆盖、逐项状态、SQLite 事务/任务历史、撤销。
+- 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、预览/执行/撤销 API。
+- 验证：`rh_core_tests` 通过；`scripts/smoke-local-hub.ps1` 完成端到端 HTTP 闭环。
+
+仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Go 控制面、Vue/Electron 界面、Windows 服务/右键和五种打包尚未完成。
+
+### 本地构建与验证
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-local-hub.ps1
+```
+
+烟测证据写入 `artifacts/smoke-local-hub/<时间戳>/`。本机 Go 安装在 D 盘，构建缓存已指向 D 盘，避免继续占用 C 盘。
 
 ## M0 目标摘要
 

@@ -1,0 +1,38 @@
+add_library(rh_core STATIC
+  src/filesystem.cpp
+  src/rules.cpp
+  src/planner.cpp
+  src/job_store.cpp
+  src/local_hub.cpp
+)
+
+target_compile_features(rh_core PUBLIC cxx_std_20)
+target_include_directories(rh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(rh_core SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+target_include_directories(rh_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/renamehub/version.hpp.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/include/renamehub/version.hpp"
+  @ONLY)
+target_include_directories(rh_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
+
+if(WIN32)
+  target_link_libraries(rh_core PUBLIC bcrypt ws2_32 winsqlite3)
+endif()
+
+add_executable(rh-hub src/main.cpp)
+target_link_libraries(rh-hub PRIVATE rh_core)
+if(WIN32)
+  target_link_libraries(rh-hub PRIVATE shell32)
+endif()
+target_include_directories(rh-hub SYSTEM PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib")
+
+if(BUILD_TESTING)
+  add_executable(rh_core_tests tests/test_core.cpp)
+  target_link_libraries(rh_core_tests PRIVATE rh_core)
+  target_include_directories(rh_core_tests SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+  add_test(NAME rh_core_tests COMMAND rh_core_tests)
+endif()
