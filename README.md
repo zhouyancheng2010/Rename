@@ -9,7 +9,7 @@
 |---|---|
 | 阶段 | M0 进行中 |
 | 日期 | 2026-12-28 |
-| 代码 | C++ 引擎/本机 Hub、Go 控制面、Vue 3 + Element Plus 前端、Electron 桌面壳已构建并通过测试；Windows 服务/右键、五形态打包待做 |
+| 代码 | C++ 引擎/本机 Hub、Go 控制面、Vue 3 + Element Plus 前端、Electron 桌面壳、五种交付形态（Docker/Web、MSI、NSIS、单文件便携、ZIP 便携）均已构建并完成本机验证；Windows 服务/右键、性能基线、AcceptanceHub 候选待做 |
 | 验收平台 | 已注册 dev 账号并确认 `RENAME` 项目成员；项目当前无候选、无工单 |
 | 大型目录基准 | `H:` 为本地 NTFS 机械盘，卷容量 927.73 GB，已用约 798.8 GB；仅作只读性能参照 |
 
@@ -58,10 +58,10 @@ M0 当前已实现的最小切片：
 - Vue 3 + Element Plus 正式界面：总览仪表盘、重命名工作台（步骤条、目录面包屑、本地筛选、规则流水线、新旧名称差异高亮）、任务记录（筛选、逐项详情抽屉、撤销）、规则模板页；默认浅色主题，顶栏可切换浅色/深色。
 - Electron 桌面壳：单实例、系统托盘、无边框菜单栏、自动连接或启动本机 Hub；关闭窗口默认最小化到托盘。
 - 任务 API：`GET /api/v1/jobs/{id}` 返回逐项结果与新旧文件名，任务记录页可查看详情并撤销。
-- Go 控制面：PostgreSQL、健康检查、登录、`/auth/me`、退出登录；接口测试通过。
-- 验证：C++ CTest、Go 测试、Docker PostgreSQL 接口冒烟、本机 Hub 冒烟和规则 API 冒烟均通过。
+- Go 控制面：PostgreSQL、健康检查、登录、`/auth/me`、退出登录；重新设计的登录页与控制台（品牌分栏、登录态控制台、健康与构建信息、会话信息、M0 能力范围）；接口测试与浏览器界面测试通过。
+- 验证：C++ CTest、Go 测试、Docker PostgreSQL 接口冒烟、本机 Hub 冒烟、规则 API 冒烟、控制面登录界面测试均通过。
 
-仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Windows 服务/右键、五种打包、Go 控制面和本地 Vue 工作台的数据打通尚未完成。
+仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Windows 服务/开机自启/进程守护、资源管理器右键菜单、代码签名、Go 控制面和本地 Vue 工作台的数据打通尚未完成；Docker/Web 目前是 M0 控制面，完整工作台的文件执行需要后续接入 Agent。
 
 ### VS Code 一键构建与启动
 
@@ -88,6 +88,8 @@ M0 当前已实现的最小切片：
 - `scripts/build-cpp.ps1`
 - `scripts/start-desktop.ps1`
 - `scripts/build-docker-bundle.ps1`
+- `scripts/build-windows-packages.ps1`
+- `scripts/stage-windows-app.ps1`
 - `scripts/stop-all.ps1`
 
 启动脚本在缺少构建产物时会自动调用一次构建。启动后的默认地址：
@@ -115,6 +117,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-docker-bundl
 
 已在本机 Docker 上验证镜像导入、Compose 启动、健康检查与管理员登录；并已部署到群晖 DS923+ 的 Container Manager 项目 `renamehub`（访问端口 `18081`，管理员 `admin`，口令见群晖 `/volume1/docker/renamehub/DEPLOY-NOTES.txt`）。
 
+### Windows 打包（MSI / NSIS / 单文件便携 / ZIP 便携）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-packages.ps1
+```
+
+产物在 `artifacts/win/`：`RenameHub-<版本>-setup.exe`（NSIS 安装包）、`RenameHub-<版本>-portable.exe`（单文件便携）、`RenameHub-<版本>.msi`（MSI）、`RenameHub-<版本>-win-x64-portable.zip`（ZIP 便携）和 `SHA256SUMS.txt`。详细说明见 [packaging/windows/README.md](packaging/windows/README.md)。
+
+已验证：NSIS 安装/卸载、MSI 安装/卸载、单文件便携解压与启动、ZIP 解压后启动；打包应用均通过 `apps/desktop/scripts/e2e-packaged.mjs`（`app.isPackaged=true`、内置 Hub 自启动与退出、页面无报错）。
+
 ### 手工构建与验证
 
 ```powershell
@@ -140,6 +152,9 @@ node scripts\rule-smoke.mjs http://127.0.0.1:18420
 
 # 规则构建器浏览器交互测试（查找替换、序号编号）
 node apps\web\scripts\ui-rules.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo artifacts\ui
+
+# Go 控制面登录页与控制台界面测试
+node apps\web\scripts\control-plane-ui.mjs http://127.0.0.1:18081
 
 # Electron 桌面端：连接已有 Hub / 自行启动 Hub
 cd apps\desktop

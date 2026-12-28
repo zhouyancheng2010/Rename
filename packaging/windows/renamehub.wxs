@@ -1,0 +1,56 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="RenameHub"
+    Manufacturer="RenameHub"
+    Version="$(var.Version)"
+    UpgradeCode="7F3D5A2E-6B4C-4E8A-9C1D-2A7B8C9D0E1F"
+    Scope="perUser"
+    InstallerVersion="500"
+  >
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 RenameHub，请先卸载后再安装。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="RenameHub" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="RenameHub" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="ApplicationShortcut" Directory="ApplicationProgramsFolder">
+      <Shortcut
+        Id="ApplicationStartMenuShortcut"
+        Name="RenameHub"
+        Description="RenameHub 企业文件命名治理平台"
+        Target="[INSTALLFOLDER]RenameHub.exe"
+        WorkingDirectory="INSTALLFOLDER"
+      />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\RenameHub" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcut" Directory="DesktopFolder">
+      <Shortcut
+        Id="DesktopShortcut"
+        Name="RenameHub"
+        Description="RenameHub 企业文件命名治理平台"
+        Target="[INSTALLFOLDER]RenameHub.exe"
+        WorkingDirectory="INSTALLFOLDER"
+      />
+      <RegistryValue Root="HKCU" Key="Software\RenameHub" Name="desktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="RenameHub" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+  </Package>
+</Wix>
