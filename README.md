@@ -51,7 +51,7 @@ docs/       需求、架构、验收与参考文档
 
 M0 当前已实现的最小切片：
 
-- C++20 规则引擎：`strip_prefix`（去前缀正则）和 `parent_name`（父目录命名）。
+- C++20 规则引擎：支持 10 类规则——去除前缀、去除后缀、去除首尾空白、查找替换、正则替换、添加前缀、添加后缀、大小写转换、序号编号、父目录命名；规则按流水线顺序执行，可组合使用。
 - 计划器：文件身份快照、绝对路径/文件名校验、目标已存在冲突、重复目标拦截。
 - 执行：C++ 直接重命名、默认不覆盖、逐项状态、SQLite 事务/任务历史、撤销。
 - 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、预览/执行/撤销 API。
@@ -59,25 +59,33 @@ M0 当前已实现的最小切片：
 - Electron 桌面壳：单实例、系统托盘、无边框菜单栏、自动连接或启动本机 Hub；关闭窗口默认最小化到托盘。
 - 任务 API：`GET /api/v1/jobs/{id}` 返回逐项结果与新旧文件名，任务记录页可查看详情并撤销。
 - Go 控制面：PostgreSQL、健康检查、登录、`/auth/me`、退出登录；接口测试通过。
-- 验证：C++ CTest、Go 测试、Docker PostgreSQL 接口冒烟和本机 Hub 冒烟均通过。
+- 验证：C++ CTest、Go 测试、Docker PostgreSQL 接口冒烟、本机 Hub 冒烟和规则 API 冒烟均通过。
 
-仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Windows 服务/右键、五种打包、Go 控制面和本地 Vue 工作台的数据打通尚未完成；规则引擎当前只有 `strip_prefix` 与 `parent_name` 两类规则，更多规则类型待扩展。
+仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Windows 服务/右键、五种打包、Go 控制面和本地 Vue 工作台的数据打通尚未完成。规则引擎当前支持 10 类规则：去除前缀、去除后缀、去除首尾空白、查找替换、正则替换、添加前缀、添加后缀、大小写转换、序号编号、父目录命名。
 
 ### VS Code 一键构建与启动
 
 打开项目后：
 
 - `Ctrl+Shift+B`：运行默认构建任务 **RenameHub: 一键构建全部（前端 + C++ + Go）**。
+- `F5` / 左侧“运行和调试”：默认选择第一项 **RenameHub: 一键启动（推荐）**。它会自动启动 C++ Local Hub 并用 Edge 打开工作台，不需要 Docker，也不需要手动启动后端。
+  - 只有需要 Go 控制面和 PostgreSQL 时，才选 **RenameHub: 一键启动（含 Go 控制面 + PostgreSQL）**（需要 Docker Desktop）。
+  - 需要桌面壳时选 **RenameHub: 启动 Electron 桌面端**。
+  - 需要调试 C++ 测试时选 **RenameHub: 调试 C++ 单元测试**。
+  - 下拉里的 `Node.js...`、`Python Debugger...`、`CMake 调试程序...` 是 VS Code 内置项，不是本项目的配置，不用选。
 - `Ctrl+Shift+P` → `Tasks: Run Task`：
   - **RenameHub: 一键启动全部（前端 + C++ + Go + PostgreSQL）**：需要 Docker Desktop；启动本机 Vue 工作台、Go 控制面和 Docker PostgreSQL，并打开浏览器。
   - **RenameHub: 仅启动本机 Web（前端 + C++ 后端）**：不需要 Docker，只启动 Vue 工作台和 C++ Hub。
   - **RenameHub: 启动桌面端（Electron）**：启动 Electron 桌面壳；本机 Hub 已在运行时直接连接，否则自行启动。
+  - **RenameHub: 启动 Vite 开发服务（调试）**：高级选项，启动 Vite 热更新开发服务器，适合改前端时使用；脚本为 `scripts/dev-web.ps1`。
   - **RenameHub: 停止全部**：停止本机进程和项目 PostgreSQL 容器。
 
 脚本位置：
 
 - `scripts/build-all.ps1`
 - `scripts/start-all.ps1`
+- `scripts/dev-web.ps1`
+- `scripts/build-cpp.ps1`
 - `scripts/start-desktop.ps1`
 - `scripts/stop-all.ps1`
 
@@ -108,6 +116,12 @@ node apps\web\scripts\ui-smoke.mjs http://127.0.0.1:18420 D:\ProgramData\RenameH
 
 # 布局与溢出审计（1600/1366/1120 三档视口）
 node apps\web\scripts\ui-audit.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo
+
+# 规则引擎 API 冒烟（10 类规则预览、组合执行、逐项详情、撤销）
+node scripts\rule-smoke.mjs http://127.0.0.1:18420
+
+# 规则构建器浏览器交互测试（查找替换、序号编号）
+node apps\web\scripts\ui-rules.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo artifacts\ui
 
 # Electron 桌面端：连接已有 Hub / 自行启动 Hub
 cd apps\desktop

@@ -1,0 +1,50 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "RenameHub: 一键启动（推荐）",
+      "type": "msedge",
+      "request": "launch",
+      "url": "http://127.0.0.1:18420/#/workbench",
+      "webRoot": "${workspaceFolder}/apps/web",
+      "sourceMaps": true,
+      "userDataDir": "${workspaceFolder}/build/vscode-edge-profile",
+      "preLaunchTask": "RenameHub: 准备本机 Web 服务（调试）"
+    },
+    {
+      "name": "RenameHub: 一键启动（含 Go 控制面 + PostgreSQL）",
+      "type": "msedge",
+      "request": "launch",
+      "url": "http://127.0.0.1:18420/#/workbench",
+      "webRoot": "${workspaceFolder}/apps/web",
+      "sourceMaps": true,
+      "userDataDir": "${workspaceFolder}/build/vscode-edge-profile-full",
+      "preLaunchTask": "RenameHub: 准备全部服务（调试）"
+    },
+    {
+      "name": "RenameHub: 启动 Electron 桌面端",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "node",
+      "program": "${workspaceFolder}/apps/desktop/scripts/start.mjs",
+      "cwd": "${workspaceFolder}/apps/desktop",
+      "console": "integratedTerminal",
+      "env": {
+        "ELECTRON_RUN_AS_NODE": ""
+      },
+      "preLaunchTask": "RenameHub: 准备本机 Web 服务（调试）"
+    },
+    {
+      "name": "RenameHub: 调试 C++ 单元测试",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/bin/Release/rh_core_tests.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "RenameHub: 构建 C++（调试前）"
+    }
+  ]
+}

@@ -11,7 +11,8 @@ import {
   Operation,
 } from "@element-plus/icons-vue";
 import NameDiff from "../components/NameDiff.vue";
-import { describePresetRule, RULE_PRESETS, type RulePreset } from "../presets";
+import RuleSummary from "../components/RuleSummary.vue";
+import { RULE_PRESETS, type RulePreset } from "../presets";
 
 const router = useRouter();
 
@@ -75,7 +76,7 @@ function openBlank() {
         <div class="template-rules">
           <div v-for="(rule, index) in preset.rules" :key="index" class="template-rule">
             <span class="template-rule-index">{{ index + 1 }}</span>
-            <span class="template-rule-text">{{ describePresetRule(rule) }}</span>
+            <RuleSummary :rule="rule" />
           </div>
         </div>
 

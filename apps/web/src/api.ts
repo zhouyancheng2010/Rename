@@ -51,11 +51,33 @@ export interface DirectoryPage {
   next_offset: number;
 }
 
-export type RuleType = "strip_prefix" | "parent_name";
+export type RuleType =
+  | "strip_prefix"
+  | "strip_suffix"
+  | "trim"
+  | "find_replace"
+  | "regex_replace"
+  | "add_prefix"
+  | "add_suffix"
+  | "case"
+  | "numbering"
+  | "parent_name";
 
 export interface ApiRule {
   type: RuleType;
   pattern?: string;
+  replacement?: string;
+  search?: string;
+  replace?: string;
+  match?: "all" | "first";
+  case_sensitive?: boolean;
+  mode?: string;
+  text?: string;
+  start?: number;
+  step?: number;
+  padding?: number;
+  separator?: string;
+  position?: "prefix" | "suffix";
 }
 
 export interface PlanItem {

@@ -75,7 +75,7 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules) {
     item.has_identity = true;
     item.old_name = PathToUtf8(sourcePath.filename());
 
-    const NameOutcome outcome = ApplyRuleSet(sourcePath, rules);
+    const NameOutcome outcome = ApplyRuleSet(sourcePath, rules, index);
     if (!outcome.ok) {
       item.state = PlanState::Error;
       item.code = outcome.code.empty() ? "rule_failed" : outcome.code;

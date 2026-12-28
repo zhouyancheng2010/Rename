@@ -33,7 +33,7 @@ for (const viewport of viewports) {
     if (message.type() === "error") errors.push(`${viewport.width}: ${message.text()}`);
   });
   for (const route of routes) {
-    await page.goto(route.url, { waitUntil: "networkidle" });
+    await page.goto(route.url, { waitUntil: "load", timeout: 60000 });
     await page.waitForTimeout(500);
     const metrics = await page.evaluate(() => {
       const sidebar = document.querySelector(".sidebar");

@@ -26,7 +26,6 @@ import {
   listDirectory,
   previewChanges,
   undoJob,
-  type ApiRule,
   type DirectoryEntry,
   type DriveInfo,
   type Job,
@@ -36,6 +35,15 @@ import {
 import FileTypeIcon from "../components/FileTypeIcon.vue";
 import NameDiff from "../components/NameDiff.vue";
 import { findPreset, RULE_PRESETS, type PresetRule } from "../presets";
+import {
+  createRule,
+  createRuleFromApi,
+  RULE_TYPE_GROUPS,
+  ruleToApi,
+  ruleTypeHint,
+  validateRule,
+  type RuleItem,
+} from "../rules";
 import {
   describeCode,
   driveRootOf,
@@ -49,18 +57,10 @@ import {
   stateLabel,
 } from "../utils";
 
-interface RuleItem {
-  id: string;
-  type: RuleType;
-  pattern: string;
-}
-
 interface Crumb {
   label: string;
   path: string;
 }
-
-const DEFAULT_PATTERN = "^[0-9]+[-_ ]+";
 
 const route = useRoute();
 const router = useRouter();
@@ -79,6 +79,14 @@ const loadingMore = ref(false);
 const selectedPaths = ref<string[]>([]);
 const rules = ref<RuleItem[]>([createRule("strip_prefix")]);
 const presetSelection = ref("");
+const ruleTypeMenu = computed(() =>
+  RULE_TYPE_GROUPS.flatMap((group, groupIndex) =>
+    group.options.map((option, optionIndex) => ({
+      ...option,
+      divided: groupIndex > 0 && optionIndex === 0,
+    })),
+  ),
+);
 
 const previewResult = ref<PlanResult | null>(null);
 const previewLoading = ref(false);
@@ -87,26 +95,11 @@ const undoing = ref(false);
 const lastJob = ref<Job | null>(null);
 const tableRef = ref<any>(null);
 
-let previewSequence = 0;
-
-function createRuleId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `rule-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function createRule(type: RuleType, pattern?: string): RuleItem {
-  return {
-    id: createRuleId(),
-    type,
-    pattern: type === "strip_prefix" ? (pattern ?? DEFAULT_PATTERN) : "",
-  };
-}
-
 function rulesFromPreset(presetRules: PresetRule[]): RuleItem[] {
-  return presetRules.map((rule) => createRule(rule.type, rule.pattern));
+  return presetRules.map((rule) => createRuleFromApi(rule));
 }
+
+let previewSequence = 0;
 
 const filteredEntries = computed(() => {
   const keyword = filterText.value.trim().toLowerCase();
@@ -349,10 +342,13 @@ async function onDriveChange(value: string) {
 
 function addRule(command: string | number | object) {
   const type = String(command);
-  if (type !== "strip_prefix" && type !== "parent_name") {
+  const known = RULE_TYPE_GROUPS.some((group) =>
+    group.options.some((option) => option.value === type),
+  );
+  if (!known) {
     return;
   }
-  rules.value.push(createRule(type));
+  rules.value.push(createRule(type as RuleType));
 }
 
 function removeRule(index: number) {
@@ -374,13 +370,8 @@ function moveRule(index: number, delta: number) {
 }
 
 function onRuleTypeChange(rule: RuleItem) {
-  if (rule.type === "strip_prefix") {
-    if (!rule.pattern) {
-      rule.pattern = DEFAULT_PATTERN;
-    }
-  } else {
-    rule.pattern = "";
-  }
+  const defaults = createRule(rule.type);
+  Object.assign(rule, defaults, { id: rule.id });
 }
 
 function applyPresetById(presetId: string | number | object) {
@@ -393,12 +384,8 @@ function applyPresetById(presetId: string | number | object) {
   ElMessage.success(`已应用模板：${preset.name}`);
 }
 
-function rulesToApi(): ApiRule[] {
-  return rules.value.map((rule) =>
-    rule.type === "strip_prefix"
-      ? { type: rule.type, pattern: rule.pattern }
-      : { type: rule.type },
-  );
+function rulesToApi() {
+  return rules.value.map((rule) => ruleToApi(rule));
 }
 
 async function previewChangesClicked() {
@@ -409,6 +396,13 @@ async function previewChangesClicked() {
   if (rules.value.length === 0) {
     ElMessage.warning("请至少添加一条规则");
     return;
+  }
+  for (let index = 0; index < rules.value.length; index += 1) {
+    const problem = validateRule(rules.value[index]);
+    if (problem) {
+      ElMessage.warning(`第 ${index + 1} 条规则：${problem}`);
+      return;
+    }
   }
   const sequence = ++previewSequence;
   previewLoading.value = true;
@@ -727,8 +721,14 @@ onMounted(async () => {
               <el-button type="primary" plain :icon="Plus">添加规则</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item command="strip_prefix">去除前缀（正则）</el-dropdown-item>
-                  <el-dropdown-item command="parent_name">使用父目录名</el-dropdown-item>
+                  <el-dropdown-item
+                    v-for="option in ruleTypeMenu"
+                    :key="option.value"
+                    :command="option.value"
+                    :divided="option.divided"
+                  >
+                    {{ option.label }}
+                  </el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -748,8 +748,18 @@ onMounted(async () => {
                     placeholder="规则类型"
                     @change="onRuleTypeChange(rule)"
                   >
-                    <el-option label="去除前缀（正则）" value="strip_prefix" />
-                    <el-option label="使用父目录名" value="parent_name" />
+                    <el-option-group
+                      v-for="group in RULE_TYPE_GROUPS"
+                      :key="group.label"
+                      :label="group.label"
+                    >
+                      <el-option
+                        v-for="option in group.options"
+                        :key="option.value"
+                        :label="option.label"
+                        :value="option.value"
+                      />
+                    </el-option-group>
                   </el-select>
                   <div class="rule-actions">
                     <el-tooltip content="上移" placement="top">
@@ -788,23 +798,132 @@ onMounted(async () => {
                   </div>
                 </div>
 
-                <el-input
-                  v-if="rule.type === 'strip_prefix'"
-                  v-model="rule.pattern"
-                  class="pattern-input mono"
-                  spellcheck="false"
-                  placeholder="正则表达式，例如 ^[0-9]+[-_ ]+"
-                  @keyup.enter="previewChangesClicked"
-                >
-                  <template #prefix><span class="pattern-prefix">正则</span></template>
-                </el-input>
-                <p v-if="rule.type === 'strip_prefix'" class="rule-hint">
-                  匹配文件名开头的编号与分隔符并移除，例如 001-、02_ 等；未匹配时名称保持不变。
-                </p>
+                <template v-if="rule.type === 'strip_prefix' || rule.type === 'strip_suffix'">
+                  <el-input
+                    v-model="rule.pattern"
+                    class="pattern-input mono"
+                    spellcheck="false"
+                    :placeholder="rule.type === 'strip_prefix' ? '正则，例如 ^[0-9]+[-_ ]+' : '正则，例如 [-_ ]v[0-9]+$'"
+                    @keyup.enter="previewChangesClicked"
+                  >
+                    <template #prefix><span class="pattern-prefix">正则</span></template>
+                  </el-input>
+                </template>
+
+                <template v-else-if="rule.type === 'find_replace'">
+                  <div class="field-row">
+                    <el-input
+                      v-model="rule.search"
+                      placeholder="查找内容"
+                      clearable
+                      @keyup.enter="previewChangesClicked"
+                    >
+                      <template #prefix><span class="field-prefix">查找</span></template>
+                    </el-input>
+                    <el-input
+                      v-model="rule.replace"
+                      placeholder="替换为（可留空）"
+                      clearable
+                      @keyup.enter="previewChangesClicked"
+                    >
+                      <template #prefix><span class="field-prefix">替换</span></template>
+                    </el-input>
+                  </div>
+                  <div class="field-row field-row-options">
+                    <el-select v-model="rule.match" class="compact-select">
+                      <el-option label="全部替换" value="all" />
+                      <el-option label="仅替换首个" value="first" />
+                    </el-select>
+                    <el-checkbox v-model="rule.caseSensitive">区分大小写</el-checkbox>
+                  </div>
+                </template>
+
+                <template v-else-if="rule.type === 'regex_replace'">
+                  <el-input
+                    v-model="rule.pattern"
+                    class="pattern-input mono"
+                    spellcheck="false"
+                    placeholder="正则，例如 ^([0-9]+)-(.+)$"
+                    @keyup.enter="previewChangesClicked"
+                  >
+                    <template #prefix><span class="pattern-prefix">正则</span></template>
+                  </el-input>
+                  <el-input
+                    v-model="rule.replacement"
+                    class="pattern-input mono field-gap"
+                    spellcheck="false"
+                    placeholder="替换模板，例如 $2-$1"
+                    @keyup.enter="previewChangesClicked"
+                  >
+                    <template #prefix><span class="pattern-prefix">替换</span></template>
+                  </el-input>
+                </template>
+
+                <template v-else-if="rule.type === 'case'">
+                  <el-select v-model="rule.mode" class="mode-select">
+                    <el-option label="全部小写" value="lower" />
+                    <el-option label="全部大写" value="upper" />
+                    <el-option label="标题式（每个单词首字母大写）" value="title" />
+                    <el-option label="首字母大写" value="capitalize" />
+                  </el-select>
+                </template>
+
+                <template v-else-if="rule.type === 'add_prefix' || rule.type === 'add_suffix'">
+                  <el-input
+                    v-model="rule.text"
+                    placeholder="要添加的文本，例如 2026- 或 -v2"
+                    clearable
+                    @keyup.enter="previewChangesClicked"
+                  >
+                    <template #prefix>
+                      <span class="pattern-prefix">{{ rule.type === "add_prefix" ? "前缀" : "后缀" }}</span>
+                    </template>
+                  </el-input>
+                </template>
+
+                <template v-else-if="rule.type === 'trim'">
+                  <el-select v-model="rule.mode" class="mode-select">
+                    <el-option label="去除首尾空白" value="both" />
+                    <el-option label="仅去除开头空白" value="start" />
+                    <el-option label="仅去除结尾空白" value="end" />
+                  </el-select>
+                </template>
+
+                <template v-else-if="rule.type === 'numbering'">
+                  <div class="number-grid">
+                    <label class="number-field">
+                      <span>起始</span>
+                      <el-input-number v-model="rule.start" :min="0" :max="999999" :controls="false" />
+                    </label>
+                    <label class="number-field">
+                      <span>步长</span>
+                      <el-input-number v-model="rule.step" :min="1" :max="10000" :controls="false" />
+                    </label>
+                    <label class="number-field">
+                      <span>补零</span>
+                      <el-input-number v-model="rule.padding" :min="0" :max="12" :controls="false" />
+                    </label>
+                    <label class="number-field">
+                      <span>分隔符</span>
+                      <el-input v-model="rule.separator" maxlength="16" />
+                    </label>
+                    <label class="number-field number-field-wide">
+                      <span>位置</span>
+                      <el-select v-model="rule.position">
+                        <el-option label="放在名称开头" value="prefix" />
+                        <el-option label="放在名称末尾" value="suffix" />
+                      </el-select>
+                    </label>
+                  </div>
+                </template>
+
                 <div v-else class="rule-note">
                   <el-icon><Document /></el-icon>
                   保留扩展名，将文件名替换为所在文件夹的名称；适合项目归档、受控图纸等资料。
                 </div>
+                <p v-if="rule.type !== 'parent_name'" class="rule-hint">
+                  {{ ruleTypeHint(rule.type) }}
+                </p>
               </div>
             </div>
           </div>
@@ -1400,6 +1519,74 @@ onMounted(async () => {
   color: var(--rh-faint);
   font-family: var(--el-font-family);
   font-size: 11px;
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-row > * {
+  flex: 1;
+  min-width: 0;
+}
+
+.field-row-options {
+  margin-top: 8px;
+}
+
+.field-row-options > .compact-select {
+  flex: 0 0 132px;
+}
+
+.field-row-options :deep(.el-checkbox) {
+  margin-right: 0;
+  height: 32px;
+}
+
+.field-prefix {
+  color: var(--rh-faint);
+  font-size: 11px;
+}
+
+.field-gap {
+  margin-top: 8px;
+}
+
+.mode-select {
+  width: 100%;
+}
+
+.number-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.number-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.number-field > span {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.number-field :deep(.el-input-number) {
+  width: 100%;
+}
+
+.number-field :deep(.el-input-number .el-input__inner) {
+  text-align: left;
+}
+
+.number-field-wide {
+  grid-column: 1 / -1;
 }
 
 .rule-hint {

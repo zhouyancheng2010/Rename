@@ -47,7 +47,7 @@ async function checkOverflow(label) {
 
 try {
   // 1. Dashboard
-  await page.goto(`${baseUrl}/#/`, { waitUntil: "networkidle" });
+  await page.goto(`${baseUrl}/#/`, { waitUntil: "load", timeout: 60000 });
   await page.getByText("磁盘空间").waitFor({ timeout: 20000 });
   await page.waitForTimeout(600);
   await checkOverflow("dashboard");
@@ -55,7 +55,7 @@ try {
 
   // 2. Workbench
   const workbenchUrl = `${baseUrl}/#/workbench?path=${encodeURIComponent(demoPath)}`;
-  await page.goto(workbenchUrl, { waitUntil: "networkidle" });
+  await page.goto(workbenchUrl, { waitUntil: "load", timeout: 60000 });
   await page.getByText("选择文件").first().waitFor({ timeout: 20000 });
   await page.getByText("项目概况说明.txt").waitFor({ timeout: 20000 });
   if (await page.locator("html.dark").count()) {
@@ -84,7 +84,7 @@ try {
   console.log(`DARK_SIDEBAR=${darkSidebar}`);
 
   // 3. Jobs
-  await page.goto(`${baseUrl}/#/jobs`, { waitUntil: "networkidle" });
+  await page.goto(`${baseUrl}/#/jobs`, { waitUntil: "load", timeout: 60000 });
   await page.getByText("任务列表").waitFor({ timeout: 20000 });
   await page.waitForTimeout(600);
   await checkOverflow("jobs");
@@ -102,7 +102,7 @@ try {
   }
 
   // 4. Templates
-  await page.goto(`${baseUrl}/#/templates`, { waitUntil: "networkidle" });
+  await page.goto(`${baseUrl}/#/templates`, { waitUntil: "load", timeout: 60000 });
   await page.getByText("规则模板").first().waitFor({ timeout: 20000 });
   await page.waitForTimeout(400);
   await checkOverflow("templates");

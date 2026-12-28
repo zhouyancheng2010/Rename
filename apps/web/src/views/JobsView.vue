@@ -15,6 +15,7 @@ import {
 } from "@element-plus/icons-vue";
 import { getJob, listJobs, undoJob, type Job, type JobSummary } from "../api";
 import NameDiff from "../components/NameDiff.vue";
+import RuleSummary from "../components/RuleSummary.vue";
 import { errorText, formatDate, shortenId, stateLabel, stateType } from "../utils";
 
 type FilterKey = "all" | "success" | "partial" | "failed" | "undone";
@@ -396,11 +397,7 @@ onMounted(async () => {
           <div v-else class="detail-rules">
             <span v-for="(rule, index) in detail.rules" :key="index" class="rule-chip">
               <span class="rule-chip-index">{{ index + 1 }}</span>
-              <template v-if="rule.type === 'parent_name'">使用父目录名</template>
-              <template v-else>
-                去除前缀
-                <code class="code-chip">{{ rule.pattern }}</code>
-              </template>
+              <RuleSummary :rule="rule" />
             </span>
           </div>
         </div>

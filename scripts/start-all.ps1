@@ -115,7 +115,11 @@ if ($envChanged -or (-not (Test-Path -LiteralPath $envPath -PathType Leaf))) {
   Write-DotEnv -Path $envPath -Values $values
 }
 
-Stop-LocalAppProcesses
+if ($SkipControlPlane) {
+  Stop-LocalHubProcesses
+} else {
+  Stop-LocalAppProcesses
+}
 
 try {
   if (-not $SkipControlPlane) {

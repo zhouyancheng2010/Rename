@@ -25,7 +25,7 @@
         "panel": "dedicated",
         "clear": true
       },
-      "detail": "构建 C++ Local Hub/引擎、Vue 前端和 Go 控制面，并运行测试"
+      "detail": "构建 C++ Local Hub/引擎、Vue 前端、Electron 依赖和 Go 控制面，并运行测试"
     },
     {
       "label": "RenameHub: 一键启动全部（前端 + C++ + Go + PostgreSQL）",
@@ -93,6 +93,108 @@
         "clear": true
       },
       "detail": "启动 Electron 桌面壳；自动连接本机 Hub，未运行时自行启动"
+    },
+    {
+      "label": "RenameHub: 准备本机 Web 服务（调试）",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/start-all.ps1",
+        "-SkipControlPlane",
+        "-NoBrowser"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "供 F5 调试使用：后台启动 C++ Local Hub（不打开浏览器）"
+    },
+    {
+      "label": "RenameHub: 准备全部服务（调试）",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/start-all.ps1",
+        "-NoBrowser"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "供 F5 调试使用：启动本机 Hub、Go 控制面和 Docker PostgreSQL（不打开浏览器）"
+    },
+    {
+      "label": "RenameHub: 启动 Vite 开发服务（调试）",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/dev-web.ps1"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "renamehub-vite",
+        "pattern": {
+          "regexp": "^$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": ".*(Starting Vite dev server|VITE v).*",
+          "endsPattern": ".*Local:.*http://127\\.0\\.0\\.1:5173/.*"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "启动 C++ Local Hub 与 Vite 开发服务器（支持热更新和源码断点）"
+    },
+    {
+      "label": "RenameHub: 构建 C++（调试前）",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/build-cpp.ps1"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "配置、编译并测试 C++ 引擎与 Local Hub，供 C++ 调试使用"
     },
     {
       "label": "RenameHub: 停止全部",

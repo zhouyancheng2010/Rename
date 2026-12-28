@@ -1,9 +1,6 @@
-import type { RuleType } from "./api";
+import type { ApiRule } from "./api";
 
-export interface PresetRule {
-  type: RuleType;
-  pattern?: string;
-}
+export type PresetRule = ApiRule;
 
 export interface RulePreset {
   id: string;
@@ -78,15 +75,50 @@ export const RULE_PRESETS: RulePreset[] = [
     },
     accent: "amber",
   },
+  {
+    id: "batch-numbering",
+    name: "扫描件批量编号",
+    tagline: "按选择顺序生成 001-、002- 连续编号",
+    description:
+      "适用于扫描件、照片、凭证等需要连续编号的资料。按当前勾选顺序编号，可设置起始值、步长、补零位数、分隔符以及编号放在开头还是末尾。",
+    scenario: "扫描件 / 凭证归档",
+    tags: ["编号", "补零", "批处理"],
+    rules: [
+      {
+        type: "numbering",
+        start: 1,
+        step: 1,
+        padding: 3,
+        separator: "-",
+        position: "prefix",
+      },
+    ],
+    example: {
+      before: "资料扫描件.pdf",
+      after: "001-资料扫描件.pdf",
+    },
+    accent: "blue",
+  },
+  {
+    id: "filename-cleanup",
+    name: "文件名去空格与修剪",
+    tagline: "去掉首尾空白并清除名称中的空格",
+    description:
+      "适用于从邮件、聊天工具或扫描软件导出的文件名，常见首尾空格、中文之间的多余空格。先修剪首尾空白，再移除全部空格。",
+    scenario: "通用清理 / 下载文件",
+    tags: ["去空白", "查找替换", "组合规则"],
+    rules: [
+      { type: "trim", mode: "both" },
+      { type: "find_replace", search: " ", replace: "", match: "all", case_sensitive: true },
+    ],
+    example: {
+      before: " 项目 资料 2026 .pdf",
+      after: "项目资料2026.pdf",
+    },
+    accent: "teal",
+  },
 ];
 
 export function findPreset(id: string): RulePreset | undefined {
   return RULE_PRESETS.find((preset) => preset.id === id);
-}
-
-export function describePresetRule(rule: PresetRule): string {
-  if (rule.type === "parent_name") {
-    return "使用父目录名";
-  }
-  return `去除前缀 ${rule.pattern ?? ""}`;
 }

@@ -231,3 +231,145 @@ TEST_CASE("local hub web requirements need absolute paths") {
   REQUIRE(preview["data"]["items"].size() == 1);
   CHECK(preview["data"]["items"][0]["code"] == "path_not_absolute");
 }
+
+TEST_CASE("find replace and regex replace transform the stem") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"find_replace","search":" ","replace":"_","match":"all","case_sensitive":false}])"),
+      rules, code, message));
+  const NameOutcome replaced =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\Report Final.PDF"), rules);
+  REQUIRE(replaced.ok);
+  CHECK(replaced.new_name == "Report_Final.PDF");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"find_replace","search":"report","replace":"summary","match":"first","case_sensitive":false}])"),
+      rules, code, message));
+  const NameOutcome firstOnly =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\Report-Report.pdf"), rules);
+  REQUIRE(firstOnly.ok);
+  CHECK(firstOnly.new_name == "summary-Report.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"json([{"type":"regex_replace","pattern":"([0-9]{4})-([0-9]{2})","replacement":"$2-$1"}])json"),
+      rules, code, message));
+  const NameOutcome regrouped =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\2026-12-doc.pdf"), rules);
+  REQUIRE(regrouped.ok);
+  CHECK(regrouped.new_name == "12-2026-doc.pdf");
+}
+
+TEST_CASE("case, prefix, suffix and trim rules") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+
+  REQUIRE(ParseRuleSet(json::parse(R"([{"type":"case","mode":"title"}])"),
+                       rules, code, message));
+  const NameOutcome title =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\annual report-final_v2.pdf"), rules);
+  REQUIRE(title.ok);
+  CHECK(title.new_name == "Annual Report-Final_V2.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"add_prefix","text":"2026-"},{"type":"add_suffix","text":"-v2"}])"),
+      rules, code, message));
+  const NameOutcome decorated =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\report.pdf"), rules);
+  REQUIRE(decorated.ok);
+  CHECK(decorated.new_name == "2026-report-v2.pdf");
+
+  REQUIRE(ParseRuleSet(json::parse(R"([{"type":"trim","mode":"both"}])"), rules,
+                       code, message));
+  const NameOutcome trimmed =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\  report  .pdf"), rules);
+  REQUIRE(trimmed.ok);
+  CHECK(trimmed.new_name == "report.pdf");
+
+  REQUIRE(ParseRuleSet(json::parse(R"([{"type":"case","mode":"upper"}])"), rules,
+                       code, message));
+  const NameOutcome upper =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\report.pdf"), rules);
+  REQUIRE(upper.ok);
+  CHECK(upper.new_name == "REPORT.pdf");
+}
+
+TEST_CASE("suffix strip and numbering rules") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"strip_suffix","pattern":"[-_ ]v[0-9]+$"}])"),
+      rules, code, message));
+  const NameOutcome stripped =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\report_v2.pdf"), rules);
+  REQUIRE(stripped.ok);
+  CHECK(stripped.new_name == "report.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"numbering","start":10,"step":5,"padding":3,"separator":"-","position":"prefix"}])"),
+      rules, code, message));
+  const NameOutcome prefixed =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\photo.jpg"), rules, 2);
+  REQUIRE(prefixed.ok);
+  CHECK(prefixed.new_name == "020-photo.jpg");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"numbering","start":1,"step":1,"padding":2,"separator":"_","position":"suffix"}])"),
+      rules, code, message));
+  const NameOutcome suffixed =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\scan.pdf"), rules, 0);
+  REQUIRE(suffixed.ok);
+  CHECK(suffixed.new_name == "scan_01.pdf");
+}
+
+TEST_CASE("new rule definitions are validated") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  const std::vector<std::string> invalid = {
+      R"([{"type":"find_replace","replace":"x"}])",
+      R"([{"type":"case","mode":"snake"}])",
+      R"([{"type":"numbering","step":0}])",
+      R"([{"type":"regex_replace","pattern":"["}])",
+      R"([{"type":"add_prefix"}])",
+      R"([{"type":"trim","mode":"middle"}])",
+      R"([{"type":"strip_suffix","pattern":"("}])",
+  };
+  for (const std::string& definition : invalid) {
+    CHECK_FALSE(ParseRuleSet(json::parse(definition), rules, code, message));
+    CHECK(code == "invalid_rules");
+  }
+}
+
+TEST_CASE("numbering gives each batch item a distinct target") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"scans";
+  std::filesystem::create_directories(folder);
+  const auto first = WriteFile(folder, L"a.pdf");
+  const auto second = WriteFile(folder, L"b.pdf");
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"numbering","start":1,"step":1,"padding":2,"separator":"-","position":"prefix"}])"),
+      rules, code, message));
+  const Plan plan = BuildPlan({PathToUtf8(first), PathToUtf8(second)}, rules);
+  REQUIRE(plan.items.size() == 2);
+  CHECK(plan.items[0].state == PlanState::Ready);
+  CHECK(plan.items[0].new_name == "01-a.pdf");
+  CHECK(plan.items[1].state == PlanState::Ready);
+  CHECK(plan.items[1].new_name == "02-b.pdf");
+}

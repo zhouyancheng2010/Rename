@@ -60,6 +60,9 @@ export function errorText(error: unknown): string {
     if (error.code === "invalid_target_name" && error.message) {
       return `目标名称不合法：${describeCode(error.message)}`;
     }
+    if ((error.code === "invalid_rules" || error.code === "invalid_rule") && error.message) {
+      return `规则无效：${error.message}`;
+    }
     return describeCode(error.code, error.message);
   }
   if (error instanceof Error) {

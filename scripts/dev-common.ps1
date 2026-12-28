@@ -125,13 +125,26 @@ function Stop-ProcessFromPidFile {
 
 function Stop-OwnedListener {
   param([int]$Port, [string[]]$ProcessNames)
-  $connections = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-  foreach ($connection in $connections) {
-    $process = Get-Process -Id $connection.OwningProcess -ErrorAction SilentlyContinue
+  foreach ($processId in (Get-ListeningProcessIds -Port $Port)) {
+    $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
     if ($process -and ($ProcessNames -contains $process.ProcessName)) {
       Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
     }
   }
+}
+
+function Get-ListeningProcessIds {
+  param([int]$Port)
+  $ids = New-Object System.Collections.Generic.List[int]
+  $lines = & netstat.exe -ano 2>$null
+  foreach ($line in $lines) {
+    if ($line -match '^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') {
+      if ([int]$Matches[1] -eq $Port) {
+        $ids.Add([int]$Matches[2])
+      }
+    }
+  }
+  return $ids | Select-Object -Unique
 }
 
 function Stop-LocalAppProcesses {
@@ -143,18 +156,24 @@ function Stop-LocalAppProcesses {
   Start-Sleep -Milliseconds 350
 }
 
+function Stop-LocalHubProcesses {
+  $buildRun = Join-Path (Join-Path (Get-RepoRoot) "build") "run"
+  Stop-ProcessFromPidFile (Join-Path $buildRun "rh-hub.pid")
+  Stop-OwnedListener -Port 18420 -ProcessNames @("rh-hub")
+  Start-Sleep -Milliseconds 350
+}
+
 function Get-PortOwnerText {
   param([int]$Port)
-  $connections = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-  if ($connections.Count -eq 0) {
+  $ids = @(Get-ListeningProcessIds -Port $Port)
+  if ($ids.Count -eq 0) {
     return ""
   }
-  $connection = $connections[0]
-  $process = Get-Process -Id $connection.OwningProcess -ErrorAction SilentlyContinue
+  $process = Get-Process -Id $ids[0] -ErrorAction SilentlyContinue
   if ($process) {
     return ($process.ProcessName + " (PID " + $process.Id + ")")
   }
-  return ("PID " + $connection.OwningProcess)
+  return ("PID " + $ids[0])
 }
 
 function Assert-PortFree {
