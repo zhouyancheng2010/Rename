@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import {
   ArrowDown,
+  ArrowRight,
   ArrowUp,
+  CircleCheck,
+  Clock,
   Delete,
   Document,
   Folder,
+  MagicStick,
+  Operation,
   Plus,
   Refresh,
+  RefreshLeft,
   Search,
   VideoPlay,
+  Warning,
 } from "@element-plus/icons-vue";
 import {
   applyChanges,
@@ -26,12 +33,14 @@ import {
   type PlanResult,
   type RuleType,
 } from "../api";
+import FileTypeIcon from "../components/FileTypeIcon.vue";
+import NameDiff from "../components/NameDiff.vue";
+import { findPreset, RULE_PRESETS, type PresetRule } from "../presets";
 import {
   describeCode,
   driveRootOf,
   errorText,
   formatBytes,
-  formatDate,
   formatFileTime,
   getParentPath,
   planStatusLabel,
@@ -46,9 +55,15 @@ interface RuleItem {
   pattern: string;
 }
 
+interface Crumb {
+  label: string;
+  path: string;
+}
+
 const DEFAULT_PATTERN = "^[0-9]+[-_ ]+";
 
 const route = useRoute();
+const router = useRouter();
 
 const drives = ref<DriveInfo[]>([]);
 const selectedDrive = ref("");
@@ -57,11 +72,13 @@ const currentPath = ref("");
 const entries = ref<DirectoryEntry[]>([]);
 const hasMore = ref(false);
 const nextOffset = ref(0);
+const filterText = ref("");
 
 const loadingDir = ref(false);
 const loadingMore = ref(false);
 const selectedPaths = ref<string[]>([]);
 const rules = ref<RuleItem[]>([createRule("strip_prefix")]);
+const presetSelection = ref("");
 
 const previewResult = ref<PlanResult | null>(null);
 const previewLoading = ref(false);
@@ -87,28 +104,106 @@ function createRule(type: RuleType, pattern?: string): RuleItem {
   };
 }
 
-const fileCount = computed(() => entries.value.filter((entry) => !entry.is_directory).length);
+function rulesFromPreset(presetRules: PresetRule[]): RuleItem[] {
+  return presetRules.map((rule) => createRule(rule.type, rule.pattern));
+}
+
+const filteredEntries = computed(() => {
+  const keyword = filterText.value.trim().toLowerCase();
+  const list = keyword
+    ? entries.value.filter((entry) => entry.name.toLowerCase().includes(keyword))
+    : entries.value;
+  return [...list].sort((a, b) => {
+    if (a.is_directory !== b.is_directory) {
+      return a.is_directory ? -1 : 1;
+    }
+    return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+  });
+});
+
+const visibleFiles = computed(() => filteredEntries.value.filter((entry) => !entry.is_directory));
+const selectedBytes = computed(() =>
+  entries.value
+    .filter((entry) => selectedPaths.value.includes(entry.path))
+    .reduce((sum, entry) => sum + entry.size, 0),
+);
+const allVisibleSelected = computed(
+  () =>
+    visibleFiles.value.length > 0 &&
+    visibleFiles.value.every((entry) => selectedPaths.value.includes(entry.path)),
+);
 const canGoUp = computed(() => getParentPath(currentPath.value) !== null);
 const blockerCount = computed(() => {
   const summary = previewResult.value?.summary;
   return summary ? summary.conflict + summary.error : 0;
 });
 
+const currentStep = computed(() => {
+  if (previewResult.value) {
+    return 3;
+  }
+  if (selectedPaths.value.length > 0) {
+    return 2;
+  }
+  return 1;
+});
+
+const steps = computed(() => [
+  {
+    index: 1,
+    title: "选择文件",
+    description: currentPath.value ? `当前目录 ${filteredEntries.value.length} 项` : "浏览本机磁盘并勾选文件",
+  },
+  {
+    index: 2,
+    title: "配置规则",
+    description: `${rules.value.length} 条规则，按顺序应用`,
+  },
+  {
+    index: 3,
+    title: "预览与执行",
+    description: previewResult.value
+      ? `${previewResult.value.summary.ready} 项可执行`
+      : "确认新名称后再执行",
+  },
+]);
+
 const canExecute = computed(() => {
   const summary = previewResult.value?.summary;
   return Boolean(
-    summary &&
-      summary.ready > 0 &&
-      summary.conflict === 0 &&
-      summary.error === 0 &&
-      !applying.value,
+    summary && summary.ready > 0 && summary.conflict === 0 && summary.error === 0 && !applying.value,
   );
 });
 
 const executeLabel = computed(() => {
   const ready = previewResult.value?.summary.ready ?? 0;
-  return ready > 0 ? `执行 ${ready} 项` : "执行";
+  return ready > 0 ? `执行 ${ready} 项改名` : "执行改名";
 });
+
+const crumbs = computed<Crumb[]>(() => {
+  const value = currentPath.value;
+  if (!value) {
+    return [];
+  }
+  if (value.startsWith("\\\\")) {
+    return [{ label: value, path: value }];
+  }
+  const parts = value.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+  const result: Crumb[] = [];
+  let accumulated = "";
+  for (const part of parts) {
+    if (/^[A-Za-z]:$/.test(part)) {
+      accumulated = `${part}\\`;
+      result.push({ label: part, path: accumulated });
+    } else {
+      accumulated = accumulated.endsWith("\\") ? accumulated + part : `${accumulated}\\${part}`;
+      result.push({ label: part, path: accumulated });
+    }
+  }
+  return result;
+});
+
+const previewItems = computed(() => previewResult.value?.items ?? []);
 
 function invalidatePreview() {
   previewSequence += 1;
@@ -127,11 +222,7 @@ function driveLabel(drive: DriveInfo): string {
             ? "光盘"
             : "磁盘";
   const label = drive.label ? ` ${drive.label}` : "";
-  return `${drive.letter}: ${kind}${label}（可用 ${formatBytes(drive.free_bytes)}）`;
-}
-
-function formatEntryDate(filetime: number): string {
-  return formatFileTime(filetime);
+  return `${drive.letter}: ${kind}${label} · 可用 ${formatBytes(drive.free_bytes)}`;
 }
 
 function updateSelectedDrive(path: string) {
@@ -157,19 +248,29 @@ function toggleFileSelection(row: DirectoryEntry) {
   tableRef.value?.toggleRowSelection(row, !alreadySelected);
 }
 
-function selectAllFiles() {
-  if (fileCount.value === 0) {
+function toggleSelectAll() {
+  if (visibleFiles.value.length === 0) {
     return;
   }
-  if (selectedPaths.value.length === fileCount.value) {
+  if (allVisibleSelected.value) {
     tableRef.value?.clearSelection();
     return;
   }
-  for (const entry of entries.value) {
-    if (!entry.is_directory) {
-      tableRef.value?.toggleRowSelection(entry, true);
-    }
+  tableRef.value?.clearSelection();
+  for (const entry of visibleFiles.value) {
+    tableRef.value?.toggleRowSelection(entry, true);
   }
+}
+
+function clearSelection() {
+  tableRef.value?.clearSelection();
+  selectedPaths.value = [];
+}
+
+function handleFilterChange() {
+  tableRef.value?.clearSelection();
+  selectedPaths.value = [];
+  invalidatePreview();
 }
 
 async function loadMore() {
@@ -211,6 +312,7 @@ async function openDirectory(path: string) {
     entries.value = data.entries;
     hasMore.value = data.has_more;
     nextOffset.value = data.next_offset;
+    filterText.value = "";
     selectedPaths.value = [];
     invalidatePreview();
     updateSelectedDrive(data.path);
@@ -281,8 +383,14 @@ function onRuleTypeChange(rule: RuleItem) {
   }
 }
 
-function applyControlledPreset() {
-  rules.value = [createRule("strip_prefix", DEFAULT_PATTERN)];
+function applyPresetById(presetId: string | number | object) {
+  const preset = findPreset(String(presetId));
+  if (!preset) {
+    return;
+  }
+  rules.value = rulesFromPreset(preset.rules);
+  presetSelection.value = "";
+  ElMessage.success(`已应用模板：${preset.name}`);
 }
 
 function rulesToApi(): ApiRule[] {
@@ -376,6 +484,14 @@ function previewRowClass({ row }: { row: PlanResult["items"][number] }): string 
   return `preview-row-${row.status}`;
 }
 
+function goJobs() {
+  if (lastJob.value) {
+    void router.push({ name: "jobs", query: { job: lastJob.value.id } });
+  } else {
+    void router.push({ name: "jobs" });
+  }
+}
+
 watch(
   rules,
   () => {
@@ -391,6 +507,12 @@ watch(selectedPaths, () => {
 onMounted(async () => {
   try {
     drives.value = await getDrives();
+    const presetId = typeof route.query.preset === "string" ? route.query.preset : "";
+    const preset = presetId ? findPreset(presetId) : undefined;
+    if (preset) {
+      rules.value = rulesFromPreset(preset.rules);
+      ElMessage.success(`已应用模板：${preset.name}`);
+    }
     const queryPath = typeof route.query.path === "string" ? route.query.path : "";
     const initialPath = queryPath || drives.value[0]?.root || "";
     if (!initialPath) {
@@ -405,399 +527,726 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="workbench-grid">
-    <section class="panel file-panel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">选择文件</div>
-          <div class="panel-subtitle">从本机磁盘选择要处理的文件；名称列可点击文件夹进入</div>
-        </div>
-        <span class="panel-meta">{{ selectedPaths.length }} 个文件已选</span>
-      </div>
-
-      <div class="path-row">
-        <el-select
-          v-model="selectedDrive"
-          class="drive-select"
-          placeholder="选择磁盘"
-          @change="onDriveChange"
-        >
-          <el-option
-            v-for="drive in drives"
-            :key="drive.root"
-            :label="driveLabel(drive)"
-            :value="drive.root"
-          />
-        </el-select>
-        <el-input
-          v-model="pathInput"
-          class="path-input"
-          placeholder="输入文件夹的绝对路径"
-          clearable
-          @keyup.enter="openCurrentPath"
-        >
-          <template #prefix>
-            <el-icon><Folder /></el-icon>
-          </template>
-        </el-input>
-        <el-button :icon="Search" @click="openCurrentPath">打开</el-button>
-        <el-button :icon="Refresh" circle title="刷新当前目录" @click="refreshCurrent" />
-      </div>
-
-      <div class="path-nav-row">
-        <el-button :icon="ArrowUp" text :disabled="!canGoUp" @click="goUp">上一级</el-button>
-        <span class="current-path" :title="currentPath">{{ currentPath || "尚未打开目录" }}</span>
-        <div class="spacer"></div>
-        <el-button type="primary" link :disabled="fileCount === 0" @click="selectAllFiles">
-          全选文件
-        </el-button>
-      </div>
-
-      <el-table
-        ref="tableRef"
-        v-loading="loadingDir"
-        :data="entries"
-        row-key="path"
-        height="424"
-        class="file-table"
-        @selection-change="handleSelectionChange"
-      >
-        <el-table-column type="selection" width="44" :selectable="isSelectable" />
-        <el-table-column label="名称" min-width="300">
-          <template #default="{ row }">
-            <button
-              type="button"
-              class="file-name"
-              :title="row.name"
-              @click="row.is_directory ? openDirectory(row.path) : toggleFileSelection(row)"
-            >
-              <span class="file-icon" :class="{ folder: row.is_directory }">
-                <el-icon>
-                  <component :is="row.is_directory ? Folder : Document" />
-                </el-icon>
-              </span>
-              <span class="file-name-text">{{ row.name }}</span>
-            </button>
-          </template>
-        </el-table-column>
-        <el-table-column label="类型" width="84">
-          <template #default="{ row }">
-            <span class="muted-text">{{ row.is_directory ? "文件夹" : "文件" }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="大小" width="100">
-          <template #default="{ row }">
-            <span class="muted-text">{{ row.is_directory ? "—" : formatBytes(row.size) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="修改时间" width="148">
-          <template #default="{ row }">
-            <span class="muted-text">{{ formatEntryDate(row.modified_filetime) }}</span>
-          </template>
-        </el-table-column>
-        <template #empty>
-          <div class="table-empty">
-            <el-icon><Folder /></el-icon>
-            <strong>还没有可显示的文件</strong>
-            <span>选择磁盘或输入路径后点击“打开”。</span>
+  <div class="workbench">
+    <section class="stepper-card">
+      <div class="stepper">
+        <template v-for="(step, index) in steps" :key="step.index">
+          <div
+            class="step"
+            :class="{
+              'is-active': currentStep === step.index,
+              'is-done': currentStep > step.index,
+            }"
+          >
+            <span class="step-index">
+              <el-icon v-if="currentStep > step.index"><CircleCheck /></el-icon>
+              <template v-else>{{ step.index }}</template>
+            </span>
+            <span class="step-copy">
+              <span class="step-title">{{ step.title }}</span>
+              <span class="step-desc">{{ step.description }}</span>
+            </span>
           </div>
+          <span v-if="index < steps.length - 1" class="step-line" :class="{ 'is-done': currentStep > step.index }"></span>
         </template>
-      </el-table>
-
-      <div class="list-footer">
-        <span>
-          {{ hasMore ? `已加载 ${entries.length} 项，还有更多` : `当前目录 ${entries.length} 项` }}
-        </span>
-        <el-button v-if="hasMore" link type="primary" :loading="loadingMore" @click="loadMore">
-          加载更多
-        </el-button>
+      </div>
+      <div class="stepper-note">
+        <el-icon><Operation /></el-icon>
+        预览与执行使用同一套 C++ 规则引擎
       </div>
     </section>
 
-    <div class="right-column">
-      <section class="panel rules-panel">
-        <div class="panel-head">
+    <div class="workbench-grid">
+      <section class="rh-card file-card">
+        <div class="rh-card-head">
           <div>
-            <div class="panel-title">规则流水线</div>
-            <div class="panel-subtitle">按从上到下的顺序执行；支持正则与父目录字段</div>
+            <div class="rh-eyebrow">步骤 01</div>
+            <h3 class="rh-card-title">选择文件</h3>
+            <p class="rh-card-sub">浏览本机磁盘；点击文件夹进入，勾选需要处理的文件</p>
           </div>
-          <el-dropdown trigger="click" @command="addRule">
-            <el-button type="primary" plain :icon="Plus">添加规则</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item command="strip_prefix">去除前缀（正则）</el-dropdown-item>
-                <el-dropdown-item command="parent_name">使用父目录名</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
-        </div>
-
-        <div class="rule-list">
-          <div v-for="(rule, index) in rules" :key="rule.id" class="rule-card">
-            <div class="rule-number">{{ index + 1 }}</div>
-            <div class="rule-body">
-              <div class="rule-head">
-                <el-select
-                  v-model="rule.type"
-                  class="rule-type"
-                  placeholder="规则类型"
-                  @change="onRuleTypeChange(rule)"
-                >
-                  <el-option label="去除前缀（正则）" value="strip_prefix" />
-                  <el-option label="使用父目录名" value="parent_name" />
-                </el-select>
-                <div class="rule-actions">
-                  <el-button
-                    text
-                    circle
-                    :icon="ArrowUp"
-                    title="上移"
-                    :disabled="index === 0"
-                    @click="moveRule(index, -1)"
-                  />
-                  <el-button
-                    text
-                    circle
-                    :icon="ArrowDown"
-                    title="下移"
-                    :disabled="index === rules.length - 1"
-                    @click="moveRule(index, 1)"
-                  />
-                  <el-button
-                    text
-                    circle
-                    :icon="Delete"
-                    title="删除规则"
-                    :disabled="rules.length === 1"
-                    @click="removeRule(index)"
-                  />
-                </div>
-              </div>
-
-              <el-input
-                v-if="rule.type === 'strip_prefix'"
-                v-model="rule.pattern"
-                class="pattern-input"
-                spellcheck="false"
-                placeholder="正则，例如 ^[0-9]+[-_ ]+"
-                @keyup.enter="previewChangesClicked"
-              >
-                <template #prefix>正则</template>
-              </el-input>
-              <div v-else class="rule-note">
-                保留扩展名，把文件名替换为父文件夹名称；适合受控图纸、项目资料。
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="rule-footer">
-          <el-button text type="primary" @click="applyControlledPreset">受控 PDF 预设</el-button>
-          <el-button
-            type="primary"
-            :icon="VideoPlay"
-            :loading="previewLoading"
-            :disabled="selectedPaths.length === 0"
-            @click="previewChangesClicked"
-          >
-            预览改名
-          </el-button>
-        </div>
-      </section>
-
-      <section class="panel preview-panel">
-        <div class="panel-head">
-          <div>
-            <div class="panel-title">预览与执行</div>
-            <div class="panel-subtitle">先看结果，再执行；默认不覆盖已有文件</div>
-          </div>
-          <span v-if="previewResult" class="panel-meta">
-            {{ previewResult.summary.ready }} 项可执行
-          </span>
-        </div>
-
-        <template v-if="previewResult">
-          <div class="summary-grid">
-            <div class="summary-card ready">
-              <strong>{{ previewResult.summary.ready }}</strong>
-              <span>可执行</span>
-            </div>
-            <div class="summary-card unchanged">
-              <strong>{{ previewResult.summary.unchanged }}</strong>
-              <span>未变化</span>
-            </div>
-            <div class="summary-card conflict">
-              <strong>{{ previewResult.summary.conflict }}</strong>
-              <span>冲突</span>
-            </div>
-            <div class="summary-card error">
-              <strong>{{ previewResult.summary.error }}</strong>
-              <span>错误</span>
-            </div>
-          </div>
-
-          <el-alert
-            v-if="blockerCount > 0"
-            class="preview-alert"
-            type="warning"
-            :closable="false"
-            show-icon
-            :title="`存在 ${blockerCount} 项冲突或错误，执行已禁用`"
-            description="请调整规则或取消勾选有问题的文件，再重新预览。"
-          />
-
-          <el-table
-            :data="previewResult.items"
-            row-key="index"
-            height="248"
-            class="preview-table"
-            :row-class-name="previewRowClass"
-          >
-            <el-table-column label="原文件名" prop="old_name" min-width="130" show-overflow-tooltip />
-            <el-table-column label="新文件名" min-width="140" show-overflow-tooltip>
-              <template #default="{ row }">
-                <span class="new-name" :class="{ changed: row.status === 'ready' }">
-                  {{ row.new_name || "—" }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="状态" width="94">
-              <template #default="{ row }">
-                <el-tag
-                  :type="planStatusType(row.status)"
-                  size="small"
-                  :title="row.code ? describeCode(row.code, row.message) : planStatusLabel(row.status)"
-                >
-                  {{ planStatusLabel(row.status) }}
-                </el-tag>
-              </template>
-            </el-table-column>
-          </el-table>
-
-          <div class="preview-actions">
-            <span class="execute-hint">
-              {{ canExecute ? "确认无误后执行，可在下方撤销本次任务。" : "当前没有可执行的项目。" }}
+          <div class="file-head-pills">
+            <span v-if="selectedPaths.length > 0" class="rh-pill is-accent">
+              已选 {{ selectedPaths.length }} 个文件 · {{ formatBytes(selectedBytes) }}
             </span>
-            <el-button
-              type="primary"
-              :loading="applying"
-              :disabled="!canExecute"
-              @click="executeChanges"
-            >
-              {{ executeLabel }}
+            <span v-else class="rh-pill">未选择文件</span>
+          </div>
+        </div>
+
+        <div class="path-row">
+          <el-select
+            v-model="selectedDrive"
+            class="drive-select"
+            placeholder="选择磁盘"
+            @change="onDriveChange"
+          >
+            <el-option
+              v-for="drive in drives"
+              :key="drive.root"
+              :label="driveLabel(drive)"
+              :value="drive.root"
+            />
+          </el-select>
+          <el-input
+            v-model="pathInput"
+            class="path-input"
+            placeholder="输入文件夹的绝对路径，例如 D:\资料\项目"
+            clearable
+            @keyup.enter="openCurrentPath"
+          >
+            <template #prefix>
+              <el-icon><Folder /></el-icon>
+            </template>
+          </el-input>
+          <el-button type="primary" @click="openCurrentPath">打开</el-button>
+          <el-tooltip content="刷新当前目录" placement="top">
+            <el-button :icon="Refresh" class="refresh-button" aria-label="刷新当前目录" @click="refreshCurrent" />
+          </el-tooltip>
+        </div>
+
+        <div class="browser-bar">
+          <div class="crumbs">
+            <el-tooltip content="上一级" placement="top">
+              <button
+                type="button"
+                class="crumb-up"
+                :disabled="!canGoUp"
+                aria-label="上一级"
+                @click="goUp"
+              >
+                <el-icon><ArrowUp /></el-icon>
+              </button>
+            </el-tooltip>
+            <template v-if="crumbs.length > 0">
+              <template v-for="(crumb, index) in crumbs" :key="crumb.path">
+                <span v-if="index > 0" class="crumb-sep">/</span>
+                <button
+                  type="button"
+                  class="crumb"
+                  :class="{ 'is-current': index === crumbs.length - 1 }"
+                  @click="openDirectory(crumb.path)"
+                >
+                  {{ crumb.label }}
+                </button>
+              </template>
+            </template>
+            <span v-else class="crumb is-current">尚未打开目录</span>
+          </div>
+          <div class="browser-tools">
+            <el-input
+              v-model="filterText"
+              class="filter-input"
+              placeholder="筛选当前目录"
+              clearable
+              :prefix-icon="Search"
+              @input="handleFilterChange"
+            />
+            <el-button text type="primary" :disabled="visibleFiles.length === 0" @click="toggleSelectAll">
+              {{ allVisibleSelected ? "取消全选" : "全选文件" }}
             </el-button>
           </div>
-        </template>
-
-        <div v-else class="empty-preview">
-          <div class="empty-art">
-            <el-icon><VideoPlay /></el-icon>
-          </div>
-          <strong>还没有预览结果</strong>
-          <p>选择文件，配置规则，然后点击“预览改名”。</p>
         </div>
 
-        <div v-if="lastJob" class="last-job" :class="`last-job-${lastJob.state}`">
-          <div class="last-job-main">
-            <div class="last-job-title">
-              {{ stateLabel(lastJob.state) }}
-              <span>{{ shortenId(lastJob.id) }}</span>
-            </div>
-            <div class="last-job-meta">
-              完成 {{ lastJob.summary.done ?? 0 }} 项
-              <template v-if="lastJob.summary.unchanged">
-                · 未变化 {{ lastJob.summary.unchanged }} 项
-              </template>
-              <template v-if="lastJob.summary.failed">
-                · 失败 {{ lastJob.summary.failed }} 项
-              </template>
-            </div>
-          </div>
-          <el-button
-            v-if="lastJob.can_undo"
-            size="small"
-            :loading="undoing"
-            @click="undoLast"
+        <div class="table-shell file-table-shell">
+          <el-table
+            ref="tableRef"
+            v-loading="loadingDir"
+            :data="filteredEntries"
+            row-key="path"
+            height="432"
+            class="rh-table file-table"
+            @selection-change="handleSelectionChange"
           >
-            撤销本次
-          </el-button>
+            <el-table-column type="selection" width="46" :selectable="isSelectable" />
+            <el-table-column label="名称" min-width="250">
+              <template #default="{ row }">
+                <button
+                  type="button"
+                  class="file-name"
+                  :title="row.is_directory ? `打开文件夹 ${row.name}` : row.name"
+                  @click="row.is_directory ? openDirectory(row.path) : toggleFileSelection(row)"
+                >
+                  <FileTypeIcon :name="row.name" :is-directory="row.is_directory" />
+                  <span class="file-name-text">{{ row.name }}</span>
+                </button>
+              </template>
+            </el-table-column>
+            <el-table-column label="类型" width="76">
+              <template #default="{ row }">
+                <span class="cell-muted">{{ row.is_directory ? "文件夹" : "文件" }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="大小" width="88" align="right">
+              <template #default="{ row }">
+                <span class="cell-muted cell-num">{{ row.is_directory ? "—" : formatBytes(row.size) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="修改时间" width="138">
+              <template #default="{ row }">
+                <span class="cell-muted cell-num">{{ formatFileTime(row.modified_filetime) }}</span>
+              </template>
+            </el-table-column>
+            <template #empty>
+              <div class="empty-state">
+                <span class="empty-art">
+                  <el-icon><Folder /></el-icon>
+                </span>
+                <strong>{{ filterText ? "没有匹配的文件" : "这个文件夹是空的" }}</strong>
+                <p>
+                  {{ filterText ? "调整筛选关键字，或清空筛选查看全部内容。" : "请选择其他磁盘或输入包含文件的路径。" }}
+                </p>
+              </div>
+            </template>
+          </el-table>
+        </div>
+
+        <div class="list-footer">
+          <span>
+            {{ filterText ? `筛选出 ${filteredEntries.length} 项` : `当前目录 ${entries.length} 项` }}
+            <template v-if="selectedPaths.length > 0"> · 已选 {{ selectedPaths.length }} 个文件</template>
+          </span>
+          <div class="list-footer-actions">
+            <el-button v-if="selectedPaths.length > 0" text type="primary" @click="clearSelection">
+              清空选择
+            </el-button>
+            <el-button v-if="hasMore" link type="primary" :loading="loadingMore" @click="loadMore">
+              加载更多
+            </el-button>
+          </div>
         </div>
       </section>
+
+      <div class="side-column">
+        <section class="rh-card rules-card">
+          <div class="rh-card-head">
+            <div>
+              <div class="rh-eyebrow">步骤 02</div>
+              <h3 class="rh-card-title">规则流水线</h3>
+              <p class="rh-card-sub">按从上到下的顺序依次应用，可调整顺序或增删规则</p>
+            </div>
+            <el-dropdown trigger="click" @command="addRule">
+              <el-button type="primary" plain :icon="Plus">添加规则</el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="strip_prefix">去除前缀（正则）</el-dropdown-item>
+                  <el-dropdown-item command="parent_name">使用父目录名</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+
+          <div class="rule-list">
+            <div v-for="(rule, index) in rules" :key="rule.id" class="rule-card">
+              <div class="rule-rail">
+                <span class="rule-index">{{ index + 1 }}</span>
+                <span v-if="index < rules.length - 1" class="rule-connector"></span>
+              </div>
+              <div class="rule-body">
+                <div class="rule-head">
+                  <el-select
+                    v-model="rule.type"
+                    class="rule-type"
+                    placeholder="规则类型"
+                    @change="onRuleTypeChange(rule)"
+                  >
+                    <el-option label="去除前缀（正则）" value="strip_prefix" />
+                    <el-option label="使用父目录名" value="parent_name" />
+                  </el-select>
+                  <div class="rule-actions">
+                    <el-tooltip content="上移" placement="top">
+                      <button
+                        type="button"
+                        class="rule-action"
+                        :disabled="index === 0"
+                        aria-label="上移规则"
+                        @click="moveRule(index, -1)"
+                      >
+                        <el-icon><ArrowUp /></el-icon>
+                      </button>
+                    </el-tooltip>
+                    <el-tooltip content="下移" placement="top">
+                      <button
+                        type="button"
+                        class="rule-action"
+                        :disabled="index === rules.length - 1"
+                        aria-label="下移规则"
+                        @click="moveRule(index, 1)"
+                      >
+                        <el-icon><ArrowDown /></el-icon>
+                      </button>
+                    </el-tooltip>
+                    <el-tooltip content="删除规则" placement="top">
+                      <button
+                        type="button"
+                        class="rule-action is-danger"
+                        :disabled="rules.length === 1"
+                        aria-label="删除规则"
+                        @click="removeRule(index)"
+                      >
+                        <el-icon><Delete /></el-icon>
+                      </button>
+                    </el-tooltip>
+                  </div>
+                </div>
+
+                <el-input
+                  v-if="rule.type === 'strip_prefix'"
+                  v-model="rule.pattern"
+                  class="pattern-input mono"
+                  spellcheck="false"
+                  placeholder="正则表达式，例如 ^[0-9]+[-_ ]+"
+                  @keyup.enter="previewChangesClicked"
+                >
+                  <template #prefix><span class="pattern-prefix">正则</span></template>
+                </el-input>
+                <p v-if="rule.type === 'strip_prefix'" class="rule-hint">
+                  匹配文件名开头的编号与分隔符并移除，例如 001-、02_ 等；未匹配时名称保持不变。
+                </p>
+                <div v-else class="rule-note">
+                  <el-icon><Document /></el-icon>
+                  保留扩展名，将文件名替换为所在文件夹的名称；适合项目归档、受控图纸等资料。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="rules-footer">
+            <el-select
+              class="preset-select"
+              v-model="presetSelection"
+              placeholder="套用规则模板"
+              @change="applyPresetById"
+            >
+              <el-option
+                v-for="preset in RULE_PRESETS"
+                :key="preset.id"
+                :label="preset.name"
+                :value="preset.id"
+              />
+            </el-select>
+            <div class="spacer"></div>
+            <el-button
+              type="primary"
+              :icon="VideoPlay"
+              :loading="previewLoading"
+              :disabled="selectedPaths.length === 0"
+              @click="previewChangesClicked"
+            >
+              预览改名
+            </el-button>
+          </div>
+        </section>
+
+        <section class="rh-card preview-card">
+          <div class="rh-card-head">
+            <div>
+              <div class="rh-eyebrow">步骤 03</div>
+              <h3 class="rh-card-title">预览与执行</h3>
+              <p class="rh-card-sub">先核对每个新名称；存在冲突或错误时不会执行</p>
+            </div>
+            <span v-if="previewResult" class="rh-pill" :class="blockerCount > 0 ? 'is-warning' : 'is-success'">
+              {{ blockerCount > 0 ? `${blockerCount} 项需处理` : `${previewResult.summary.ready} 项可执行` }}
+            </span>
+            <span v-else class="rh-pill">等待预览</span>
+          </div>
+
+          <div v-if="lastJob" class="job-result" :class="`is-${lastJob.state}`">
+            <span class="job-result-icon">
+              <el-icon v-if="lastJob.state === 'succeeded'"><CircleCheck /></el-icon>
+              <el-icon v-else-if="lastJob.state === 'undone'"><RefreshLeft /></el-icon>
+              <el-icon v-else><Warning /></el-icon>
+            </span>
+            <div class="job-result-copy">
+              <strong>
+                {{ lastJob.state === "undone" ? "改名已撤销" : `任务${stateLabel(lastJob.state)}` }}
+                <span class="mono job-result-id">{{ shortenId(lastJob.id) }}</span>
+              </strong>
+              <span>
+                成功 {{ lastJob.summary.done ?? 0 }} 项
+                <template v-if="lastJob.summary.unchanged"> · 未变化 {{ lastJob.summary.unchanged }} 项</template>
+                <template v-if="lastJob.summary.failed"> · 失败 {{ lastJob.summary.failed }} 项</template>
+                <template v-if="lastJob.summary.undone"> · 已撤销 {{ lastJob.summary.undone }} 项</template>
+              </span>
+            </div>
+            <div class="job-result-actions">
+              <el-button size="small" :icon="Clock" @click="goJobs">任务详情</el-button>
+              <el-button
+                v-if="lastJob.can_undo"
+                size="small"
+                type="primary"
+                plain
+                :icon="RefreshLeft"
+                :loading="undoing"
+                @click="undoLast"
+              >
+                撤销本次
+              </el-button>
+            </div>
+          </div>
+
+          <template v-if="previewResult">
+            <div class="preview-summary">
+              <div class="preview-tile is-ready">
+                <span class="tile-value">{{ previewResult.summary.ready }}</span>
+                <span class="tile-label">可执行</span>
+              </div>
+              <div class="preview-tile is-unchanged">
+                <span class="tile-value">{{ previewResult.summary.unchanged }}</span>
+                <span class="tile-label">未变化</span>
+              </div>
+              <div class="preview-tile is-conflict">
+                <span class="tile-value">{{ previewResult.summary.conflict }}</span>
+                <span class="tile-label">冲突</span>
+              </div>
+              <div class="preview-tile is-error">
+                <span class="tile-value">{{ previewResult.summary.error }}</span>
+                <span class="tile-label">错误</span>
+              </div>
+            </div>
+
+            <el-alert
+              v-if="blockerCount > 0"
+              class="preview-alert"
+              type="warning"
+              :closable="false"
+              show-icon
+              :title="`存在 ${blockerCount} 项冲突或错误，执行已禁用`"
+              description="请调整规则或取消勾选有问题的文件，然后重新预览。"
+            />
+
+            <div class="table-shell preview-table-shell">
+              <el-table
+                :data="previewItems"
+                row-key="index"
+                height="252"
+                class="rh-table preview-table"
+                :row-class-name="previewRowClass"
+              >
+                <el-table-column label="原文件名" prop="old_name" min-width="126" show-overflow-tooltip />
+                <el-table-column label="新文件名（变更高亮）" min-width="170">
+                  <template #default="{ row }">
+                    <NameDiff :old-name="row.old_name" :new-name="row.new_name" />
+                  </template>
+                </el-table-column>
+                <el-table-column label="状态" width="92">
+                  <template #default="{ row }">
+                    <el-tooltip
+                      :disabled="!row.code"
+                      :content="row.code ? describeCode(row.code, row.message) : ''"
+                      placement="top"
+                    >
+                      <span class="status-tag" :class="`is-${planStatusType(row.status)}`">
+                        {{ planStatusLabel(row.status) }}
+                      </span>
+                    </el-tooltip>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+
+            <div class="preview-actions">
+              <span class="execute-hint">
+                <el-icon><CircleCheck /></el-icon>
+                {{
+                  canExecute
+                    ? "核对无误后执行；执行完成后可在上方撤销本次任务。"
+                    : "当前没有可执行的项目，请调整规则或选择。"
+                }}
+              </span>
+              <el-button
+                type="primary"
+                size="large"
+                :loading="applying"
+                :disabled="!canExecute"
+                @click="executeChanges"
+              >
+                {{ executeLabel }}
+              </el-button>
+            </div>
+          </template>
+
+          <div v-else class="empty-state preview-empty">
+            <span class="empty-art"><el-icon><MagicStick /></el-icon></span>
+            <strong>还没有预览结果</strong>
+            <p>勾选文件并配置规则后点击“预览改名”，这里会显示每个文件的新名称与冲突情况。</p>
+            <div class="preview-empty-steps">
+              <span><b>1</b> 选择文件</span>
+              <el-icon><ArrowRight /></el-icon>
+              <span><b>2</b> 配置规则</span>
+              <el-icon><ArrowRight /></el-icon>
+              <span><b>3</b> 预览执行</span>
+            </div>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.stepper-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 13px 20px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 14px;
+  box-shadow: var(--rh-shadow-sm);
+}
+
+.stepper {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.step {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.step-index {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  color: var(--rh-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border);
+  border-radius: 50%;
+  transition: all 0.18s ease;
+}
+
+.step.is-active .step-index {
+  color: #fff;
+  background: linear-gradient(180deg, #5a8cff, var(--rh-accent));
+  border-color: var(--rh-accent-strong);
+  box-shadow: 0 6px 14px -8px rgba(47, 107, 255, 0.8);
+}
+
+.step.is-done .step-index {
+  color: var(--rh-success-ink);
+  background: var(--rh-success-soft);
+  border-color: var(--rh-success-border);
+  font-size: 14px;
+}
+
+.step-copy {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.step-title {
+  color: var(--rh-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.step.is-active .step-title {
+  color: var(--rh-ink);
+}
+
+.step-desc {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.step-line {
+  width: 34px;
+  height: 1px;
+  flex-shrink: 0;
+  background: var(--rh-border);
+}
+
+.step-line.is-done {
+  background: var(--rh-success-border);
+}
+
+.stepper-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+}
+
+.stepper-note .el-icon {
+  color: var(--rh-accent);
+}
+
 .workbench-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.34fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
 
-.right-column {
+.side-column {
   display: grid;
   gap: 16px;
   min-width: 0;
+}
+
+.file-card,
+.rules-card,
+.preview-card {
+  min-width: 0;
+}
+
+.file-head-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .path-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 10px;
 }
 
 .drive-select {
-  width: 188px;
+  width: 214px;
   flex-shrink: 0;
 }
 
 .path-input {
   flex: 1;
-  min-width: 180px;
+  min-width: 140px;
 }
 
-.path-nav-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-  min-width: 0;
+.refresh-button {
+  flex-shrink: 0;
 }
 
-.current-path {
-  flex: 1;
-  min-width: 0;
-  padding: 5px 9px;
-  overflow: hidden;
-  color: var(--rh-ink-soft);
-  font-size: 12px;
-  font-family: "Cascadia Code", Consolas, "Segoe UI", monospace;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: var(--rh-surface-soft);
-  border: 1px solid var(--rh-border-soft);
-  border-radius: 8px;
-}
-
-.list-footer {
+.browser-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 10px;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.crumbs {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.crumb-up {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  flex-shrink: 0;
   color: var(--rh-muted);
+  font-size: 14px;
+  cursor: pointer;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border);
+  border-radius: 7px;
+  transition: all 0.16s ease;
+}
+
+.crumb-up:hover:not(:disabled) {
+  color: var(--rh-accent);
+  border-color: var(--rh-accent-border);
+  background: var(--rh-accent-soft);
+}
+
+.crumb-up:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.crumb {
+  max-width: 150px;
+  padding: 4px 6px;
+  overflow: hidden;
+  color: var(--rh-muted);
+  font: inherit;
   font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+}
+
+.crumb:hover {
+  color: var(--rh-accent);
+  background: var(--rh-accent-soft);
+}
+
+.crumb.is-current {
+  color: var(--rh-ink-2);
+  font-weight: 600;
+  cursor: default;
+}
+
+.crumb.is-current:hover {
+  color: var(--rh-ink-2);
+  background: transparent;
+}
+
+.crumb-sep {
+  flex-shrink: 0;
+  color: var(--rh-faint);
+  font-size: 11px;
+}
+
+.browser-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.filter-input {
+  width: 176px;
+}
+
+.file-table-shell {
+  position: relative;
 }
 
 .file-name {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
   padding: 0;
-  color: var(--rh-ink-soft);
+  color: var(--rh-ink);
   font: inherit;
+  font-size: 13px;
+  font-weight: 500;
   text-align: left;
   background: transparent;
   border: 0;
@@ -805,23 +1254,7 @@ onMounted(async () => {
 }
 
 .file-name:hover .file-name-text {
-  color: var(--rh-blue);
-}
-
-.file-icon {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 28px;
-  height: 28px;
-  color: var(--rh-muted);
-  background: var(--rh-surface-muted);
-  border-radius: 8px;
-}
-
-.file-icon.folder {
-  color: var(--rh-blue);
-  background: var(--rh-blue-soft);
+  color: var(--rh-accent);
 }
 
 .file-name-text {
@@ -830,33 +1263,29 @@ onMounted(async () => {
   white-space: nowrap;
 }
 
-.muted-text {
+.cell-muted {
   color: var(--rh-muted);
   font-size: 12px;
 }
 
-.table-empty {
+.cell-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.list-footer {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 7px;
-  padding: 38px 0;
-  color: var(--rh-muted-light);
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  color: var(--rh-muted);
+  font-size: 11.5px;
 }
 
-.table-empty .el-icon {
-  color: var(--rh-border);
-  font-size: 34px;
-}
-
-.table-empty strong {
-  color: var(--rh-ink-soft);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.table-empty span {
-  font-size: 12px;
+.list-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .rule-list {
@@ -869,23 +1298,45 @@ onMounted(async () => {
   display: flex;
   gap: 10px;
   padding: 12px;
-  background: var(--rh-card-soft);
-  border: 1px solid var(--rh-card-border);
+  background: var(--rh-card-soft, var(--rh-surface-2));
+  border: 1px solid var(--rh-border-soft);
   border-radius: 12px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.rule-number {
+.rule-card:hover {
+  border-color: var(--rh-border);
+  box-shadow: 0 6px 18px -14px rgba(16, 24, 40, 0.3);
+}
+
+.rule-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex-shrink: 0;
+  width: 24px;
+}
+
+.rule-index {
   display: grid;
   place-items: center;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
-  width: 22px;
-  height: 22px;
-  margin-top: 3px;
-  color: var(--rh-blue);
+  color: var(--rh-accent-strong);
   font-size: 11px;
   font-weight: 700;
-  background: var(--rh-blue-soft);
-  border-radius: 50%;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 8px;
+}
+
+.rule-connector {
+  width: 1px;
+  flex: 1;
+  min-height: 10px;
+  margin-top: 4px;
+  background: var(--rh-border);
 }
 
 .rule-body {
@@ -902,82 +1353,231 @@ onMounted(async () => {
 }
 
 .rule-type {
-  width: 188px;
+  width: 190px;
 }
 
 .rule-actions {
   display: flex;
   align-items: center;
+  gap: 2px;
+}
+
+.rule-action {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  color: var(--rh-muted);
+  font-size: 13px;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  transition: all 0.16s ease;
+}
+
+.rule-action:hover:not(:disabled) {
+  color: var(--rh-accent);
+  background: var(--rh-accent-soft);
+}
+
+.rule-action.is-danger:hover:not(:disabled) {
+  color: var(--rh-danger-ink);
+  background: var(--rh-danger-soft);
+}
+
+.rule-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
+.pattern-input :deep(.el-input__inner) {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+}
+
+.pattern-prefix {
+  color: var(--rh-faint);
+  font-family: var(--el-font-family);
+  font-size: 11px;
+}
+
+.rule-hint {
+  margin: 7px 2px 0;
+  color: var(--rh-faint);
+  font-size: 11px;
+  line-height: 1.55;
 }
 
 .rule-note {
-  padding: 4px 1px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
   color: var(--rh-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1.6;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 8px;
 }
 
-.rule-footer {
+.rule-note .el-icon {
+  margin-top: 2px;
+  color: var(--rh-accent);
+}
+
+.rules-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
 }
 
-.summary-grid {
+.preset-select {
+  width: 178px;
+}
+
+.preview-card {
+  min-height: 300px;
+}
+
+.job-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 13px;
+  margin-bottom: 14px;
+  background: var(--rh-success-soft);
+  border: 1px solid var(--rh-success-border);
+  border-radius: 12px;
+}
+
+.job-result.is-partial,
+.job-result.is-failed,
+.job-result.is-undo_partial {
+  background: var(--rh-warning-soft);
+  border-color: var(--rh-warning-border);
+}
+
+.job-result.is-undone {
+  background: var(--rh-surface-2);
+  border-color: var(--rh-border);
+}
+
+.job-result-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  color: var(--rh-success-ink);
+  font-size: 17px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-success-border);
+  border-radius: 9px;
+}
+
+.job-result.is-partial .job-result-icon,
+.job-result.is-failed .job-result-icon,
+.job-result.is-undo_partial .job-result-icon {
+  color: var(--rh-warning-ink);
+  border-color: var(--rh-warning-border);
+}
+
+.job-result.is-undone .job-result-icon {
+  color: var(--rh-muted);
+  border-color: var(--rh-border);
+}
+
+.job-result-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.job-result-copy strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--rh-ink);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.job-result-id {
+  color: var(--rh-muted);
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.job-result-copy > span {
+  color: var(--rh-muted);
+  font-size: 11px;
+}
+
+.job-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.preview-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 12px;
 }
 
-.summary-card {
-  padding: 10px 6px;
-  text-align: center;
-  background: var(--rh-surface-soft);
+.preview-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  background: var(--rh-surface-2);
   border: 1px solid var(--rh-border-soft);
   border-radius: 10px;
 }
 
-.summary-card strong {
-  display: block;
+.tile-value {
+  color: var(--rh-ink);
   font-size: 19px;
   font-weight: 700;
-  line-height: 1.1;
-  color: var(--rh-ink-soft);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
 }
 
-.summary-card span {
-  display: block;
-  margin-top: 4px;
+.tile-label {
   color: var(--rh-muted);
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
-.summary-card.ready {
+.preview-tile.is-ready {
   background: var(--rh-success-soft);
   border-color: var(--rh-success-border);
 }
 
-.summary-card.ready strong {
+.preview-tile.is-ready .tile-value {
   color: var(--rh-success-ink);
 }
 
-.summary-card.conflict {
+.preview-tile.is-conflict {
   background: var(--rh-warning-soft);
   border-color: var(--rh-warning-border);
 }
 
-.summary-card.conflict strong {
+.preview-tile.is-conflict .tile-value {
   color: var(--rh-warning-ink);
 }
 
-.summary-card.error {
+.preview-tile.is-error {
   background: var(--rh-danger-soft);
   border-color: var(--rh-danger-border);
 }
 
-.summary-card.error strong {
+.preview-tile.is-error .tile-value {
   color: var(--rh-danger-ink);
 }
 
@@ -985,9 +1585,8 @@ onMounted(async () => {
   margin-bottom: 10px;
 }
 
-.new-name.changed {
-  color: var(--rh-blue);
-  font-weight: 500;
+.preview-table-shell {
+  position: relative;
 }
 
 .preview-actions {
@@ -999,101 +1598,58 @@ onMounted(async () => {
 }
 
 .execute-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
   flex: 1;
   color: var(--rh-muted);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
-.empty-preview {
+.execute-hint .el-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--rh-success);
+}
+
+.preview-empty {
+  padding: 40px 18px 34px;
+}
+
+.preview-empty-steps {
   display: flex;
-  flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 36px 18px;
-  text-align: center;
-  background: var(--rh-card-soft);
-  border: 1px dashed var(--rh-border);
-  border-radius: 12px;
+  margin-top: 10px;
+  padding: 7px 12px;
+  color: var(--rh-muted);
+  font-size: 11px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 999px;
 }
 
-.empty-preview .empty-art {
-  display: grid;
+.preview-empty-steps span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.preview-empty-steps b {
+  display: inline-grid;
   place-items: center;
-  width: 52px;
-  height: 52px;
-  color: var(--rh-blue);
-  font-size: 25px;
-  background: var(--rh-blue-soft);
+  width: 16px;
+  height: 16px;
+  color: var(--rh-accent-strong);
+  font-size: 9.5px;
+  font-weight: 700;
+  background: var(--rh-accent-soft);
   border-radius: 50%;
 }
 
-.empty-preview strong {
-  color: var(--rh-ink-soft);
-  font-size: 14px;
-}
-
-.empty-preview p {
-  margin: 0;
-  color: var(--rh-muted);
-  font-size: 12px;
-}
-
-.last-job {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 14px;
-  padding: 12px 14px;
-  background: var(--rh-success-soft);
-  border: 1px solid var(--rh-success-border);
-  border-radius: 11px;
-}
-
-.last-job.partial,
-.last-job.failed,
-.last-job.undo_partial {
-  background: var(--rh-warning-soft);
-  border-color: var(--rh-warning-border);
-}
-
-.last-job.undone {
-  background: var(--rh-surface-soft);
-  border-color: var(--rh-border);
-}
-
-.last-job-main {
-  min-width: 0;
-}
-
-.last-job-title {
-  color: var(--rh-success-ink);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.last-job.partial .last-job-title,
-.last-job.failed .last-job-title,
-.last-job.undo_partial .last-job-title {
-  color: var(--rh-warning-ink);
-}
-
-.last-job.undone .last-job-title {
-  color: var(--rh-ink-soft);
-}
-
-.last-job-title span {
-  margin-left: 7px;
-  color: var(--rh-muted);
-  font-size: 11px;
-  font-weight: 400;
-  font-family: "Cascadia Code", Consolas, monospace;
-}
-
-.last-job-meta {
-  margin-top: 4px;
-  color: var(--rh-muted);
+.preview-empty-steps .el-icon {
+  color: var(--rh-faint);
   font-size: 11px;
 }
 
@@ -1105,15 +1661,15 @@ onMounted(async () => {
   --el-table-tr-bg-color: var(--rh-row-error-bg);
 }
 
-@media (max-width: 1280px) {
+@media (max-width: 1460px) {
   .workbench-grid {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (max-width: 1080px) {
-  .workbench-grid {
-    grid-template-columns: minmax(0, 1fr);
+@media (max-width: 1320px) {
+  .stepper-note {
+    display: none;
   }
 }
 </style>

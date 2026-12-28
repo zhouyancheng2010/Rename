@@ -10,11 +10,20 @@ declare module "vue-router" {
 const routes: RouteRecordRaw[] = [
   {
     path: "/",
+    name: "overview",
+    component: () => import("./views/DashboardView.vue"),
+    meta: {
+      title: "总览",
+      subtitle: "本机文件命名治理工作台的状态与最近任务",
+    },
+  },
+  {
+    path: "/workbench",
     name: "workbench",
     component: () => import("./views/WorkbenchView.vue"),
     meta: {
       title: "重命名工作台",
-      subtitle: "选择文件 → 配置规则 → 预览 → 执行 / 撤销",
+      subtitle: "选择文件、配置规则、预览结果，确认后再执行",
     },
   },
   {
@@ -23,7 +32,16 @@ const routes: RouteRecordRaw[] = [
     component: () => import("./views/JobsView.vue"),
     meta: {
       title: "任务记录",
-      subtitle: "查看本机已经执行过的改名任务与结果",
+      subtitle: "查看已执行任务的逐项结果，必要时撤销改名",
+    },
+  },
+  {
+    path: "/templates",
+    name: "templates",
+    component: () => import("./views/TemplatesView.vue"),
+    meta: {
+      title: "规则模板",
+      subtitle: "针对常见命名场景的规则预设，一键带入工作台",
     },
   },
 ];

@@ -73,6 +73,28 @@
       "detail": "不需要 Docker，启动 Vue 页面和 C++ Local Hub"
     },
     {
+      "label": "RenameHub: 启动桌面端（Electron）",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/start-desktop.ps1"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "启动 Electron 桌面壳；自动连接本机 Hub，未运行时自行启动"
+    },
+    {
       "label": "RenameHub: 停止全部",
       "type": "shell",
       "command": "powershell",

@@ -85,6 +85,8 @@ export interface JobItem {
   index: number;
   source: string;
   target: string;
+  old_name: string;
+  new_name: string;
   status: string;
   code: string;
   message: string;
@@ -183,4 +185,8 @@ export function undoJob(jobId: string): Promise<Job> {
     method: "POST",
     body: "{}",
   });
+}
+
+export function getJob(jobId: string): Promise<Job> {
+  return request<Job>(`/jobs/${encodeURIComponent(jobId)}`);
 }

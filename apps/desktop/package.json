@@ -1,0 +1,19 @@
+{
+  "name": "renamehub-desktop",
+  "productName": "RenameHub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "RenameHub desktop shell for the local file renaming workbench",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node scripts/start.mjs",
+    "e2e": "node scripts/e2e.mjs"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "playwright-core": "1.66.1"
+  }
+}

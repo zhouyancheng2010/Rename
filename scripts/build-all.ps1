@@ -106,6 +106,19 @@ if (Test-Path -LiteralPath $webStage) {
 }
 Copy-Item -LiteralPath $frontendDist -Destination $webStage -Recurse -Force
 
+Write-Step "Installing Electron desktop shell"
+$desktopDir = Join-Path $repoRoot "apps\desktop"
+$electronExe = Join-Path $desktopDir "node_modules\electron\dist\electron.exe"
+if (-not $env:electron_config_cache) {
+  $env:electron_config_cache = Join-Path $buildRoot ".electron-cache"
+}
+New-Item -ItemType Directory -Force -Path $env:electron_config_cache | Out-Null
+Invoke-Checked $npm @("install", "--no-audit", "--no-fund") $desktopDir
+Invoke-Checked $node @("node_modules\\electron\\install.js") $desktopDir
+if (-not (Test-Path -LiteralPath $electronExe -PathType Leaf)) {
+  throw "Electron runtime was not installed. Check the Electron download or set ELECTRON_MIRROR."
+}
+
 Write-Step "Testing and building Go control plane"
 $goWorkDir = Join-Path $repoRoot "services\control-plane"
 if (-not $SkipTests) {
@@ -124,4 +137,5 @@ Write-Host "BUILD_OK" -ForegroundColor Green
 Write-Host ("  C++ Local Hub : " + (Join-Path $buildRoot "bin\Release\rh-hub.exe"))
 Write-Host ("  Go Control API: " + $goBinary)
 Write-Host ("  Web staging   : " + $webStage)
+Write-Host ("  Electron      : " + $electronExe)
 Write-Host ("  Build ID      : " + $buildId)

@@ -9,7 +9,7 @@
 |---|---|
 | 阶段 | M0 进行中 |
 | 日期 | 2026-12-28 |
-| 代码 | C++ 引擎/本机 Hub、Go 控制面、Vue 3 + Element Plus 前端已构建并通过测试；Electron 壳、Windows 服务/右键、五形态打包待做 |
+| 代码 | C++ 引擎/本机 Hub、Go 控制面、Vue 3 + Element Plus 前端、Electron 桌面壳已构建并通过测试；Windows 服务/右键、五形态打包待做 |
 | 验收平台 | 已注册 dev 账号并确认 `RENAME` 项目成员；项目当前无候选、无工单 |
 | 大型目录基准 | `H:` 为本地 NTFS 机械盘，卷容量 927.73 GB，已用约 798.8 GB；仅作只读性能参照 |
 
@@ -55,11 +55,13 @@ M0 当前已实现的最小切片：
 - 计划器：文件身份快照、绝对路径/文件名校验、目标已存在冲突、重复目标拦截。
 - 执行：C++ 直接重命名、默认不覆盖、逐项状态、SQLite 事务/任务历史、撤销。
 - 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、预览/执行/撤销 API。
-- Vue 3 + Element Plus 工作台：文件浏览/多选、规则流水线、预览、冲突拦截、执行、撤销、任务记录页；默认浅色主题，顶栏可切换浅色/深色。
+- Vue 3 + Element Plus 正式界面：总览仪表盘、重命名工作台（步骤条、目录面包屑、本地筛选、规则流水线、新旧名称差异高亮）、任务记录（筛选、逐项详情抽屉、撤销）、规则模板页；默认浅色主题，顶栏可切换浅色/深色。
+- Electron 桌面壳：单实例、系统托盘、无边框菜单栏、自动连接或启动本机 Hub；关闭窗口默认最小化到托盘。
+- 任务 API：`GET /api/v1/jobs/{id}` 返回逐项结果与新旧文件名，任务记录页可查看详情并撤销。
 - Go 控制面：PostgreSQL、健康检查、登录、`/auth/me`、退出登录；接口测试通过。
 - 验证：C++ CTest、Go 测试、Docker PostgreSQL 接口冒烟和本机 Hub 冒烟均通过。
 
-仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Electron 壳、Windows 服务/右键、五种打包、Go 控制面和本地 Vue 工作台的数据打通尚未完成。
+仍属于 M0 已知边界：目录改名、大目录流式扫描/性能基线、递归批量执行、崩溃恢复、Windows 服务/右键、五种打包、Go 控制面和本地 Vue 工作台的数据打通尚未完成；规则引擎当前只有 `strip_prefix` 与 `parent_name` 两类规则，更多规则类型待扩展。
 
 ### VS Code 一键构建与启动
 
@@ -69,17 +71,20 @@ M0 当前已实现的最小切片：
 - `Ctrl+Shift+P` → `Tasks: Run Task`：
   - **RenameHub: 一键启动全部（前端 + C++ + Go + PostgreSQL）**：需要 Docker Desktop；启动本机 Vue 工作台、Go 控制面和 Docker PostgreSQL，并打开浏览器。
   - **RenameHub: 仅启动本机 Web（前端 + C++ 后端）**：不需要 Docker，只启动 Vue 工作台和 C++ Hub。
+  - **RenameHub: 启动桌面端（Electron）**：启动 Electron 桌面壳；本机 Hub 已在运行时直接连接，否则自行启动。
   - **RenameHub: 停止全部**：停止本机进程和项目 PostgreSQL 容器。
 
 脚本位置：
 
 - `scripts/build-all.ps1`
 - `scripts/start-all.ps1`
+- `scripts/start-desktop.ps1`
 - `scripts/stop-all.ps1`
 
 启动脚本在缺少构建产物时会自动调用一次构建。启动后的默认地址：
 
 - 本机工作台：`http://127.0.0.1:18420/`
+- 页面：总览 `#/`、重命名工作台 `#/workbench`、任务记录 `#/jobs`、规则模板 `#/templates`
 - Go 控制面：`http://127.0.0.1:18081/`（账号信息在本地生成的 `.env` 中）
 
 `.env` 由启动脚本在首次运行时生成，已被 Git 忽略，不进入仓库、日志或证据。当前开发机镜像源不可直连 Docker Hub 时，可在 `.env` 中设置 `RH_POSTGRES_IMAGE` 等镜像变量。
@@ -94,6 +99,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-local-hub.ps
 ```
 
 烟测证据写入 `artifacts/smoke-local-hub/<时间戳>/`。本机 Go 安装在 D 盘，构建缓存已指向 D 盘，避免继续占用 C 盘。
+
+前端与桌面端验证：
+
+```powershell
+# 浏览器界面冒烟与截图（需要本机 Hub 运行）
+node apps\web\scripts\ui-smoke.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo artifacts\ui
+
+# 布局与溢出审计（1600/1366/1120 三档视口）
+node apps\web\scripts\ui-audit.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo
+
+# Electron 桌面端：连接已有 Hub / 自行启动 Hub
+cd apps\desktop
+node scripts\e2e.mjs attach
+node scripts\e2e.mjs spawn
+```
 
 ## M0 目标摘要
 
