@@ -1,0 +1,186 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"renamehub.local/control-plane/internal/auth"
+	"renamehub.local/control-plane/internal/config"
+	"renamehub.local/control-plane/internal/httpapi"
+	"renamehub.local/control-plane/internal/store"
+)
+
+var (
+	version = "0.1.0"
+	buildID = "dev"
+)
+
+func runHealthcheck(url string) int {
+	client := http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get(url)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck failed:", err)
+		return 1
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		fmt.Fprintf(os.Stderr, "healthcheck failed: HTTP %d\n", response.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+func openStoreWithRetry(ctx context.Context, logger *slog.Logger, databaseURL string) (*store.Store, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		database, err := store.Open(attemptCtx, databaseURL)
+		cancel()
+		if err == nil {
+			return database, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		logger.Warn("database is not ready; retrying", "error", err, "retry_in", "1s")
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func run() int {
+	healthcheckURL := flag.String("healthcheck", "", "check a URL and exit")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("%s %s (%s)\n", "RenameHub Control Plane", version, buildID)
+		return 0
+	}
+	if *healthcheckURL != "" {
+		return runHealthcheck(*healthcheckURL)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Error("configuration error", "error", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	database, err := openStoreWithRetry(ctx, logger, cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("database connection failed", "error", err)
+		return 1
+	}
+	defer database.Close()
+
+	migrationCtx, cancelMigration := context.WithTimeout(ctx, 20*time.Second)
+	err = database.Migrate(migrationCtx)
+	cancelMigration()
+	if err != nil {
+		logger.Error("database migration failed", "error", err)
+		return 1
+	}
+
+	bootstrapCtx, cancelBootstrap := context.WithTimeout(ctx, 20*time.Second)
+	userCount, countErr := database.CountUsers(bootstrapCtx)
+	if countErr != nil {
+		cancelBootstrap()
+		logger.Error("could not count users", "error", countErr)
+		return 1
+	}
+	if userCount == 0 {
+		if cfg.BootstrapAdminPassword == "" {
+			cancelBootstrap()
+			logger.Error("no users exist and RH_BOOTSTRAP_ADMIN_PASSWORD is not set")
+			return 1
+		}
+		passwordHash, hashErr := auth.HashPassword(cfg.BootstrapAdminPassword)
+		if hashErr != nil {
+			cancelBootstrap()
+			logger.Error("bootstrap admin password is invalid", "error", hashErr)
+			return 1
+		}
+		if _, createErr := database.CreateUser(
+			bootstrapCtx,
+			cfg.BootstrapAdminName,
+			cfg.BootstrapAdminDisplay,
+			"admin",
+			passwordHash,
+		); createErr != nil {
+			cancelBootstrap()
+			logger.Error("could not create bootstrap admin", "error", createErr)
+			return 1
+		}
+		logger.Info("bootstrap admin created", "name", cfg.BootstrapAdminName)
+	}
+	cancelBootstrap()
+
+	webRoot, err := filepath.Abs(cfg.WebRoot)
+	if err != nil {
+		logger.Error("web root path is invalid", "error", err)
+		return 1
+	}
+	if _, statErr := os.Stat(filepath.Join(webRoot, "index.html")); statErr != nil {
+		logger.Warn("web root does not contain index.html", "web_root", webRoot)
+	}
+
+	api := httpapi.New(database, httpapi.Config{
+		WebRoot:    webRoot,
+		Version:    version,
+		BuildID:    buildID,
+		SessionTTL: cfg.SessionTTL,
+	})
+	server := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           api,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errorChannel := make(chan error, 1)
+	go func() {
+		logger.Info("control plane listening", "addr", cfg.HTTPAddr, "version", version, "build_id", buildID)
+		errorChannel <- server.ListenAndServe()
+	}()
+
+	select {
+	case serverErr := <-errorChannel:
+		if serverErr != nil && !errors.Is(serverErr, http.ErrServerClosed) {
+			logger.Error("http server failed", "error", serverErr)
+			return 1
+		}
+	case <-ctx.Done():
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelShutdown()
+		if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
+			logger.Error("graceful shutdown failed", "error", shutdownErr)
+			return 1
+		}
+	}
+	return 0
+}
+
+func main() {
+	os.Exit(run())
+}

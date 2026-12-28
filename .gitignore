@@ -17,6 +17,7 @@ coverage/
 # Secrets and local state
 .env
 .env.*
+!.env.example
 *.secret
 .secrets/
 .work/
