@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 产品工作名 | RenameHub（正式品牌待定） |
-| 文档状态 | V1.0 评审基线；功能范围以《02-功能覆盖矩阵_V1.0.csv》逐项确认 |
+| 文档状态 | V1.0 评审基线；2026-12-28 纳入 Windows 10 22H2 支持并明确 Windows 7/XP 边界 |
 | 日期 | 2026-12-28 |
 | 验收管理 | AcceptanceHub 项目 `RENAME`，本产品开发方使用 `dev` 角色 |
 | 关联文档 | 02 功能覆盖矩阵、03 技术架构、04 M0 验证计划、05 AcceptanceHub 接入规范 |
@@ -75,6 +75,7 @@ RenameHub 是面向集团/多组织的**文件命名治理与安全批处理平�
 - 文件内容编辑、文档管理系统（DMS/ECM）、PDM/PLM 全量集成。
 - 永久删除文件（默认不提供删除操作）。
 - 移动端原生 App、macOS/Linux 桌面客户端。
+- 当前 Electron/Go/Vue 3 技术栈下的 Windows 7、Windows 8/8.1、Windows XP 桌面客户端（如客户必须，需另立“传统系统客户端”项目，见 §5.5）。
 - 在浏览器没有本地服务的情况下直接访问本机任意磁盘。
 - 无沙箱的任意脚本执行，或由 AI 直接生成并执行可执行代码。
 - 自动猜测或修改文件内部业务字段（例如图纸标题栏、PDF 文本内容）作为必需能力；可做后续元数据插件。
@@ -126,6 +127,24 @@ RenameHub 是面向集团/多组织的**文件命名治理与安全批处理平�
 - 中央 Web 看到的 Agent 目录必须在授权根（scope）内；不得越权浏览任意路径。
 - 未授权/未注册的 Agent 不能接收任务；Agent 只主动出站连接中央服务，默认不要求入站端口。
 - Web 端必须显示任务、预览、规则版本、审批状态、执行结果和审计；文件内容不进入中央数据库。
+
+### 5.5 操作系统支持边界
+
+| 系统 | V1.0 支持结论 | 说明 |
+|---|---|---|
+| Windows 11 x64 | 支持 | 当前验收机为 Windows 11（26200）；Windows 11 23H2/24H2/25H2 进入测试矩阵 |
+| Windows 10 22H2 x64 | 支持（用户明确要求） | 微软对 Windows 10 的常规支持已于 2025-10-14 结束；延续安全更新需 ESU/企业协议，交付时需客户确认风险与维护责任 |
+| Windows Server 2022/2025 x64 | 支持 | 服务端、Docker 宿主和构建/测试环境 |
+| Windows 7 SP1 / Windows 8 / 8.1 | 不在当前 V1.0 五种交付形态内 | Electron 23 起移除 Windows 7/8/8.1 支持；Electron 22 是最后一个支持版本，且已在 2023-05-30 停止维护。技术上可用已停更的旧运行时做出“能运行”的旧版，但不适合作为集团级商用主线；如客户强制要求，需另立传统客户端项目（C++ Win32 UI/旧工具链/功能与安全边界单独评审） |
+| Windows XP | 不在当前 V1.0，且不建议纳入 | 当前 Chromium/Electron、Go 1.21+、Vue 3（不支持 IE11）和现代 TLS/浏览器安全模型均无法满足；只能另做极简 Win32 工具，不能作为本产品等价交付形态 |
+
+参考依据：
+
+- [Electron：Windows 7/8/8.1 支持结束通知](https://www.electronjs.org/blog/windows-7-to-8-1-deprecation-notice)
+- [Go 1.21 Windows 支持要求](https://go.dev/doc/go1.21#windows)
+- [Vue 3 浏览器支持（不支持 IE11）](https://vuejs.org/about/faq.html)
+
+说明：普通用户电脑安装的是 Electron + C++ Hub/Agent；Go 控制面只部署在 Docker/Linux 或受支持的 Windows Server 上，因此 Go 的 Windows 7 限制不是客户端形态的主要障碍，客户端的主要障碍是 Electron/Chromium 运行时。
 
 ## 6. 核心场景
 
@@ -200,7 +219,7 @@ RenameHub 是面向集团/多组织的**文件命名治理与安全批处理平�
 | 编号 | 要求 | 目标与验证 |
 |---|---|---|
 | NFR-INST-01 | 用户端零额外运行环境 | Windows 包自包含 Electron、C++ 引擎和所需运行库；不要求用户安装 Go/Java/.NET/Node/Python；Docker 形态由镜像提供服务器运行环境 |
-| NFR-COMP-01 | 目标平台 | Windows 11 x64（当前验收机 Windows 11 26200）、Windows Server 2022/2025 x64；Edge/Chrome 当前主版本；Linux amd64 Docker（arm64 视客户环境） |
+| NFR-COMP-01 | 目标平台 | Windows 11 x64（当前验收机 Windows 11 26200）、Windows 10 22H2 x64（用户明确要求，需 ESU/风险确认）、Windows Server 2022/2025 x64；Edge/Chrome 当前主版本；Linux amd64 Docker（arm64 视客户环境） |
 | NFR-COMP-02 | 文件系统 | NTFS 本地盘、SMB 2/3 共享、USB 盘；ReFS/exFAT 需单列验证；无 ACL/ADS 的介质必须正确降级提示 |
 | NFR-PERF-01 | 500GB+ 大目录可用 | 对 500GB+ 数据（文件数量按 M0 实测/双方确认）可扫描、预览；界面不冻结；启动后 2 秒内出现进度/首批结果；取消 2 秒内有反馈 |
 | NFR-PERF-02 | 流式与内存 | 不一次性加载全部条目；设计目标为 100 万条目下 C++ 引擎工作集不超过 2GB；无 OOM；元数据按需读取 |
@@ -270,7 +289,8 @@ RenameHub 是面向集团/多组织的**文件命名治理与安全批处理平�
 | O-03 | 500GB 执行测试卷 | 需要另行提供或使用合成数据替代 |
 | O-04 | 正式产品名/品牌 | 工作名 RenameHub |
 | O-05 | 代码签名证书/签名方式 | M0 可先验证流程；最终发布必须有签名 |
-| O-06 | Windows 10 22H2 是否纳入支持 | 默认 V1.0 主支持 Windows 11 + Server 2022/2025 |
+| O-06 | Windows 10 22H2 是否纳入支持 | 已确认纳入（2026-12-28）；需补 Windows 10 测试环境并记录 ESU/OS 生命周期责任 |
 | O-07 | 是否要求 Windows 11 一级右键菜单 | 默认 V1.0 只做经典菜单，MSIX 后续 |
 | O-08 | 企业 IdP 类型（AD/LDAP/OIDC/SAML）和许可证模式 | V1.0 至少支持本地账号、OIDC/SAML、LDAP/AD；具体优先级由客户环境确认 |
 | O-09 | AcceptanceHub 首批工单 | 平台当前无工单；需 qs/admin 或 bb/wb 建单才能走正式证据验收 |
+| O-10 | 是否另立 Windows 7/XP 传统客户端 | 默认不纳入 V1.0；如客户强制要求，另立项目、单列交付物与安全豁免，不改变当前五种形态的范围 |
