@@ -18,7 +18,7 @@
 - 中央 Web：Go 服务；文件执行通过容器内 Linux Agent 或已授权端点 Agent，不直接访问用户本机磁盘。
 - 右键菜单：先做经典 Windows 菜单；MSIX/稀疏包为后续增强，不阻塞 v1.0。
 - 五种交付形态：Docker/Web、MSI、NSIS、单文件便携、ZIP 便携。
-- 操作系统：V1.0 支持 Windows 10 22H2 x64 与 Windows 11 x64（Win10 需 ESU/风险确认）；Windows 7/8/8.1/XP 不在当前 Electron 技术栈的五种形态内，除非用户另行批准独立传统客户端项目。
+- 操作系统：V1.0 支持 Windows 10 22H2 x64 与 Windows 11 x64（Win10 需 ESU/风险确认）；Windows 7/8/8.1/XP 不支持，不另立传统客户端。
 
 ## 安全与数据约束
 
