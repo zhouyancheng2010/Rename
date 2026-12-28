@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
-import { Clock, Files, Lock, Monitor } from "@element-plus/icons-vue";
+import { Clock, Files, Lock, Monitor, Moon, Sunny } from "@element-plus/icons-vue";
 import { getHealth, type Health } from "./api";
+import { theme, toggleTheme } from "./theme";
 
 const route = useRoute();
 const health = ref<Health | null>(null);
@@ -90,6 +91,18 @@ onMounted(async () => {
           <p>{{ route.meta.subtitle }}</p>
         </div>
         <div class="topbar-right">
+          <button
+            type="button"
+            class="theme-toggle"
+            :title="theme === 'light' ? '切换为深色模式' : '切换为浅色模式'"
+            :aria-label="theme === 'light' ? '切换为深色模式' : '切换为浅色模式'"
+            @click="toggleTheme"
+          >
+            <el-icon>
+              <component :is="theme === 'light' ? Moon : Sunny" />
+            </el-icon>
+            <span>{{ theme === "light" ? "深色模式" : "浅色模式" }}</span>
+          </button>
           <span class="mode-chip">
             <el-icon><Monitor /></el-icon>
             本机模式

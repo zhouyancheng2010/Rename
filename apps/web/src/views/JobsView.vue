@@ -136,10 +136,10 @@ onMounted(loadJobs);
   flex-direction: column;
   min-height: 128px;
   padding: 17px 18px;
-  background: #fff;
-  border: 1px solid #e6edf7;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
   border-radius: 16px;
-  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--rh-shadow);
 }
 
 .stat-label {
@@ -149,7 +149,7 @@ onMounted(loadJobs);
 
 .stat-card strong {
   margin-top: 11px;
-  color: #0f172a;
+  color: var(--rh-ink);
   font-size: 30px;
   line-height: 1;
   font-weight: 700;
@@ -158,35 +158,35 @@ onMounted(loadJobs);
 .stat-hint {
   margin-top: auto;
   padding-top: 12px;
-  color: #94a3b8;
+  color: var(--rh-muted-light);
   font-size: 11px;
 }
 
 .stat-success {
-  background: linear-gradient(135deg, #ffffff 35%, #f0fdf4);
-  border-color: #dcfce7;
+  background: linear-gradient(135deg, var(--rh-surface) 35%, var(--rh-success-soft));
+  border-color: var(--rh-success-border);
 }
 
 .stat-success strong {
-  color: #059669;
+  color: var(--rh-success-ink);
 }
 
 .stat-partial {
-  background: linear-gradient(135deg, #ffffff 35%, #fffbeb);
-  border-color: #fef3c7;
+  background: linear-gradient(135deg, var(--rh-surface) 35%, var(--rh-warning-soft));
+  border-color: var(--rh-warning-border);
 }
 
 .stat-partial strong {
-  color: #d97706;
+  color: var(--rh-warning-ink);
 }
 
 .stat-failed {
-  background: linear-gradient(135deg, #ffffff 35%, #fef2f2);
-  border-color: #fee2e2;
+  background: linear-gradient(135deg, var(--rh-surface) 35%, var(--rh-danger-soft));
+  border-color: var(--rh-danger-border);
 }
 
 .stat-failed strong {
-  color: #dc2626;
+  color: var(--rh-danger-ink);
 }
 
 .jobs-panel {
@@ -194,13 +194,13 @@ onMounted(loadJobs);
 }
 
 .job-id {
-  color: #334155;
+  color: var(--rh-ink-soft);
   font-family: "Cascadia Code", Consolas, monospace;
   font-size: 12px;
 }
 
 .muted-text {
-  color: #64748b;
+  color: var(--rh-muted);
   font-size: 12px;
 }
 
@@ -217,14 +217,14 @@ onMounted(loadJobs);
   place-items: center;
   width: 52px;
   height: 52px;
-  color: #3b82f6;
+  color: var(--rh-blue);
   font-size: 25px;
-  background: #eff6ff;
+  background: var(--rh-blue-soft);
   border-radius: 50%;
 }
 
 .jobs-empty strong {
-  color: #334155;
+  color: var(--rh-ink-soft);
   font-size: 14px;
 }
 
@@ -236,7 +236,7 @@ onMounted(loadJobs);
 
 .jobs-note {
   margin: 14px 0 0;
-  color: #94a3b8;
+  color: var(--rh-muted-light);
   font-size: 12px;
   line-height: 1.6;
 }
