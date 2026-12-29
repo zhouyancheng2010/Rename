@@ -418,6 +418,11 @@ onMounted(async () => {
             <span class="drawer-path-value" :title="detailSourceDir">{{ detailSourceDir }}</span>
             <button type="button" class="btn-link" @click="copyText(detailSourceDir, '源目录')">复制</button>
           </p>
+          <p v-if="detail && detail.output_mode && detail.output_mode !== 'inplace'" class="drawer-path">
+            <span class="drawer-path-label">{{ detail.output_mode === "move" ? "移动到" : "另存到" }}</span>
+            <span class="drawer-path-value" :title="detail.output_dir">{{ detail.output_dir }}</span>
+            <button type="button" class="btn-link" @click="copyText(detail.output_dir || '', '目标目录')">复制</button>
+          </p>
         </div>
         <button type="button" class="icon-button" aria-label="关闭" @click="drawerOpen = false">
           <el-icon><CircleClose /></el-icon>

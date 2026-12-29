@@ -418,6 +418,18 @@ const TRIM_MODES: Record<string, string> = {
   end: "结尾",
 };
 
+const NUMBER_MODES: Record<string, string> = {
+  number: "数字",
+  alpha: "字母",
+  random: "随机字符",
+  time: "时间",
+};
+
+const CHINESE_MODES: Record<string, string> = {
+  simplified: "繁体转简体",
+  traditional: "简体转繁体",
+};
+
 export function ruleParameters(rule: ApiRule): RuleParameter[] {
   switch (rule.type) {
     case "strip_prefix":
@@ -443,12 +455,24 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
     case "add_suffix":
       return [{ label: "文本", value: rule.text ?? "", code: true }];
     case "numbering":
+      if ((rule.mode ?? "number") !== "number") {
+        return [
+          { value: NUMBER_MODES[rule.mode ?? "number"] ?? rule.mode ?? "数字" },
+          ...(rule.mode === "time"
+            ? [{ label: "格式", value: rule.format ?? "yyyyMMdd", code: true }]
+            : []),
+          ...(rule.mode === "random"
+            ? [{ label: "位数", value: String(rule.padding ?? 6) }]
+            : []),
+          { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
+        ];
+      }
       return [
         { label: "起始", value: String(rule.start ?? 1) },
         { label: "步长", value: String(rule.step ?? 1) },
         { label: "补零", value: `${rule.padding ?? 0} 位` },
         { label: "分隔符", value: rule.separator ?? "-", code: true },
-        { value: rule.position === "suffix" ? "放在末尾" : "放在开头" },
+        { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
       ];
     case "date":
       return [
@@ -460,6 +484,29 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
       return [{ label: "模板", value: rule.text ?? "", code: true }];
     case "parent_name":
       return [];
+    case "name_list": {
+      const names = (rule.text ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      return [
+        { label: "名称表", value: `${names.length} 个名称` },
+        ...(names.length > 0 ? [{ value: names.slice(0, 3).join("、") + (names.length > 3 ? "…" : "") }] : []),
+      ];
+    }
+    case "delete_position":
+      return [
+        { label: "起始", value: String(rule.start ?? 1) },
+        { label: "字符数", value: String(rule.step ?? 1) },
+        { value: rule.position === "suffix" ? "从末尾删除" : "从开头删除" },
+      ];
+    case "chinese_convert":
+      return [{ value: CHINESE_MODES[rule.mode ?? "simplified"] ?? rule.mode ?? "繁体转简体" }];
+    case "extension":
+      return [
+        { label: "新扩展名", value: rule.text ?? "", code: true },
+        { value: rule.mode === "replace" ? "替换" : "自定义" },
+      ];
     default:
       return [];
   }
