@@ -3,9 +3,13 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <shobjidl.h>
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -108,12 +112,196 @@ void PrintUsage() {
             << "  --port <port>               default 18420\n"
             << "  --data-dir <path>           default LOCALAPPDATA/RenameHub/data\n"
             << "  --web-root <path>           default <exe-dir>/web\n"
+            << "  --pick <file|folder>        show the native Windows picker\n"
             << "  --version\n"
             << "  --help\n";
 }
 
 bool IsLoopbackHost(const std::string& host) {
   return host == "127.0.0.1" || host == "localhost" || host == "::1";
+}
+
+std::wstring CurrentExecutablePathW() {
+  std::wstring buffer(32768, L'\0');
+  const DWORD length = GetModuleFileNameW(nullptr, buffer.data(),
+                                          static_cast<DWORD>(buffer.size()));
+  if (length == 0 || length >= buffer.size()) {
+    return {};
+  }
+  buffer.resize(length);
+  return buffer;
+}
+
+// Runs inside a short-lived child process spawned by the Hub. It shows the
+// real Windows Explorer dialog and writes the selected absolute paths
+// (UTF-8, one per line) to --out.
+int RunNativePicker(const std::string& mode, const std::string& outPath,
+                    bool multiple) {
+  const HRESULT init =
+      CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  IFileOpenDialog* dialog = nullptr;
+  const HRESULT createResult = CoCreateInstance(
+      CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+      IID_IFileOpenDialog, reinterpret_cast<void**>(&dialog));
+  if (FAILED(createResult) || dialog == nullptr) {
+    if (SUCCEEDED(init)) {
+      CoUninitialize();
+    }
+    return 3;
+  }
+  DWORD options = 0;
+  dialog->GetOptions(&options);
+  options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+  if (multiple) {
+    options |= FOS_ALLOWMULTISELECT;
+  }
+  if (mode == "folder") {
+    options |= FOS_PICKFOLDERS;
+  } else {
+    options |= FOS_FILEMUSTEXIST;
+  }
+  dialog->SetOptions(options);
+  dialog->SetTitle(mode == "folder" ? L"选择文件夹" : L"选择文件");
+  const HRESULT showResult = dialog->Show(nullptr);
+  std::string output;
+  int exitCode = 1;
+  if (SUCCEEDED(showResult)) {
+    IShellItemArray* results = nullptr;
+    if (SUCCEEDED(dialog->GetResults(&results)) && results != nullptr) {
+      DWORD count = 0;
+      results->GetCount(&count);
+      for (DWORD index = 0; index < count; ++index) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(results->GetItemAt(index, &item)) && item != nullptr) {
+          PWSTR path = nullptr;
+          if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) &&
+              path != nullptr) {
+            output += rh::PathToUtf8(std::filesystem::path(path));
+            output += "\n";
+            CoTaskMemFree(path);
+          }
+          item->Release();
+        }
+      }
+      results->Release();
+      if (!output.empty()) {
+        exitCode = 0;
+      }
+    }
+  }
+  dialog->Release();
+  if (SUCCEEDED(init)) {
+    CoUninitialize();
+  }
+  std::ofstream file(rh::Utf8ToPath(outPath), std::ios::binary | std::ios::trunc);
+  if (file) {
+    file.write(output.data(), static_cast<std::streamsize>(output.size()));
+    file.close();
+  }
+  return exitCode;
+}
+
+struct PickerWindowSearch {
+  DWORD pid = 0;
+  HWND window = nullptr;
+};
+
+BOOL CALLBACK FindPickerWindowProc(HWND hwnd, LPARAM lParam) {
+  auto* search = reinterpret_cast<PickerWindowSearch*>(lParam);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == search->pid && IsWindowVisible(hwnd)) {
+    wchar_t title[128] = {0};
+    GetWindowTextW(hwnd, title, 128);
+    if (wcsstr(title, L"选择") != nullptr) {
+      search->window = hwnd;
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+// The Hub runs in the background, so the picker dialog can open behind the
+// browser. Poll briefly for the dialog window and bring it to the front.
+void BringPickerToFront(HANDLE process) {
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+      return;
+    }
+    PickerWindowSearch search;
+    search.pid = GetProcessId(process);
+    EnumWindows(FindPickerWindowProc, reinterpret_cast<LPARAM>(&search));
+    if (search.window != nullptr) {
+      SetForegroundWindow(search.window);
+      BringWindowToTop(search.window);
+      return;
+    }
+    Sleep(100);
+  }
+}
+
+std::vector<std::string> RunPickerChild(const std::string& mode, bool multiple,
+                                        std::string& error) {
+  error.clear();
+  std::vector<std::string> paths;
+  const std::wstring exe = CurrentExecutablePathW();
+  if (exe.empty()) {
+    error = "could not resolve hub executable path";
+    return paths;
+  }
+  wchar_t tempDirectory[MAX_PATH] = {0};
+  const DWORD tempLength = GetTempPathW(MAX_PATH, tempDirectory);
+  if (tempLength == 0 || tempLength >= MAX_PATH) {
+    error = "could not resolve temp directory";
+    return paths;
+  }
+  const std::filesystem::path outputPath =
+      std::filesystem::path(tempDirectory) /
+      (std::wstring(L"renamehub-pick-") +
+       rh::Utf8ToPath(rh::GenerateRandomHex(8)).wstring() + L".txt");
+  std::wstring command = L"\"" + exe + L"\" --pick " +
+                         (mode == "folder" ? L"folder" : L"file") +
+                         L" --out \"" + outputPath.wstring() + L"\"";
+  if (!multiple) {
+    command += L" --single";
+  }
+  std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+  mutableCommand.push_back(L'\0');
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+    error = "could not start native picker";
+    return paths;
+  }
+  BringPickerToFront(process.hProcess);
+  const DWORD wait = WaitForSingleObject(process.hProcess, 600000);
+  if (wait == WAIT_TIMEOUT) {
+    TerminateProcess(process.hProcess, 1);
+    WaitForSingleObject(process.hProcess, 5000);
+  }
+  DWORD exitCode = 0;
+  GetExitCodeProcess(process.hProcess, &exitCode);
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  if (exitCode == 0) {
+    std::ifstream input(outputPath, std::ios::binary);
+    std::string line;
+    while (std::getline(input, line)) {
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      if (!line.empty()) {
+        paths.push_back(line);
+      }
+    }
+  } else if (exitCode != 1) {
+    error = "native picker failed";
+  }
+  std::error_code ignored;
+  std::filesystem::remove(outputPath, ignored);
+  return paths;
 }
 
 std::string MimeTypeFor(const std::string& fileName) {
@@ -159,6 +347,26 @@ int main() {
         rh::PathToUtf8(std::filesystem::path(wideArguments[index])));
   }
   LocalFree(wideArguments);
+
+  if (arguments.size() >= 2 && arguments[1] == "--pick") {
+    std::string mode = "file";
+    std::string outPath;
+    bool multiple = true;
+    for (std::size_t index = 2; index < arguments.size(); ++index) {
+      const std::string& argument = arguments[index];
+      if (argument == "--pick" && index + 1 < arguments.size()) {
+        mode = arguments[++index];
+      } else if (argument == "--out" && index + 1 < arguments.size()) {
+        outPath = arguments[++index];
+      } else if (argument == "--single") {
+        multiple = false;
+      }
+    }
+    if (outPath.empty()) {
+      return 2;
+    }
+    return RunNativePicker(mode, outPath, multiple);
+  }
 
   std::string host = "127.0.0.1";
   int port = 18420;
@@ -324,6 +532,45 @@ int main() {
     SendJson(response, status, result);
   });
 
+  server.Post("/api/v1/dialog/pick", [&](const httplib::Request& request,
+                                         httplib::Response& response) {
+    if (!requireAuth(request, response)) {
+      return;
+    }
+    bool ok = false;
+    const json body = ParseBodyOrError(request, response, ok);
+    if (!ok) {
+      return;
+    }
+    std::string mode = "file";
+    bool multiple = true;
+    if (body.is_object()) {
+      if (body.contains("mode") && body["mode"].is_string()) {
+        mode = body["mode"].get<std::string>();
+      }
+      if (body.contains("multiple") && body["multiple"].is_boolean()) {
+        multiple = body["multiple"].get<bool>();
+      }
+    }
+    if (mode != "file" && mode != "folder") {
+      SendApiError(response, 422, "invalid_request",
+                   "mode must be file or folder");
+      return;
+    }
+    std::string error;
+    const std::vector<std::string> paths =
+        RunPickerChild(mode, multiple, error);
+    if (!error.empty()) {
+      SendApiError(response, 500, "picker_failed", error);
+      return;
+    }
+    json list = json::array();
+    for (const std::string& path : paths) {
+      list.push_back(path);
+    }
+    SendJson(response, 200, json{{"ok", true}, {"data", {{"paths", list}}}});
+  });
+
   server.Post("/api/v1/preview", [&](const httplib::Request& request,
                                      httplib::Response& response) {
     if (!requireAuth(request, response)) {
@@ -429,6 +676,20 @@ int main() {
     std::string errorCode;
     std::string errorMessage;
     const json result = hub.Jobs(limit, status, errorCode, errorMessage);
+    SendJson(response, status, result);
+  });
+
+  server.Delete("/api/v1/jobs", [&](const httplib::Request& request,
+                                    httplib::Response& response) {
+    if (!requireAuth(request, response)) {
+      return;
+    }
+    int status = 200;
+    std::string errorCode;
+    std::string errorMessage;
+    int deleted = 0;
+    const json result =
+        hub.ClearJobs(deleted, status, errorCode, errorMessage);
     SendJson(response, status, result);
   });
 

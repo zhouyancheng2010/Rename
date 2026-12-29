@@ -137,11 +137,40 @@ try {
   if (!templateSubtitle.includes("已套用模板")) {
     throw new Error("template preview did not mention the applied template");
   }
+  const previewRules = (await page.locator(".preview-rules").innerText()).replace(/\s+/g, " ").trim();
+  console.log(`TEMPLATE_PREVIEW_RULES=${previewRules}`);
+  if (!previewRules.includes("执行规则") || !previewRules.includes("模板")) {
+    throw new Error("template preview did not show the executing rules and source");
+  }
   console.log(`TEMPLATE_PREVIEW_SCREENSHOT=${await screenshot("jz-template-preview.png")}`);
   await page.locator(".preview-modal .modal-close").click();
   await page.locator(".preview-modal").waitFor({ state: "hidden", timeout: 10000 });
   await page.locator(".template-active").waitFor({ timeout: 10000 });
   console.log(`TEMPLATE_ACTIVE=${(await page.locator(".template-active").innerText()).replace(/\s+/g, " ").trim().slice(0, 120)}`);
+  const currentRules = (await page.locator(".current-rules").innerText()).replace(/\s+/g, " ").trim();
+  console.log(`CURRENT_RULES=${currentRules}`);
+  if (!currentRules.includes("模板") || !currentRules.includes("1 条")) {
+    throw new Error("current rules strip did not reflect the applied template");
+  }
+
+  // 8. Clear job history
+  await page.goto(`${baseUrl}/#/jobs`, { waitUntil: "load", timeout: 60000 });
+  await page.getByText("任务列表").waitFor({ timeout: 20000 });
+  await page.waitForTimeout(600);
+  const jobsBeforeClear = await page.locator(".jobs-table .el-table__row").count();
+  console.log(`JOBS_BEFORE_CLEAR=${jobsBeforeClear}`);
+  if (jobsBeforeClear > 0) {
+    await page.getByRole("button", { name: "清空记录" }).click();
+    await page.locator(".el-message-box__btns .el-button--primary").click();
+    await page.waitForTimeout(1500);
+    const jobsAfterClear = await page.locator(".jobs-table .el-table__row").count();
+    const emptyVisible = await page.getByText("还没有任务记录").count();
+    console.log(`JOBS_AFTER_CLEAR=${jobsAfterClear}`);
+    console.log(`JOBS_EMPTY_VISIBLE=${emptyVisible}`);
+    if (jobsAfterClear !== 0 || emptyVisible === 0) {
+      throw new Error("clearing job history did not empty the list");
+    }
+  }
 
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) {

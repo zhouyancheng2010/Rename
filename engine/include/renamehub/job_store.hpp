@@ -60,6 +60,7 @@ class JobStore {
               std::string& code, std::string& message);
   bool ListJobs(int limit, std::vector<JobSummary>& jobs,
                 std::string& code, std::string& message);
+  bool ClearJobs(int& deleted, std::string& code, std::string& message);
 
  private:
   bool ExecLocked(const char* sql, std::string& code, std::string& message);

@@ -7,13 +7,14 @@ import {
   CircleCheck,
   CircleClose,
   Clock,
+  Delete,
   Refresh,
   RefreshLeft,
   Search,
   Tickets,
   Warning,
 } from "@element-plus/icons-vue";
-import { getJob, listJobs, undoJob, type Job, type JobSummary } from "../api";
+import { clearJobs, getJob, listJobs, undoJob, type Job, type JobSummary } from "../api";
 import NameDiff from "../components/NameDiff.vue";
 import RuleSummary from "../components/RuleSummary.vue";
 import {
@@ -50,6 +51,7 @@ const detailLoading = ref(false);
 const detailError = ref("");
 const detail = ref<Job | null>(null);
 const undoing = ref(false);
+const clearing = ref(false);
 const activeJobId = ref("");
 
 const counts = computed(() => {
@@ -153,6 +155,36 @@ async function loadJobs() {
     ElMessage.error(errorText(error));
   } finally {
     loading.value = false;
+  }
+}
+
+async function clearAllJobs() {
+  if (jobs.value.length === 0) {
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将清空全部 ${jobs.value.length} 条任务记录（只删除历史记录，不会改动已改名的文件）。是否继续？`,
+      "清空任务记录",
+      { confirmButtonText: "清空记录", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
+  clearing.value = true;
+  try {
+    const result = await clearJobs();
+    jobs.value = [];
+    detail.value = null;
+    drawerOpen.value = false;
+    if (route.query.job) {
+      void router.replace({ name: "jobs" });
+    }
+    ElMessage.success(`已清空 ${result.deleted} 条任务记录`);
+  } catch (error) {
+    ElMessage.error(errorText(error));
+  } finally {
+    clearing.value = false;
   }
 }
 
@@ -298,6 +330,14 @@ onMounted(async () => {
             :prefix-icon="Search"
           />
           <el-button :icon="Refresh" :loading="loading" @click="loadJobs">刷新</el-button>
+          <el-button
+            :icon="Delete"
+            :loading="clearing"
+            :disabled="jobs.length === 0"
+            @click="clearAllJobs"
+          >
+            清空记录
+          </el-button>
         </div>
       </div>
 

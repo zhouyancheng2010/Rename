@@ -24,7 +24,7 @@ endif()
 add_executable(rh-hub src/main.cpp)
 target_link_libraries(rh-hub PRIVATE rh_core)
 if(WIN32)
-  target_link_libraries(rh-hub PRIVATE shell32)
+  target_link_libraries(rh-hub PRIVATE shell32 ole32)
 endif()
 target_include_directories(rh-hub SYSTEM PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party"

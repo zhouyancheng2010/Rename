@@ -474,4 +474,42 @@ bool JobStore::ListJobs(int limit, std::vector<JobSummary>& jobs,
   return true;
 }
 
+bool JobStore::ClearJobs(int& deleted, std::string& code,
+                         std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  deleted = 0;
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("BEGIN IMMEDIATE;", code, message)) {
+    return false;
+  }
+  auto rollback = [&]() {
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    ExecLocked("ROLLBACK;", ignoredCode, ignoredMessage);
+  };
+  Statement countStatement;
+  if (!Prepare(db, "SELECT COUNT(*) FROM jobs;", countStatement, code,
+               message)) {
+    rollback();
+    return false;
+  }
+  if (sqlite3_step(countStatement.handle) == SQLITE_ROW) {
+    deleted = sqlite3_column_int(countStatement.handle, 0);
+  }
+  if (!ExecLocked("DELETE FROM job_items;", code, message) ||
+      !ExecLocked("DELETE FROM jobs;", code, message) ||
+      !ExecLocked("COMMIT;", code, message)) {
+    rollback();
+    return false;
+  }
+  return true;
+}
+
 }  // namespace rh

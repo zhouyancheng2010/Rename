@@ -35,6 +35,7 @@ import {
   getSelection,
   listDirectory,
   makeFolders,
+  pickNativePaths,
   previewChanges,
   statPath,
   timeAttributes,
@@ -275,46 +276,58 @@ const browserVisibleEntries = computed(() => {
   });
 });
 
+async function applyPickedPaths(
+  modeValue: "file" | "folder" | "folder-files" | "dir-pick",
+  dirTarget: "mkdir" | "save" | "extract",
+  picked: string[],
+) {
+  if (picked.length === 0) return;
+  if (modeValue === "dir-pick") {
+    const target = picked[0];
+    if (dirTarget === "save") {
+      rename.saveDir = target;
+    } else if (dirTarget === "extract") {
+      extract.outputDir = target;
+    } else {
+      mkdir.parent = target;
+      await refreshMkdirPreview();
+    }
+    return;
+  }
+  if (modeValue === "file") {
+    await addPaths(picked, "file");
+    return;
+  }
+  await addPaths(picked, modeValue === "folder-files" ? "folder-files" : "folder");
+}
+
 async function openBrowser(
   modeValue: "file" | "folder" | "folder-files" | "dir-pick",
   initialPath?: string,
   dirTarget: "mkdir" | "save" | "extract" = "mkdir",
 ) {
-  // Desktop builds use the real Windows Explorer dialog and receive absolute
-  // paths. Plain browsers cannot read absolute paths, so they fall back to
-  // the in-app browser below.
+  // Both the desktop shell and the local web UI use the real Windows Explorer
+  // dialog: desktop via Electron's dialog API, browser via the local Hub's
+  // native picker. Only if both are unavailable do we fall back to the
+  // in-app browser below.
   const bridge = window.renamehubDesktop;
   if (bridge?.pickFiles || bridge?.pickFolders) {
     try {
-      if (modeValue === "dir-pick") {
-        const picked = (await bridge.pickFolders?.()) ?? [];
-        if (picked.length > 0) {
-          const target = picked[0];
-          if (dirTarget === "save") {
-            rename.saveDir = target;
-          } else if (dirTarget === "extract") {
-            extract.outputDir = target;
-          } else {
-            mkdir.parent = target;
-            await refreshMkdirPreview();
-          }
-        }
-        return;
-      }
-      if (modeValue === "file") {
-        const picked = (await bridge.pickFiles?.()) ?? [];
-        if (picked.length > 0) await addPaths(picked, "file");
-        return;
-      }
-      const picked = (await bridge.pickFolders?.()) ?? [];
-      if (picked.length > 0) {
-        await addPaths(picked, modeValue === "folder-files" ? "folder-files" : "folder");
-      }
+      const picked =
+        modeValue === "file"
+          ? ((await bridge.pickFiles?.()) ?? [])
+          : ((await bridge.pickFolders?.()) ?? []);
+      await applyPickedPaths(modeValue, dirTarget, picked);
       return;
     } catch (error) {
       ElMessage.error(errorText(error));
       return;
     }
+  }
+  const nativePicked = await pickNativePaths(modeValue === "file" ? "file" : "folder", true);
+  if (nativePicked !== null) {
+    await applyPickedPaths(modeValue, dirTarget, nativePicked);
+    return;
   }
   browser.mode = modeValue;
   browser.dirTarget = dirTarget;
@@ -742,6 +755,8 @@ const preview = reactive({
   open: false,
   title: "",
   subtitle: "",
+  rules: [] as ApiRule[],
+  ruleSource: "",
   rows: [] as PreviewRow[],
   summary: { ready: 0, conflict: 0, error: 0, unchanged: 0, skipped: 0 },
   confirmLabel: "执行",
@@ -841,6 +856,9 @@ async function startRename() {
       (rename.saveMode === "inplace"
         ? "核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销。"
         : `核对每个新名称；执行后${rename.saveMode === "move" ? "文件会移动到" : "副本会保存到"}：${rename.saveDir.trim()}`);
+    preview.rules = rules;
+    preview.ruleSource =
+      presetName.value && presetRules.value?.length ? `模板「${presetName.value}」` : "手动设置";
     preview.rows = plan.items.map((item) => ({
       old: item.old_name,
       new: item.new_name || item.old_name,
@@ -920,6 +938,8 @@ async function startTime() {
     });
     preview.title = isFolderMode.value ? "预览文件夹时间属性" : "预览文件时间属性";
     preview.subtitle = "时间属性修改后不可撤销，请核对后再执行。";
+    preview.rules = [];
+    preview.ruleSource = "";
     preview.rows = rows;
     preview.summary = {
       ready: rows.filter((row) => row.status === "ready").length,
@@ -1114,6 +1134,8 @@ async function startMkdir() {
   }));
   preview.title = "预览新建文件夹";
   preview.subtitle = "将按以下名称在目标目录中创建文件夹；已存在的同名文件夹会被跳过。";
+  preview.rules = [];
+  preview.ruleSource = "";
   preview.rows = rows;
   preview.summary = {
     ready: rows.filter((row) => row.status === "ready").length,
@@ -1160,6 +1182,22 @@ function applyPresetFromRoute() {
 const activePreset = computed(
   () => RULE_PRESETS.find((preset) => preset.name === presetName.value) || null,
 );
+
+// The single source of truth shown to the user: what will actually run.
+// A template simply fills this list with its pre-configured rules.
+const currentRules = computed<ApiRule[]>(() => {
+  if (presetName.value && presetRules.value && presetRules.value.length > 0) {
+    return presetRules.value;
+  }
+  return buildRenameRules();
+});
+
+const currentRuleSource = computed(() => {
+  if (presetName.value && presetRules.value && presetRules.value.length > 0) {
+    return `模板「${presetName.value}」`;
+  }
+  return currentRules.value.length > 0 ? "手动设置" : "未设置";
+});
 
 function applyPreset(preset: RulePreset) {
   presetRules.value = preset.rules as PresetRule[];
@@ -1470,7 +1508,7 @@ function clearPreset() {
         <template v-if="isRename">
           <div v-if="presetName" class="preset-banner">
             <el-icon><InfoFilled /></el-icon>
-            <span>已套用模板：{{ presetName }}（修改右侧任意设置会取消模板）</span>
+            <span>当前使用模板：{{ presetName }}（下方“当前规则”即模板内容；修改任意设置会改为手动规则并取消模板）</span>
             <button type="button" class="banner-close" @click="clearPreset">×</button>
           </div>
           <div class="panel-tabs" role="tablist" aria-label="改名方式">
@@ -1488,10 +1526,25 @@ function clearPreset() {
             </button>
           </div>
 
+          <div class="current-rules" :class="{ 'is-empty': currentRules.length === 0 }">
+            <div class="current-rules-head">
+              <span class="current-rules-label">当前规则</span>
+              <span class="current-rules-source">{{ currentRuleSource }}</span>
+              <span class="current-rules-count">{{ currentRules.length }} 条</span>
+            </div>
+            <div v-if="currentRules.length > 0" class="current-rules-list">
+              <span v-for="(rule, index) in currentRules" :key="index" class="rule-chip">
+                <span class="rule-chip-index">{{ index + 1 }}</span>
+                <RuleSummary :rule="rule" />
+              </span>
+            </div>
+            <p v-else class="current-rules-empty">在下方页签选择改名方式，或从“模板”页签选一个场景。</p>
+          </div>
+
           <div class="panel-scroll">
             <div v-if="rename.tab === 'templates'" class="panel-section template-panel">
               <p class="p-hint">
-                按场景选一个模板，套用后会自动预览；也可继续在其他页签里微调，修改设置后模板自动取消。
+                模板 = 一组预先配好的规则。套用后这些规则立即成为“当前规则”并自动预览；到其他页签修改设置会改为手动规则（模板取消），不会叠加。
               </p>
               <div v-if="activePreset" class="template-active">
                 <div class="template-active-head">
@@ -2019,6 +2072,14 @@ function clearPreset() {
           <span v-if="preview.summary.error" class="summary-pill is-error">{{ preview.summary.error }} 错误</span>
           <span v-if="preview.summary.skipped" class="summary-pill is-muted">{{ preview.summary.skipped }} 已过滤</span>
         </div>
+        <div v-if="preview.rules.length > 0" class="preview-rules">
+          <span class="preview-rules-label">执行规则</span>
+          <span v-for="(rule, index) in preview.rules" :key="index" class="rule-chip">
+            <span class="rule-chip-index">{{ index + 1 }}</span>
+            <RuleSummary :rule="rule" />
+          </span>
+          <span class="preview-rules-source">来源：{{ preview.ruleSource }}</span>
+        </div>
         <div class="preview-table">
           <div class="preview-row is-head">
             <span class="p-old">{{ isTime ? "当前时间" : "原名称" }}</span>
@@ -2426,6 +2487,83 @@ function clearPreset() {
   color: var(--rh-accent-strong);
   font-weight: 600;
   border-bottom-color: var(--rh-accent);
+}
+
+.current-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 9px 14px;
+  background: var(--rh-surface-2);
+  border-bottom: 1px solid var(--rh-border-soft);
+}
+
+.current-rules-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+}
+
+.current-rules-label {
+  color: var(--rh-ink-2);
+  font-weight: 600;
+}
+
+.current-rules-source {
+  padding: 1px 6px;
+  color: var(--rh-accent-strong);
+  font-size: 10.5px;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 999px;
+}
+
+.current-rules-count {
+  margin-left: auto;
+  color: var(--rh-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.current-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 104px;
+  overflow-y: auto;
+}
+
+.current-rules-list .rule-chip,
+.preview-rules .rule-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 6px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 5px;
+}
+
+.current-rules-list .rule-chip-index,
+.preview-rules .rule-chip-index {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--rh-accent-strong);
+  font-size: 9.5px;
+  font-weight: 600;
+  background: var(--rh-accent-soft);
+  border-radius: 4px;
+}
+
+.current-rules-empty {
+  margin: 0;
+  color: var(--rh-faint);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .panel-scroll {
@@ -2944,6 +3082,25 @@ function clearPreset() {
   flex-wrap: wrap;
   gap: 6px;
   padding: 10px 16px 0;
+}
+
+.preview-rules {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 16px 0;
+  font-size: 11px;
+}
+
+.preview-rules-label {
+  color: var(--rh-ink-2);
+  font-weight: 600;
+}
+
+.preview-rules-source {
+  color: var(--rh-faint);
+  font-size: 10.5px;
 }
 
 .summary-pill {

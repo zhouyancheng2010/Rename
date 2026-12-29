@@ -307,6 +307,28 @@ export function clearSelection(): Promise<{ count: number }> {
   });
 }
 
+export function clearJobs(): Promise<{ deleted: number }> {
+  return request<{ deleted: number }>("/jobs", { method: "DELETE" });
+}
+
+// Opens the native Windows file/folder picker through the local Hub. Returns
+// null when the picker is unavailable so the caller can fall back to the
+// in-app browser.
+export async function pickNativePaths(
+  mode: "file" | "folder",
+  multiple = true,
+): Promise<string[] | null> {
+  try {
+    const data = await request<{ paths: string[] }>("/dialog/pick", {
+      method: "POST",
+      body: JSON.stringify({ mode, multiple }),
+    });
+    return data.paths ?? [];
+  } catch {
+    return null;
+  }
+}
+
 export interface TimeAttributeItem {
   path: string;
   name: string;

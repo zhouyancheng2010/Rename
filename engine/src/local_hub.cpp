@@ -1005,6 +1005,16 @@ nlohmann::json LocalHub::Jobs(int limit, int& http_status, std::string& code,
   return MakeOk(nlohmann::json{{"jobs", std::move(jobs)}});
 }
 
+nlohmann::json LocalHub::ClearJobs(int& deleted, int& http_status,
+                                   std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(job_mutex_);
+  deleted = 0;
+  if (!store_.ClearJobs(deleted, code, message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  return MakeOk(nlohmann::json{{"deleted", deleted}});
+}
+
 nlohmann::json LocalHub::Job(const std::string& job_id, int& http_status,
                              std::string& code, std::string& message) {
   std::lock_guard<std::mutex> lock(job_mutex_);
