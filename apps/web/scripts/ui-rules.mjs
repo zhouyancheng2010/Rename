@@ -22,8 +22,8 @@ page.on("console", (message) => {
 });
 
 async function chooseRuleType(label) {
-  await page.locator(".rule-card .rule-type").first().click();
-  const option = page.locator(".el-select-dropdown__item").filter({ hasText: label }).first();
+  await page.locator(".rule-card .rule-type-toggle").first().click();
+  const option = page.locator(".type-picker .type-option").filter({ hasText: label }).first();
   await option.waitFor({ state: "visible", timeout: 10000 });
   await option.click();
   await page.waitForTimeout(300);
@@ -40,6 +40,20 @@ try {
   await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
   const defaultFirst = await page.locator(".preview-table .el-table__row").first().innerText();
   console.log(`DEFAULT_PREVIEW_FIRST=${defaultFirst.replace(/\s+/g, " ")}`);
+
+  // Sidebar rule toolbox adds a rule directly (rules are expanded, not a dropdown).
+  await page.locator(".sidebar-tool").filter({ hasText: "添加前缀" }).first().click();
+  await page.locator(".rule-card").nth(1).waitFor({ timeout: 10000 });
+  const ruleCountAfterAdd = await page.locator(".rule-card").count();
+  console.log(`SIDEBAR_RULE_ADDED=${ruleCountAfterAdd}`);
+  if (ruleCountAfterAdd !== 2) {
+    throw new Error(`sidebar rule tool did not add a rule: ${ruleCountAfterAdd}`);
+  }
+  await page.locator(".rule-card").nth(1).locator(".rule-action.is-danger").click();
+  await page.waitForTimeout(300);
+  if ((await page.locator(".rule-card").count()) !== 1) {
+    throw new Error("could not remove the rule added from the sidebar");
+  }
 
   await chooseRuleType("查找替换");
   const fieldInputs = page.locator(".rule-card .field-row .el-input__inner");

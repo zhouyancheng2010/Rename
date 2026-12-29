@@ -1,24 +1,45 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { RouterLink, RouterView, useRoute } from "vue-router";
+import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import {
-  ArrowRight,
   Clock,
   Collection,
   DataBoard,
   Files,
   Lock,
-  Monitor,
   Moon,
+  Refresh,
   Sunny,
 } from "@element-plus/icons-vue";
-import { getHealth, listJobs, type Health } from "./api";
+import { getDrives, getHealth, listJobs, type DriveInfo, type Health, type RuleType } from "./api";
+import { RULE_LABELS, RULE_TYPE_GROUPS } from "./rules";
 import { theme, toggleTheme } from "./theme";
+import { formatBytes } from "./utils";
+import { pendingPath, pendingRuleType, workbenchPath } from "./workbenchState";
 
 const route = useRoute();
+const router = useRouter();
 const health = ref<Health | null>(null);
 const healthState = ref<"checking" | "online" | "offline">("checking");
 const jobCount = ref<number | null>(null);
+const drives = ref<DriveInfo[]>([]);
+const drivesLoading = ref(false);
+
+const ruleOptions = RULE_TYPE_GROUPS.flatMap((group) =>
+  group.options.map((option) => ({
+    value: option.value,
+    short: RULE_LABELS[option.value],
+    hint: option.hint,
+  })),
+);
+
+const activeDrive = computed(() => {
+  if (route.name !== "workbench") {
+    return "";
+  }
+  const path = workbenchPath.value.toLowerCase();
+  return drives.value.find((drive) => path.startsWith(drive.root.toLowerCase()))?.root || "";
+});
 
 const healthLabel = computed(() => {
   if (healthState.value === "online") {
@@ -66,9 +87,39 @@ async function refreshJobCount() {
   }
 }
 
+async function loadDrives() {
+  drivesLoading.value = true;
+  try {
+    drives.value = await getDrives();
+  } catch {
+    drives.value = [];
+  } finally {
+    drivesLoading.value = false;
+  }
+}
+
+function openDrive(root: string) {
+  pendingPath.value = root;
+  if (route.name !== "workbench") {
+    void router.push({ name: "workbench" });
+  }
+}
+
+function addRuleFromSidebar(type: RuleType) {
+  pendingRuleType.value = type;
+  if (route.name !== "workbench") {
+    void router.push({ name: "workbench" });
+  }
+}
+
+function driveLabel(drive: DriveInfo) {
+  return drive.label || (drive.type === "fixed" ? "本地磁盘" : "磁盘");
+}
+
 onMounted(() => {
   void refreshHealth();
   void refreshJobCount();
+  void loadDrives();
 });
 
 watch(
@@ -76,6 +127,7 @@ watch(
   () => {
     void refreshHealth();
     void refreshJobCount();
+    void loadDrives();
   },
 );
 </script>
@@ -89,18 +141,6 @@ watch(
           <div class="brand-name">RenameHub</div>
           <div class="brand-tag">北京大学 · 文件命名治理平台</div>
         </div>
-      </div>
-
-      <div class="workspace-switch" title="当前仅连接本机服务">
-        <span class="workspace-icon"><el-icon><Monitor /></el-icon></span>
-        <span class="workspace-copy">
-          <span class="workspace-name">
-            本机工作区
-            <span class="workspace-dot"></span>
-          </span>
-          <span class="workspace-meta">127.0.0.1:18420 · 本地会话</span>
-        </span>
-        <el-icon class="workspace-chevron"><ArrowRight /></el-icon>
       </div>
 
       <div class="nav-section-label">工作台</div>
@@ -128,17 +168,68 @@ watch(
         </RouterLink>
       </nav>
 
+      <section class="sidebar-section sidebar-tools" aria-label="规则工具">
+        <div class="sidebar-section-head">
+          <span>规则工具</span>
+          <span class="sidebar-section-hint">点击添加</span>
+        </div>
+        <div class="sidebar-tool-grid">
+          <button
+            v-for="option in ruleOptions"
+            :key="option.value"
+            type="button"
+            class="sidebar-tool"
+            :title="option.hint"
+            @click="addRuleFromSidebar(option.value)"
+          >
+            {{ option.short }}
+          </button>
+        </div>
+      </section>
+
+      <section class="sidebar-section sidebar-drives" aria-label="本机磁盘">
+        <div class="sidebar-section-head">
+          <span>本机磁盘</span>
+          <button
+            type="button"
+            class="sidebar-refresh"
+            aria-label="刷新磁盘列表"
+            title="刷新磁盘列表"
+            :disabled="drivesLoading"
+            @click="loadDrives"
+          >
+            <el-icon :class="{ 'is-loading': drivesLoading }"><Refresh /></el-icon>
+          </button>
+        </div>
+        <div v-if="drives.length === 0" class="sidebar-empty">未读取到可用磁盘</div>
+        <div v-else class="sidebar-drive-list">
+          <button
+            v-for="drive in drives"
+            :key="drive.root"
+            type="button"
+            class="sidebar-drive"
+            :class="{ 'is-active': activeDrive === drive.root }"
+            :title="`在重命名工作台中打开 ${drive.root}`"
+            @click="openDrive(drive.root)"
+          >
+            <span class="sidebar-drive-letter">{{ drive.letter }}:</span>
+            <span class="sidebar-drive-label">{{ driveLabel(drive) }}</span>
+            <span class="sidebar-drive-free">{{ formatBytes(drive.free_bytes) }}</span>
+          </button>
+        </div>
+      </section>
+
       <div class="sidebar-spacer"></div>
 
       <div class="engine-card">
         <div class="engine-head">
           <span class="engine-dot" :class="{ 'is-offline': healthState === 'offline' }"></span>
-          <span class="engine-name">本机执行引擎</span>
+          <span class="engine-name">本机引擎</span>
           <span class="engine-state">{{ healthState === "online" ? "运行中" : healthState === "offline" ? "未连接" : "检测中" }}</span>
         </div>
         <div class="engine-meta">
-          <span>C++20 Hub <b>{{ versionLabel }}</b></span>
-          <span v-if="health">端口 <b>18420</b></span>
+          <span>127.0.0.1:18420</span>
+          <span><b>{{ versionLabel }}</b></span>
         </div>
         <div class="engine-meta">
           <span>文件内容不出本机</span>
@@ -146,7 +237,7 @@ watch(
       </div>
 
       <div class="sidebar-footer">
-        <span>{{ versionLabel }} · M0 预览</span>
+        <span>{{ versionLabel }}</span>
         <span><el-icon><Lock /></el-icon> 本地模式</span>
       </div>
     </aside>

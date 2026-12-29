@@ -48,6 +48,14 @@ func HashToken(raw string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// SessionPublicID derives a non-reversible identifier for a stored session
+// digest. It is safe to show in the admin console; the token digest itself is
+// never exposed.
+func SessionPublicID(tokenHash string) string {
+	digest := sha256.Sum256([]byte("renamehub-session:" + tokenHash))
+	return hex.EncodeToString(digest[:8])
+}
+
 // NewID returns a random opaque identifier.
 func NewID() (string, error) {
 	buffer := make([]byte, 16)

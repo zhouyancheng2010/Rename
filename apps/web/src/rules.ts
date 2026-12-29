@@ -118,7 +118,7 @@ export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
   },
 ];
 
-const RULE_LABELS: Record<RuleType, string> = {
+export const RULE_LABELS: Record<RuleType, string> = {
   strip_prefix: "去除前缀",
   strip_suffix: "去除后缀",
   trim: "去除首尾空白",

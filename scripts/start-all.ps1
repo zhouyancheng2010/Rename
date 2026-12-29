@@ -170,6 +170,10 @@ try {
   }
 
   Write-Step "Starting C++ Local Hub"
+  $hubHealthUrl = "http://127.0.0.1:" + $hubPort + "/api/v1/health"
+  if (Wait-Health -Url $hubHealthUrl -TimeoutSeconds 15) {
+    Write-Host ("Local Hub is already healthy on port " + $hubPort + " (for example, restarted by the RenameHubAgent service).") -ForegroundColor DarkGray
+  } else {
   Assert-PortFree -Port $hubPort -Label "Local Hub"
   $hubArguments = @(
     "--host", "127.0.0.1",
@@ -193,6 +197,7 @@ try {
       Get-Content -LiteralPath $hubErr -Tail 30 | ForEach-Object { Write-Host $_ }
     }
     throw "Local Hub did not become healthy."
+  }
   }
 
   $localUrl = "http://127.0.0.1:" + $hubPort + "/"

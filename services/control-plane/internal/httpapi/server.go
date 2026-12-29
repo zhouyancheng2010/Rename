@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,11 @@ type Store interface {
 	CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error
 	FindSessionUser(ctx context.Context, tokenHash string) (store.User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
+	TouchSession(ctx context.Context, tokenHash string) error
+	ListUsers(ctx context.Context) ([]store.User, error)
+	ListSessions(ctx context.Context) ([]store.SessionInfo, error)
+	RecordLoginEvent(ctx context.Context, userName, event, ip string) error
+	ListLoginEvents(ctx context.Context, limit int) ([]store.LoginEvent, error)
 }
 
 // Config is the HTTP server configuration.
@@ -55,6 +61,10 @@ func New(backend Store, cfg Config) *Server {
 	mux.HandleFunc("POST /api/v1/auth/login", server.handleLogin)
 	mux.HandleFunc("GET /api/v1/auth/me", server.handleMe)
 	mux.HandleFunc("POST /api/v1/auth/logout", server.handleLogout)
+	mux.HandleFunc("GET /api/v1/users", server.handleUsers)
+	mux.HandleFunc("GET /api/v1/sessions", server.handleSessions)
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}", server.handleRevokeSession)
+	mux.HandleFunc("GET /api/v1/audit", server.handleAudit)
 	mux.HandleFunc("GET /api/", server.handleAPINotFound)
 	mux.HandleFunc("POST /api/", server.handleAPINotFound)
 	mux.HandleFunc("GET /", server.handleStatic)
@@ -159,6 +169,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	request.Name = strings.TrimSpace(request.Name)
 	if request.Name == "" || request.Pass == "" {
+		s.recordAudit(r.Context(), request.Name, "login_failed", clientIP(r))
 		writeError(w, http.StatusUnauthorized, "invalid_credentials",
 			"invalid name or password")
 		return
@@ -166,6 +177,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := s.store.FindUserByName(r.Context(), request.Name)
 	if err != nil {
 		if errors.Is(err, store.ErrUserNotFound) {
+			s.recordAudit(r.Context(), request.Name, "login_failed", clientIP(r))
 			writeError(w, http.StatusUnauthorized, "invalid_credentials",
 				"invalid name or password")
 			return
@@ -176,6 +188,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.VerifyPassword(user.PasswordHash, request.Pass) {
+		s.recordAudit(r.Context(), user.Name, "login_failed", clientIP(r))
 		writeError(w, http.StatusUnauthorized, "invalid_credentials",
 			"invalid name or password")
 		return
@@ -194,6 +207,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			"could not create session")
 		return
 	}
+	s.recordAudit(r.Context(), user.Name, "login_success", clientIP(r))
 	writeOK(w, map[string]any{
 		"token":      rawToken,
 		"token_type": "Bearer",
@@ -228,6 +242,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Use
 			"could not verify session")
 		return store.User{}, "", false
 	}
+	if err := s.store.TouchSession(r.Context(), tokenHash); err != nil {
+		slog.Warn("could not refresh session activity", "error", err)
+	}
 	return user, tokenHash, true
 }
 
@@ -240,7 +257,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	_, tokenHash, ok := s.authenticate(w, r)
+	user, tokenHash, ok := s.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -250,7 +267,163 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			"could not close session")
 		return
 	}
+	s.recordAudit(r.Context(), user.Name, "logout", clientIP(r))
 	writeOK(w, map[string]any{"revoked": true})
+}
+
+func clientIP(r *http.Request) string {
+	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" {
+		if comma := strings.IndexByte(forwarded, ','); comma >= 0 {
+			forwarded = strings.TrimSpace(forwarded[:comma])
+		}
+		if forwarded != "" {
+			return forwarded
+		}
+	}
+	host := r.RemoteAddr
+	if colon := strings.LastIndexByte(host, ':'); colon > 0 {
+		host = host[:colon]
+	}
+	return host
+}
+
+func (s *Server) recordAudit(ctx context.Context, userName, event, ip string) {
+	if err := s.store.RecordLoginEvent(ctx, userName, event, ip); err != nil {
+		slog.Warn("could not record audit event", "event", event, "error", err)
+	}
+}
+
+func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	users, err := s.store.ListUsers(r.Context())
+	if err != nil {
+		slog.Error("listing users failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not list users")
+		return
+	}
+	sessions, err := s.store.ListSessions(r.Context())
+	if err != nil {
+		slog.Error("listing sessions failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not list sessions")
+		return
+	}
+	active := make(map[string]int, len(users))
+	for _, session := range sessions {
+		active[session.UserName]++
+	}
+	payload := make([]map[string]any, 0, len(users))
+	for _, user := range users {
+		payload = append(payload, map[string]any{
+			"id":              user.ID,
+			"name":            user.Name,
+			"display_name":    user.DisplayName,
+			"role":            user.Role,
+			"created_at":      user.CreatedAt.Format(time.RFC3339),
+			"active_sessions": active[user.Name],
+		})
+	}
+	writeOK(w, map[string]any{"users": payload})
+}
+
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	sessions, err := s.store.ListSessions(r.Context())
+	if err != nil {
+		slog.Error("listing sessions failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not list sessions")
+		return
+	}
+	currentID := auth.SessionPublicID(tokenHash)
+	payload := make([]map[string]any, 0, len(sessions))
+	for _, session := range sessions {
+		payload = append(payload, map[string]any{
+			"id":           session.PublicID,
+			"user_name":    session.UserName,
+			"display_name": session.DisplayName,
+			"role":         session.Role,
+			"created_at":   session.CreatedAt.Format(time.RFC3339),
+			"expires_at":   session.ExpiresAt.Format(time.RFC3339),
+			"last_seen_at": session.LastSeenAt.Format(time.RFC3339),
+			"current":      session.PublicID == currentID,
+		})
+	}
+	writeOK(w, map[string]any{"sessions": payload})
+}
+
+func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	publicID := path.Base(r.PathValue("id"))
+	if publicID == "" || publicID == "." || publicID == "/" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "session id is required")
+		return
+	}
+	sessions, err := s.store.ListSessions(r.Context())
+	if err != nil {
+		slog.Error("listing sessions failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not revoke session")
+		return
+	}
+	target := ""
+	for _, session := range sessions {
+		if session.PublicID == publicID {
+			target = session.TokenHash
+			break
+		}
+	}
+	if target == "" {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return
+	}
+	if err := s.store.DeleteSession(r.Context(), target); err != nil {
+		slog.Error("session revoke failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not revoke session")
+		return
+	}
+	s.recordAudit(r.Context(), user.Name, "session_revoked", clientIP(r))
+	writeOK(w, map[string]any{"revoked": true, "id": publicID})
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			limit = parsed
+		}
+	}
+	events, err := s.store.ListLoginEvents(r.Context(), limit)
+	if err != nil {
+		slog.Error("listing audit events failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not list audit events")
+		return
+	}
+	payload := make([]map[string]any, 0, len(events))
+	for _, event := range events {
+		payload = append(payload, map[string]any{
+			"id":         event.ID,
+			"user_name":  event.UserName,
+			"event":      event.Event,
+			"ip":         event.IP,
+			"created_at": event.CreatedAt.Format(time.RFC3339),
+		})
+	}
+	writeOK(w, map[string]any{"events": payload})
 }
 
 func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {

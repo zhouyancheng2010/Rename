@@ -31,15 +31,6 @@ const drives = ref<DriveInfo[]>([]);
 const jobs = ref<JobSummary[]>([]);
 const health = ref<Health | null>(null);
 
-const greeting = computed(() => {
-  const hour = new Date().getHours();
-  if (hour < 6) return "夜深了";
-  if (hour < 12) return "上午好";
-  if (hour < 14) return "中午好";
-  if (hour < 18) return "下午好";
-  return "晚上好";
-});
-
 const todayLabel = computed(() =>
   new Intl.DateTimeFormat("zh-CN", {
     year: "numeric",
@@ -128,11 +119,8 @@ onMounted(loadAll);
 
 <template>
   <div class="dashboard">
-    <div class="page-head">
-      <div>
-        <h2>{{ greeting }}，本机管理员</h2>
-        <p>{{ todayLabel }} · 在这里查看本机文件命名任务与执行引擎状态</p>
-      </div>
+    <div class="dash-toolbar">
+      <span class="dash-toolbar-note">{{ todayLabel }} · 本机文件命名任务与执行引擎状态</span>
       <div class="page-head-actions">
         <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
         <el-button type="primary" :icon="MagicStick" @click="router.push('/workbench')">
@@ -182,7 +170,6 @@ onMounted(loadAll);
       <section class="rh-card recent-card">
         <div class="rh-card-head">
           <div>
-            <div class="rh-eyebrow">最近活动</div>
             <h3 class="rh-card-title">最近任务</h3>
             <p class="rh-card-sub">仅展示最近 100 条本机任务中的前 6 条，点击查看逐项结果</p>
           </div>
@@ -238,7 +225,6 @@ onMounted(loadAll);
         <section class="rh-card storage-card">
           <div class="rh-card-head is-tight">
             <div>
-              <div class="rh-eyebrow">存储</div>
               <h3 class="rh-card-title">磁盘空间</h3>
             </div>
             <span class="rh-pill">{{ drives.length }} 个磁盘</span>
@@ -265,7 +251,6 @@ onMounted(loadAll);
         <section class="rh-card safety-card">
           <div class="rh-card-head is-tight">
             <div>
-              <div class="rh-eyebrow">安全默认</div>
               <h3 class="rh-card-title">执行保护</h3>
             </div>
           </div>
@@ -329,6 +314,18 @@ onMounted(loadAll);
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.dash-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dash-toolbar-note {
+  color: var(--rh-muted);
+  font-size: 12.5px;
 }
 
 .dash-grid {
@@ -439,7 +436,7 @@ onMounted(loadAll);
 .usage-bar span {
   display: block;
   height: 100%;
-  background: linear-gradient(90deg, #6a94ff, var(--rh-accent));
+  background: #94a3b8;
   border-radius: 999px;
   transition: width 0.4s ease;
 }
@@ -571,6 +568,11 @@ onMounted(loadAll);
   }
 
   .page-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .dash-toolbar {
     flex-direction: column;
     align-items: flex-start;
   }

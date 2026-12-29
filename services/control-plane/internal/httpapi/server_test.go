@@ -17,12 +17,15 @@ import (
 type fakeStore struct {
 	users    map[string]store.User
 	sessions map[string]fakeSession
+	events   []store.LoginEvent
 	pingErr  error
 }
 
 type fakeSession struct {
 	userID    string
 	expiresAt time.Time
+	createdAt time.Time
+	lastSeen  time.Time
 }
 
 func (s *fakeStore) Ping(context.Context) error {
@@ -38,7 +41,8 @@ func (s *fakeStore) FindUserByName(_ context.Context, name string) (store.User, 
 }
 
 func (s *fakeStore) CreateSession(_ context.Context, userID, tokenHash string, expiresAt time.Time) error {
-	s.sessions[tokenHash] = fakeSession{userID: userID, expiresAt: expiresAt}
+	now := time.Now()
+	s.sessions[tokenHash] = fakeSession{userID: userID, expiresAt: expiresAt, createdAt: now, lastSeen: now}
 	return nil
 }
 
@@ -58,6 +62,70 @@ func (s *fakeStore) FindSessionUser(_ context.Context, tokenHash string) (store.
 func (s *fakeStore) DeleteSession(_ context.Context, tokenHash string) error {
 	delete(s.sessions, tokenHash)
 	return nil
+}
+
+func (s *fakeStore) TouchSession(_ context.Context, tokenHash string) error {
+	if session, ok := s.sessions[tokenHash]; ok {
+		session.lastSeen = time.Now()
+		s.sessions[tokenHash] = session
+	}
+	return nil
+}
+
+func (s *fakeStore) ListUsers(context.Context) ([]store.User, error) {
+	users := make([]store.User, 0, len(s.users))
+	for _, user := range s.users {
+		users = append(users, user)
+	}
+	return users, nil
+}
+
+func (s *fakeStore) ListSessions(context.Context) ([]store.SessionInfo, error) {
+	sessions := make([]store.SessionInfo, 0, len(s.sessions))
+	for tokenHash, session := range s.sessions {
+		if !session.expiresAt.After(time.Now()) {
+			continue
+		}
+		info := store.SessionInfo{
+			PublicID:  auth.SessionPublicID(tokenHash),
+			TokenHash: tokenHash,
+			CreatedAt: session.createdAt,
+			ExpiresAt: session.expiresAt,
+			LastSeenAt: session.lastSeen,
+		}
+		for _, user := range s.users {
+			if user.ID == session.userID {
+				info.UserName = user.Name
+				info.DisplayName = user.DisplayName
+				info.Role = user.Role
+				break
+			}
+		}
+		sessions = append(sessions, info)
+	}
+	return sessions, nil
+}
+
+func (s *fakeStore) RecordLoginEvent(_ context.Context, userName, event, ip string) error {
+	s.events = append(s.events, store.LoginEvent{
+		ID:        int64(len(s.events) + 1),
+		UserName:  userName,
+		Event:     event,
+		IP:        ip,
+		CreatedAt: time.Now(),
+	})
+	return nil
+}
+
+func (s *fakeStore) ListLoginEvents(_ context.Context, limit int) ([]store.LoginEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	events := make([]store.LoginEvent, 0, limit)
+	for index := len(s.events) - 1; index >= 0 && len(events) < limit; index-- {
+		events = append(events, s.events[index])
+	}
+	return events, nil
 }
 
 func newTestServer(t *testing.T) (*Server, *fakeStore) {
@@ -179,5 +247,92 @@ func TestAuthIsRequired(t *testing.T) {
 	response = performRequest(server, http.MethodGet, "/api/v1/does-not-exist", "", "")
 	if response.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", response.Code)
+	}
+}
+
+func TestConsoleListsUsersSessionsAndAudit(t *testing.T) {
+	server, _ := newTestServer(t)
+	login := performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"admin","pass":"test-password"}`, "")
+	if login.Code != http.StatusOK {
+		t.Fatalf("login status: %d", login.Code)
+	}
+	token := decodeResponse(t, login)["data"].(map[string]any)["token"].(string)
+
+	response := performRequest(server, http.MethodGet, "/api/v1/sessions", "", token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("sessions status: %d; body=%s", response.Code, response.Body.String())
+	}
+	sessions := decodeResponse(t, response)["data"].(map[string]any)["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(sessions))
+	}
+	current := sessions[0].(map[string]any)
+	if current["current"] != true {
+		t.Fatal("current session was not flagged")
+	}
+	sessionID := current["id"].(string)
+	if sessionID == "" || len(sessionID) != 16 {
+		t.Fatalf("unexpected public session id: %q", sessionID)
+	}
+	if _, leaked := current["token_hash"]; leaked {
+		t.Fatal("session payload leaked token hash")
+	}
+
+	response = performRequest(server, http.MethodGet, "/api/v1/users", "", token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("users status: %d", response.Code)
+	}
+	users := decodeResponse(t, response)["data"].(map[string]any)["users"].([]any)
+	if len(users) != 1 || users[0].(map[string]any)["name"] != "admin" {
+		t.Fatalf("unexpected users payload: %v", users)
+	}
+	if users[0].(map[string]any)["active_sessions"].(float64) != 1 {
+		t.Fatalf("expected active_sessions=1, got %v", users[0].(map[string]any)["active_sessions"])
+	}
+
+	response = performRequest(server, http.MethodGet, "/api/v1/audit", "", token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("audit status: %d", response.Code)
+	}
+	events := decodeResponse(t, response)["data"].(map[string]any)["events"].([]any)
+	if len(events) < 1 || events[0].(map[string]any)["event"] != "login_success" {
+		t.Fatalf("unexpected audit payload: %v", events)
+	}
+
+	// A second session can be revoked without touching the caller's session.
+	second := performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"admin","pass":"test-password"}`, "")
+	if second.Code != http.StatusOK {
+		t.Fatalf("second login status: %d", second.Code)
+	}
+	secondToken := decodeResponse(t, second)["data"].(map[string]any)["token"].(string)
+	response = performRequest(server, http.MethodGet, "/api/v1/sessions", "", token)
+	sessions = decodeResponse(t, response)["data"].(map[string]any)["sessions"].([]any)
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 sessions, got %d", len(sessions))
+	}
+	var otherID string
+	for _, item := range sessions {
+		entry := item.(map[string]any)
+		if entry["current"] != true {
+			otherID = entry["id"].(string)
+		}
+	}
+	if otherID == "" {
+		t.Fatal("did not find the second session")
+	}
+	response = performRequest(server, http.MethodDelete, "/api/v1/sessions/"+otherID, "", token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("revoke status: %d; body=%s", response.Code, response.Body.String())
+	}
+	response = performRequest(server, http.MethodGet, "/api/v1/auth/me", "", secondToken)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked session still valid: %d", response.Code)
+	}
+
+	response = performRequest(server, http.MethodGet, "/api/v1/sessions", "", "")
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", response.Code)
 	}
 }

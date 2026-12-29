@@ -29,8 +29,8 @@ function openBlank() {
   <div class="templates-page">
     <div class="page-head">
       <div>
-        <h2>选择一个场景模板</h2>
-        <p>针对常见命名场景的规则预设；套用后仍会进入工作台，由你确认文件与预览结果</p>
+        <h2>场景模板</h2>
+        <p>套用后进入工作台，由你确认文件与预览结果</p>
       </div>
       <div class="page-head-actions">
         <el-button :icon="MagicStick" @click="openBlank">打开空白工作台</el-button>
@@ -42,8 +42,7 @@ function openBlank() {
       <div class="notice-copy">
         <strong>模板只提供规则配置，不会自动执行改名</strong>
         <p>
-          当前本机引擎支持“去除前缀（正则）”与“使用父目录名”两类规则。套用模板后请先预览，
-          确认没有冲突或错误再执行；默认不覆盖、不删除任何已有文件。
+          套用后请先预览，确认没有冲突或错误再执行；默认不覆盖、不删除任何已有文件。
         </p>
       </div>
     </section>
@@ -125,17 +124,17 @@ function openBlank() {
 .templates-page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .notice-card {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  padding: 14px 18px;
-  background: linear-gradient(90deg, var(--rh-accent-soft), transparent 82%), var(--rh-surface);
-  border: 1px solid var(--rh-accent-border);
-  border-radius: 14px;
+  gap: 10px;
+  padding: 11px 14px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border);
+  border-radius: 8px;
 }
 
 .notice-icon {
@@ -175,49 +174,34 @@ function openBlank() {
   position: relative;
   display: flex;
   flex-direction: column;
-  padding: 20px 22px;
+  padding: 18px 20px;
   overflow: hidden;
   background: var(--rh-surface);
   border: 1px solid var(--rh-border);
-  border-radius: 16px;
+  border-radius: 8px;
   box-shadow: var(--rh-shadow-sm);
   transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
 }
 
 .template-card::before {
-  position: absolute;
-  top: 0;
-  right: 0;
-  left: 0;
-  height: 3px;
-  content: "";
-  background: var(--template-accent, var(--rh-accent));
-  opacity: 0.9;
+  display: none;
 }
 
 .template-card::after {
-  position: absolute;
-  top: -70px;
-  right: -60px;
-  width: 190px;
-  height: 190px;
-  pointer-events: none;
-  content: "";
-  background: radial-gradient(circle, var(--template-glow, rgba(47, 107, 255, 0.12)), transparent 68%);
+  display: none;
 }
 
 .template-card:hover {
   border-color: var(--rh-border-strong);
   box-shadow: var(--rh-shadow-md);
-  transform: translateY(-2px);
 }
 
 .template-card.accent-blue {
-  --template-accent: linear-gradient(90deg, #6a94ff, #2f6bff);
-  --template-glow: rgba(47, 107, 255, 0.13);
-  --template-ink: #1e55e6;
-  --template-soft: #eef3ff;
-  --template-border: #d6e2ff;
+  --template-accent: linear-gradient(90deg, #b03a3c, #94070a);
+  --template-glow: rgba(148, 7, 10, 0.1);
+  --template-ink: #94070a;
+  --template-soft: #fdf2f2;
+  --template-border: #f3d6d6;
 }
 
 .template-card.accent-violet {
@@ -455,9 +439,9 @@ function openBlank() {
 }
 
 :global(html.dark) .template-card.accent-blue {
-  --template-ink: #93b4ff;
-  --template-soft: rgba(47, 107, 255, 0.16);
-  --template-border: rgba(96, 165, 250, 0.28);
+  --template-ink: #f2a3a5;
+  --template-soft: rgba(224, 106, 109, 0.16);
+  --template-border: rgba(224, 106, 109, 0.3);
 }
 
 :global(html.dark) .template-card.accent-violet {

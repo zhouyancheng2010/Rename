@@ -29,6 +29,28 @@ type User struct {
 	CreatedAt    time.Time
 }
 
+// SessionInfo is an active session projected for the admin console. TokenHash
+// is never serialized; PublicID is a non-reversible display identifier.
+type SessionInfo struct {
+	PublicID    string
+	TokenHash   string
+	UserName    string
+	DisplayName string
+	Role        string
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	LastSeenAt  time.Time
+}
+
+// LoginEvent is one entry in the login audit trail.
+type LoginEvent struct {
+	ID        int64
+	UserName  string
+	Event     string
+	IP        string
+	CreatedAt time.Time
+}
+
 // Store wraps the PostgreSQL connection pool.
 type Store struct {
 	pool *pgxpool.Pool
@@ -95,6 +117,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON sessions(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS login_events (
+			id BIGSERIAL PRIMARY KEY,
+			user_name TEXT NOT NULL,
+			event TEXT NOT NULL,
+			ip TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
+		`CREATE INDEX IF NOT EXISTS login_events_created_at_idx ON login_events(created_at DESC)`,
 	}
 	for _, statement := range statements {
 		if _, err := tx.Exec(ctx, statement); err != nil {
@@ -201,4 +231,100 @@ func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
 		return fmt.Errorf("delete session: %w", err)
 	}
 	return nil
+}
+
+// TouchSession refreshes the last-seen timestamp for an active session.
+func (s *Store) TouchSession(ctx context.Context, tokenHash string) error {
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE sessions SET last_seen_at = now() WHERE token_hash = $1`, tokenHash); err != nil {
+		return fmt.Errorf("touch session: %w", err)
+	}
+	return nil
+}
+
+// ListUsers returns every account ordered by creation time.
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, name, display_name, role, created_at FROM users ORDER BY created_at`)
+	if err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	defer rows.Close()
+	users := make([]User, 0, 8)
+	for rows.Next() {
+		var user User
+		if err := rows.Scan(&user.ID, &user.Name, &user.DisplayName, &user.Role, &user.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan user: %w", err)
+		}
+		users = append(users, user)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate users: %w", err)
+	}
+	return users, nil
+}
+
+// ListSessions returns unexpired sessions ordered by most recent activity.
+func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT s.token_hash, u.name, u.display_name, u.role, s.created_at, s.expires_at, s.last_seen_at
+		 FROM sessions s
+		 JOIN users u ON u.id = s.user_id
+		 WHERE s.expires_at > now()
+		 ORDER BY s.last_seen_at DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+	sessions := make([]SessionInfo, 0, 8)
+	for rows.Next() {
+		var session SessionInfo
+		if err := rows.Scan(&session.TokenHash, &session.UserName, &session.DisplayName,
+			&session.Role, &session.CreatedAt, &session.ExpiresAt, &session.LastSeenAt); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		session.PublicID = auth.SessionPublicID(session.TokenHash)
+		sessions = append(sessions, session)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sessions: %w", err)
+	}
+	return sessions, nil
+}
+
+// RecordLoginEvent appends one audit trail entry. Failures are reported so the
+// caller can log them, but must not block authentication.
+func (s *Store) RecordLoginEvent(ctx context.Context, userName, event, ip string) error {
+	if _, err := s.pool.Exec(ctx,
+		`INSERT INTO login_events(user_name, event, ip) VALUES($1, $2, $3)`,
+		userName, event, ip); err != nil {
+		return fmt.Errorf("record login event: %w", err)
+	}
+	return nil
+}
+
+// ListLoginEvents returns the most recent audit entries.
+func (s *Store) ListLoginEvents(ctx context.Context, limit int) ([]LoginEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, user_name, event, ip, created_at
+		 FROM login_events ORDER BY created_at DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list login events: %w", err)
+	}
+	defer rows.Close()
+	events := make([]LoginEvent, 0, limit)
+	for rows.Next() {
+		var event LoginEvent
+		if err := rows.Scan(&event.ID, &event.UserName, &event.Event, &event.IP, &event.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan login event: %w", err)
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate login events: %w", err)
+	}
+	return events, nil
 }

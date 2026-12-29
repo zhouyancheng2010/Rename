@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import {
   ArrowDown,
-  ArrowRight,
   ArrowUp,
   CircleCheck,
   Clock,
@@ -13,8 +12,6 @@ import {
   Folder,
   FolderOpened,
   MagicStick,
-  Operation,
-  Plus,
   Refresh,
   RefreshLeft,
   Search,
@@ -38,7 +35,7 @@ import {
 } from "../api";
 import FileTypeIcon from "../components/FileTypeIcon.vue";
 import NameDiff from "../components/NameDiff.vue";
-import { findPreset, RULE_PRESETS, type PresetRule } from "../presets";
+import { findPreset, RULE_PRESETS, type PresetRule, type RulePreset } from "../presets";
 import {
   createRule,
   createRuleFromApi,
@@ -60,6 +57,7 @@ import {
   shortenId,
   stateLabel,
 } from "../utils";
+import { pendingPath, pendingRuleType, workbenchPath } from "../workbenchState";
 
 interface Crumb {
   label: string;
@@ -80,20 +78,31 @@ const filterText = ref("");
 
 const loadingDir = ref(false);
 const loadingMore = ref(false);
+const previewCardRef = ref<HTMLElement | null>(null);
 const selectedPaths = ref<string[]>([]);
 const externalPaths = ref<string[]>([]);
 const rules = ref<RuleItem[]>([createRule("strip_prefix")]);
-const presetSelection = ref("");
 const filterInclude = ref("");
 const filterExclude = ref("");
-const ruleTypeMenu = computed(() =>
-  RULE_TYPE_GROUPS.flatMap((group, groupIndex) =>
-    group.options.map((option, optionIndex) => ({
-      ...option,
-      divided: groupIndex > 0 && optionIndex === 0,
-    })),
-  ),
-);
+const typePickerFor = ref("");
+const allRuleOptions = computed(() => RULE_TYPE_GROUPS.flatMap((group) => group.options));
+
+function ruleTypeLabel(type: RuleType): string {
+  return allRuleOptions.value.find((option) => option.value === type)?.label ?? type;
+}
+
+function toggleTypePicker(ruleId: string) {
+  typePickerFor.value = typePickerFor.value === ruleId ? "" : ruleId;
+}
+
+function changeRuleType(rule: RuleItem, type: RuleType) {
+  if (rule.type !== type) {
+    rule.type = type;
+    const defaults = createRule(type);
+    Object.assign(rule, defaults, { id: rule.id });
+  }
+  typePickerFor.value = "";
+}
 
 const TEMPLATE_HINTS = [
   { token: "{name}", desc: "原文件名主体" },
@@ -167,36 +176,6 @@ const blockerCount = computed(() => {
   const summary = previewResult.value?.summary;
   return summary ? summary.conflict + summary.error : 0;
 });
-
-const currentStep = computed(() => {
-  if (previewResult.value) {
-    return 3;
-  }
-  if (effectiveSelectedPaths.value.length > 0) {
-    return 2;
-  }
-  return 1;
-});
-
-const steps = computed(() => [
-  {
-    index: 1,
-    title: "选择文件",
-    description: currentPath.value ? `当前目录 ${filteredEntries.value.length} 项` : "浏览本机磁盘并勾选文件",
-  },
-  {
-    index: 2,
-    title: "配置规则",
-    description: `${rules.value.length} 条规则，按顺序应用`,
-  },
-  {
-    index: 3,
-    title: "预览与执行",
-    description: previewResult.value
-      ? `${previewResult.value.summary.ready} 项可执行`
-      : "确认新名称后再执行",
-  },
-]);
 
 const canExecute = computed(() => {
   const summary = previewResult.value?.summary;
@@ -341,9 +320,10 @@ async function openDirectory(path: string) {
   }
   loadingDir.value = true;
   try {
-    const data = await listDirectory(target, 0, 200);
-    currentPath.value = data.path;
-    pathInput.value = data.path;
+        const data = await listDirectory(target, 0, 200);
+        currentPath.value = data.path;
+        workbenchPath.value = data.path;
+        pathInput.value = data.path;
     entries.value = data.entries;
     hasMore.value = data.has_more;
     nextOffset.value = data.next_offset;
@@ -382,17 +362,6 @@ async function onDriveChange(value: string) {
   await openDirectory(value);
 }
 
-function addRule(command: string | number | object) {
-  const type = String(command);
-  const known = RULE_TYPE_GROUPS.some((group) =>
-    group.options.some((option) => option.value === type),
-  );
-  if (!known) {
-    return;
-  }
-  rules.value.push(createRule(type as RuleType));
-}
-
 function removeRule(index: number) {
   if (rules.value.length <= 1) {
     return;
@@ -411,18 +380,9 @@ function moveRule(index: number, delta: number) {
   rules.value = copy;
 }
 
-function onRuleTypeChange(rule: RuleItem) {
-  const defaults = createRule(rule.type);
-  Object.assign(rule, defaults, { id: rule.id });
-}
-
-function applyPresetById(presetId: string | number | object) {
-  const preset = findPreset(String(presetId));
-  if (!preset) {
-    return;
-  }
+function applyPreset(preset: RulePreset) {
   rules.value = rulesFromPreset(preset.rules);
-  presetSelection.value = "";
+  typePickerFor.value = "";
   ElMessage.success(`已应用模板：${preset.name}`);
 }
 
@@ -453,10 +413,12 @@ async function previewChangesClicked() {
     if (sequence !== previewSequence) {
       return;
     }
-    previewResult.value = result;
-    if (result.summary.ready === 0 && result.summary.conflict === 0 && result.summary.error === 0) {
-      ElMessage.info("当前选择在规则下不会产生名称变化");
-    }
+        previewResult.value = result;
+        if (result.summary.ready === 0 && result.summary.conflict === 0 && result.summary.error === 0) {
+          ElMessage.info("当前选择在规则下不会产生名称变化");
+        }
+        await nextTick();
+        previewCardRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (error) {
     if (sequence === previewSequence) {
       ElMessage.error(errorText(error));
@@ -470,6 +432,20 @@ async function previewChangesClicked() {
 
 async function executeChanges() {
   if (!previewResult.value || !canExecute.value) {
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将执行 ${previewResult.value.summary.ready} 项文件改名。执行后可在任务记录中撤销，是否继续？`,
+      "确认执行改名",
+      {
+        confirmButtonText: "执行改名",
+        cancelButtonText: "再检查一下",
+        type: "warning",
+        distinguishCancelAndClose: true,
+      },
+    );
+  } catch {
     return;
   }
   const paths = [...effectiveSelectedPaths.value];
@@ -589,6 +565,32 @@ watch(
   },
 );
 
+watch(
+  pendingRuleType,
+  (type) => {
+    if (!type) {
+      return;
+    }
+    pendingRuleType.value = null;
+    rules.value.push(createRule(type));
+    typePickerFor.value = "";
+    ElMessage.success(`已添加规则：${ruleTypeLabel(type)}`);
+  },
+  { immediate: true },
+);
+
+watch(
+  pendingPath,
+  async (path) => {
+    if (!path) {
+      return;
+    }
+    pendingPath.value = null;
+    await openDirectory(path);
+  },
+  { immediate: true },
+);
+
 onMounted(async () => {
   try {
     drives.value = await getDrives();
@@ -621,41 +623,12 @@ onMounted(async () => {
 
 <template>
   <div class="workbench">
-    <section class="stepper-card">
-      <div class="stepper">
-        <template v-for="(step, index) in steps" :key="step.index">
-          <div
-            class="step"
-            :class="{
-              'is-active': currentStep === step.index,
-              'is-done': currentStep > step.index,
-            }"
-          >
-            <span class="step-index">
-              <el-icon v-if="currentStep > step.index"><CircleCheck /></el-icon>
-              <template v-else>{{ step.index }}</template>
-            </span>
-            <span class="step-copy">
-              <span class="step-title">{{ step.title }}</span>
-              <span class="step-desc">{{ step.description }}</span>
-            </span>
-          </div>
-          <span v-if="index < steps.length - 1" class="step-line" :class="{ 'is-done': currentStep > step.index }"></span>
-        </template>
-      </div>
-      <div class="stepper-note">
-        <el-icon><Operation /></el-icon>
-        预览与执行使用同一套 C++ 规则引擎
-      </div>
-    </section>
-
     <div class="workbench-grid">
       <section class="rh-card file-card">
         <div class="rh-card-head">
           <div>
-            <div class="rh-eyebrow">步骤 01</div>
-            <h3 class="rh-card-title">选择文件</h3>
-            <p class="rh-card-sub">浏览本机磁盘；点击文件夹进入，勾选需要处理的文件</p>
+            <h3 class="rh-card-title">文件</h3>
+            <p class="rh-card-sub">浏览本机磁盘并勾选需要重命名的文件</p>
           </div>
           <div class="file-head-pills">
             <span v-if="effectiveSelectedPaths.length > 0" class="rh-pill is-accent">
@@ -816,30 +789,22 @@ onMounted(async () => {
         </div>
       </section>
 
-      <div class="side-column">
-        <section class="rh-card rules-card">
-          <div class="rh-card-head">
-            <div>
-              <div class="rh-eyebrow">步骤 02</div>
-              <h3 class="rh-card-title">规则流水线</h3>
-              <p class="rh-card-sub">按从上到下的顺序依次应用，可调整顺序或增删规则</p>
-            </div>
-            <el-dropdown trigger="click" @command="addRule">
-              <el-button type="primary" plain :icon="Plus">添加规则</el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item
-                    v-for="option in ruleTypeMenu"
-                    :key="option.value"
-                    :command="option.value"
-                    :divided="option.divided"
-                  >
-                    {{ option.label }}
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
+      <section class="rh-card rules-card">
+        <div class="rh-card-head">
+          <div>
+            <h3 class="rh-card-title">重命名规则</h3>
+            <p class="rh-card-sub">按从上到下的顺序依次应用，可调整顺序或增删规则</p>
           </div>
+          <el-button
+            type="primary"
+            :icon="VideoPlay"
+            :loading="previewLoading"
+            :disabled="effectiveSelectedPaths.length === 0"
+            @click="previewChangesClicked"
+          >
+            预览改名
+          </el-button>
+        </div>
 
           <div class="rule-list">
             <div v-for="(rule, index) in rules" :key="rule.id" class="rule-card">
@@ -849,25 +814,16 @@ onMounted(async () => {
               </div>
               <div class="rule-body">
                 <div class="rule-head">
-                  <el-select
-                    v-model="rule.type"
-                    class="rule-type"
-                    placeholder="规则类型"
-                    @change="onRuleTypeChange(rule)"
-                  >
-                    <el-option-group
-                      v-for="group in RULE_TYPE_GROUPS"
-                      :key="group.label"
-                      :label="group.label"
+                  <div class="rule-type-line">
+                    <span class="rule-type-name">{{ ruleTypeLabel(rule.type) }}</span>
+                    <button
+                      type="button"
+                      class="rule-type-toggle"
+                      @click="toggleTypePicker(rule.id)"
                     >
-                      <el-option
-                        v-for="option in group.options"
-                        :key="option.value"
-                        :label="option.label"
-                        :value="option.value"
-                      />
-                    </el-option-group>
-                  </el-select>
+                      {{ typePickerFor === rule.id ? "收起" : "更换类型" }}
+                    </button>
+                  </div>
                   <div class="rule-actions">
                     <el-tooltip content="上移" placement="top">
                       <button
@@ -903,6 +859,21 @@ onMounted(async () => {
                       </button>
                     </el-tooltip>
                   </div>
+                </div>
+
+                <div v-if="typePickerFor === rule.id" class="type-picker">
+                  <button
+                    v-for="option in allRuleOptions"
+                    :key="option.value"
+                    type="button"
+                    class="type-option"
+                    :class="{ 'is-current': option.value === rule.type }"
+                    :title="option.hint"
+                    @click="changeRuleType(rule, option.value)"
+                  >
+                    <span class="type-option-label">{{ option.label }}</span>
+                    <span class="type-option-hint">{{ option.hint }}</span>
+                  </button>
                 </div>
 
                 <template v-if="rule.type === 'strip_prefix' || rule.type === 'strip_suffix'">
@@ -1102,40 +1073,33 @@ onMounted(async () => {
             </div>
           </div>
 
-          <div class="rules-footer">
-            <el-select
-              class="preset-select"
-              v-model="presetSelection"
-              placeholder="套用规则模板"
-              @change="applyPresetById"
-            >
-              <el-option
+          <section class="preset-box" aria-label="套用规则模板">
+            <div class="section-label">
+              <span>套用模板</span>
+              <span class="section-hint">套用后会替换当前规则</span>
+            </div>
+            <div class="preset-chips">
+              <button
                 v-for="preset in RULE_PRESETS"
                 :key="preset.id"
-                :label="preset.name"
-                :value="preset.id"
-              />
-            </el-select>
-            <div class="spacer"></div>
-            <el-button
-              type="primary"
-              :icon="VideoPlay"
-              :loading="previewLoading"
-              :disabled="effectiveSelectedPaths.length === 0"
-              @click="previewChangesClicked"
-            >
-              预览改名
-            </el-button>
-          </div>
-        </section>
-
-        <section class="rh-card preview-card">
-          <div class="rh-card-head">
-            <div>
-              <div class="rh-eyebrow">步骤 03</div>
-              <h3 class="rh-card-title">预览与执行</h3>
-              <p class="rh-card-sub">先核对每个新名称；存在冲突或错误时不会执行</p>
+                type="button"
+                class="preset-chip"
+                :title="`${preset.scenario} · ${preset.tagline}`"
+                @click="applyPreset(preset)"
+              >
+                {{ preset.name }}
+              </button>
             </div>
+          </section>
+      </section>
+    </div>
+
+    <section ref="previewCardRef" class="rh-card preview-card">
+      <div class="rh-card-head">
+        <div>
+          <h3 class="rh-card-title">预览结果</h3>
+          <p class="rh-card-sub">核对每个新名称；存在冲突或错误时不会执行</p>
+        </div>
             <span v-if="previewResult" class="rh-pill" :class="blockerCount > 0 ? 'is-warning' : 'is-success'">
               {{ blockerCount > 0 ? `${blockerCount} 项需处理` : `${previewResult.summary.ready} 项可执行` }}
             </span>
@@ -1215,7 +1179,7 @@ onMounted(async () => {
               <el-table
                 :data="previewItems"
                 row-key="index"
-                height="252"
+                height="300"
                 class="rh-table preview-table"
                 :row-class-name="previewRowClass"
               >
@@ -1266,17 +1230,8 @@ onMounted(async () => {
             <span class="empty-art"><el-icon><MagicStick /></el-icon></span>
             <strong>还没有预览结果</strong>
             <p>勾选文件并配置规则后点击“预览改名”，这里会显示每个文件的新名称与冲突情况。</p>
-            <div class="preview-empty-steps">
-              <span><b>1</b> 选择文件</span>
-              <el-icon><ArrowRight /></el-icon>
-              <span><b>2</b> 配置规则</span>
-              <el-icon><ArrowRight /></el-icon>
-              <span><b>3</b> 预览执行</span>
-            </div>
           </div>
-        </section>
-      </div>
-    </div>
+    </section>
   </div>
 </template>
 
@@ -1287,123 +1242,11 @@ onMounted(async () => {
   gap: 16px;
 }
 
-.stepper-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  padding: 13px 20px;
-  background: var(--rh-surface);
-  border: 1px solid var(--rh-border);
-  border-radius: 14px;
-  box-shadow: var(--rh-shadow-sm);
-}
-
-.stepper {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.step {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.step-index {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  flex-shrink: 0;
-  color: var(--rh-faint);
-  font-size: 11.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  background: var(--rh-surface-2);
-  border: 1px solid var(--rh-border);
-  border-radius: 50%;
-  transition: all 0.18s ease;
-}
-
-.step.is-active .step-index {
-  color: #fff;
-  background: linear-gradient(180deg, #5a8cff, var(--rh-accent));
-  border-color: var(--rh-accent-strong);
-  box-shadow: 0 6px 14px -8px rgba(47, 107, 255, 0.8);
-}
-
-.step.is-done .step-index {
-  color: var(--rh-success-ink);
-  background: var(--rh-success-soft);
-  border-color: var(--rh-success-border);
-  font-size: 14px;
-}
-
-.step-copy {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.3;
-  min-width: 0;
-}
-
-.step-title {
-  color: var(--rh-muted);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.step.is-active .step-title {
-  color: var(--rh-ink);
-}
-
-.step-desc {
-  color: var(--rh-faint);
-  font-size: 10.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.step-line {
-  width: 34px;
-  height: 1px;
-  flex-shrink: 0;
-  background: var(--rh-border);
-}
-
-.step-line.is-done {
-  background: var(--rh-success-border);
-}
-
-.stepper-note {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  color: var(--rh-muted);
-  font-size: 11.5px;
-}
-
-.stepper-note .el-icon {
-  color: var(--rh-accent);
-}
-
 .workbench-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   gap: 16px;
   align-items: start;
-}
-
-.side-column {
-  display: grid;
-  gap: 16px;
-  min-width: 0;
 }
 
 .file-card,
@@ -1427,6 +1270,7 @@ onMounted(async () => {
 }
 
 .drive-select {
+  display: none;
   width: 214px;
   flex-shrink: 0;
 }
@@ -1622,13 +1466,12 @@ onMounted(async () => {
   padding: 12px;
   background: var(--rh-card-soft, var(--rh-surface-2));
   border: 1px solid var(--rh-border-soft);
-  border-radius: 12px;
+  border-radius: 8px;
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .rule-card:hover {
   border-color: var(--rh-border);
-  box-shadow: 0 6px 18px -14px rgba(16, 24, 40, 0.3);
 }
 
 .rule-rail {
@@ -1650,7 +1493,7 @@ onMounted(async () => {
   font-weight: 700;
   background: var(--rh-accent-soft);
   border: 1px solid var(--rh-accent-border);
-  border-radius: 8px;
+  border-radius: 6px;
 }
 
 .rule-connector {
@@ -1674,8 +1517,81 @@ onMounted(async () => {
   margin-bottom: 8px;
 }
 
-.rule-type {
-  width: 190px;
+.rule-type-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rule-type-name {
+  color: var(--rh-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rule-type-toggle {
+  padding: 0;
+  color: var(--rh-accent);
+  font-size: 11.5px;
+  background: none;
+  border: 0;
+}
+
+.rule-type-toggle:hover {
+  text-decoration: underline;
+}
+
+.type-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px;
+  margin-bottom: 10px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 8px;
+}
+
+.type-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  text-align: left;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 6px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.type-option:hover {
+  background: var(--rh-surface-2);
+  border-color: var(--rh-border-strong);
+}
+
+.type-option.is-current {
+  background: var(--rh-accent-soft);
+  border-color: var(--rh-accent-border);
+}
+
+.type-option-label {
+  color: var(--rh-ink-2);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.type-option.is-current .type-option-label {
+  color: var(--rh-accent-strong);
+}
+
+.type-option-hint {
+  overflow: hidden;
+  color: var(--rh-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rule-actions {
@@ -1825,10 +1741,10 @@ onMounted(async () => {
 
 .filter-box {
   padding: 11px 12px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
   background: var(--rh-surface-2);
-  border: 1px dashed var(--rh-border);
-  border-radius: 11px;
+  border: 1px solid var(--rh-border);
+  border-radius: 8px;
 }
 
 .filter-box-head {
@@ -1886,14 +1802,51 @@ onMounted(async () => {
   color: var(--rh-accent);
 }
 
-.rules-footer {
+.section-label {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
+  margin-bottom: 8px;
 }
 
-.preset-select {
-  width: 178px;
+.section-label > span:first-child {
+  color: var(--rh-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.section-hint {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+}
+
+.preset-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rh-border-soft);
+}
+
+.preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-chip {
+  height: 28px;
+  padding: 0 9px;
+  color: var(--rh-ink-2);
+  font-size: 11.5px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 6px;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.preset-chip:hover {
+  color: var(--rh-accent);
+  background: var(--rh-accent-soft);
+  border-color: var(--rh-accent-border);
 }
 
 .preview-card {
@@ -2085,42 +2038,6 @@ onMounted(async () => {
   padding: 40px 18px 34px;
 }
 
-.preview-empty-steps {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-  padding: 7px 12px;
-  color: var(--rh-muted);
-  font-size: 11px;
-  background: var(--rh-surface-2);
-  border: 1px solid var(--rh-border-soft);
-  border-radius: 999px;
-}
-
-.preview-empty-steps span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.preview-empty-steps b {
-  display: inline-grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  color: var(--rh-accent-strong);
-  font-size: 9.5px;
-  font-weight: 700;
-  background: var(--rh-accent-soft);
-  border-radius: 50%;
-}
-
-.preview-empty-steps .el-icon {
-  color: var(--rh-faint);
-  font-size: 11px;
-}
-
 :deep(.preview-row-conflict) {
   --el-table-tr-bg-color: var(--rh-row-conflict-bg);
 }
@@ -2129,15 +2046,15 @@ onMounted(async () => {
   --el-table-tr-bg-color: var(--rh-row-error-bg);
 }
 
-@media (max-width: 1460px) {
+@media (max-width: 1180px) {
   .workbench-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (max-width: 1320px) {
-  .stepper-note {
-    display: none;
+@media (max-width: 860px) {
+  .drive-select {
+    display: inline-flex;
   }
 }
 </style>
