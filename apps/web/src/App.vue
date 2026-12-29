@@ -84,10 +84,10 @@ watch(
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark">R</div>
+        <img class="brand-mark" src="/assets/pku-emblem.png" alt="北京大学校徽" width="38" height="38" />
         <div>
           <div class="brand-name">RenameHub</div>
-          <div class="brand-tag">企业文件命名治理平台</div>
+          <div class="brand-tag">北京大学 · 文件命名治理平台</div>
         </div>
       </div>
 

@@ -3,8 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0b1426" />
-    <title>RenameHub 控制台</title>
+    <meta name="theme-color" content="#0a1324" />
+    <title>RenameHub 控制台 · 北京大学</title>
+    <link rel="icon" type="image/png" href="/assets/favicon.png" />
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>
@@ -16,10 +17,23 @@
 
       <header class="cp-topbar">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">R</span>
+          <img
+            class="brand-emblem brand-emblem-light"
+            src="/assets/pku-emblem-white.png"
+            alt="北京大学校徽"
+            width="44"
+            height="44"
+          />
+          <img
+            class="brand-emblem brand-emblem-dark"
+            src="/assets/pku-emblem-red.png"
+            alt="北京大学校徽"
+            width="44"
+            height="44"
+          />
           <span class="brand-copy">
-            <strong>RenameHub</strong>
-            <span>文件命名治理 · 控制面</span>
+            <strong>北京大学 · RenameHub</strong>
+            <span>文件命名治理平台</span>
           </span>
         </div>
         <div class="top-right">
@@ -53,9 +67,18 @@
       <main class="cp-main">
         <section class="login-view" id="loginView">
           <div class="login-card">
-            <div class="login-eyebrow">CONTROL PLANE</div>
-            <h1>登录 RenameHub 控制台</h1>
-            <p class="login-desc">统一管理认证会话、运行状态与执行节点。请输入管理员账号继续。</p>
+            <div class="login-brand">
+              <img
+                class="login-emblem"
+                src="/assets/pku-emblem-red.png"
+                alt="北京大学校徽"
+                width="64"
+                height="64"
+              />
+              <div class="login-eyebrow">PEKING UNIVERSITY · RENAMEWORK</div>
+              <h1>登录 RenameHub 控制台</h1>
+              <p class="login-desc">统一管理认证会话、运行状态与执行节点。</p>
+            </div>
 
             <div class="alert" id="loginError" role="alert" hidden>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -122,10 +145,6 @@
                 </span>
               </label>
 
-              <div class="form-meta">
-                <span>首次部署由 <code>RH_BOOTSTRAP_ADMIN_PASSWORD</code> 创建管理员</span>
-              </div>
-
               <button type="submit" class="primary-button" id="loginButton">
                 <span class="btn-spinner" id="loginSpinner" hidden></span>
                 <span id="loginButtonText">登录控制台</span>
@@ -142,47 +161,10 @@
               <span>仅限授权人员访问；生产环境请通过反向代理启用 HTTPS。</span>
             </div>
           </div>
-
-          <ul class="login-features">
-            <li>
-              <span class="feature-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                  <path d="M12 3 4.5 6v5.2c0 4.4 3.1 8.5 7.5 9.8 4.4-1.3 7.5-5.4 7.5-9.8V6L12 3Z" />
-                  <path d="m9 12 2 2 4-4" />
-                </svg>
-              </span>
-              <span>
-                <strong>集中认证</strong>
-                <em>会话令牌只保存哈希值</em>
-              </span>
-            </li>
-            <li>
-              <span class="feature-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                  <path d="M4 19V5M4 19h16" />
-                  <path d="m7 15 4-4 3 3 5-6" />
-                </svg>
-              </span>
-              <span>
-                <strong>运行可观测</strong>
-                <em>健康、数据库与构建版本</em>
-              </span>
-            </li>
-            <li>
-              <span class="feature-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                  <rect x="4" y="4" width="7" height="7" rx="1.5" />
-                  <rect x="13" y="4" width="7" height="7" rx="1.5" />
-                  <rect x="4" y="13" width="7" height="7" rx="1.5" />
-                  <path d="M16.5 13v7M13 16.5h7" />
-                </svg>
-              </span>
-              <span>
-                <strong>执行节点就绪</strong>
-                <em>与本机引擎解耦，支持接入 Agent</em>
-              </span>
-            </li>
-          </ul>
+          <div class="login-credit">
+            <span class="login-credit-dot"></span>
+            <span>燕园秋色 · 图片来源：北京大学新闻网</span>
+          </div>
         </section>
 
         <section class="console-view" id="consoleView" hidden>
@@ -316,7 +298,7 @@
       </main>
 
       <footer class="cp-footer">
-        <span>© RenameHub · 内部使用</span>
+        <span>© 北京大学 · RenameHub</span>
         <span class="footer-version" id="brandVersion">RenameHub</span>
       </footer>
     </div>

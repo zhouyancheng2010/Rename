@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -277,6 +278,19 @@ func (s *Server) serveIndex(w http.ResponseWriter, _ *http.Request) {
 			"web/index.html is not available")
 		return
 	}
+	// Static asset URLs are not content-hashed, so stamp the build id onto the
+	// CSS/JS links. Browsers that cached an older deployment then fetch the new
+	// bundle instead of pairing stale CSS/JS with fresh HTML.
+	version := url.QueryEscape(s.cfg.BuildID)
+	if version == "" {
+		version = url.QueryEscape(s.cfg.Version)
+	}
+	if version != "" {
+		html := string(content)
+		html = strings.ReplaceAll(html, `"/assets/app.css"`, `"/assets/app.css?v=`+version+`"`)
+		html = strings.ReplaceAll(html, `"/assets/app.js"`, `"/assets/app.js?v=`+version+`"`)
+		content = []byte(html)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -301,7 +315,7 @@ func (s *Server) serveAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "asset not found")
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, fullPath)
 }
 
@@ -315,7 +329,7 @@ func (s *Server) serveRootFileOrIndex(w http.ResponseWriter, r *http.Request) {
 	fullPath := filepath.Join(s.cfg.WebRoot, filepath.FromSlash(relative))
 	info, err := os.Stat(fullPath)
 	if err == nil && info.Mode().IsRegular() {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Header().Set("Cache-Control", "no-store")
 		http.ServeFile(w, r, fullPath)
 		return
 	}
