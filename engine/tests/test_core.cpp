@@ -710,3 +710,39 @@ TEST_CASE("time attributes, extraction and folder creation") {
   CHECK(std::filesystem::is_directory(folder / L"01-项目"));
   CHECK(std::filesystem::is_directory(folder / L"03-项目"));
 }
+
+TEST_CASE("local hub clears job history without touching renamed files") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"clear-jobs";
+  std::filesystem::create_directories(folder);
+  const auto file = WriteFile(folder, L"001-report.txt");
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = {PathToUtf8(file)};
+  request["rules"] = json::parse(R"([{"type":"add_prefix","text":"new-"}])");
+  int status = 200;
+  const json applied = hub.Apply(request, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(applied["data"]["state"] == "succeeded");
+  CHECK(std::filesystem::exists(folder / L"new-001-report.txt"));
+
+  const json jobs = hub.Jobs(50, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(jobs["data"]["jobs"].size() == 1);
+
+  int deleted = 0;
+  const json cleared = hub.ClearJobs(deleted, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(deleted == 1);
+  CHECK(cleared["data"]["deleted"] == 1);
+  const json after = hub.Jobs(50, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(after["data"]["jobs"].empty());
+  // Clearing history must not rename, delete or restore any file.
+  CHECK(std::filesystem::exists(folder / L"new-001-report.txt"));
+  CHECK_FALSE(std::filesystem::exists(folder / L"001-report.txt"));
+}
