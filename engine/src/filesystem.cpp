@@ -190,6 +190,7 @@ std::optional<FileIdentity> GetFileIdentity(const FsPath& path) {
   identity.file_index =
       (static_cast<std::uint64_t>(information.nFileIndexHigh) << 32) |
       information.nFileIndexLow;
+  identity.attributes = information.dwFileAttributes;
   return identity;
 }
 
@@ -657,6 +658,121 @@ std::optional<DirectoryPage> ListDirectoryPage(
               return LowerAscii(left.name) < LowerAscii(right.name);
             });
   return page;
+}
+
+std::optional<std::vector<DirectoryEntry>> ScanDirectoryTree(
+    const FsPath& directory, bool recursive, bool include_files,
+    bool include_directories, int max_entries, bool& has_more,
+    std::string& code, std::string& message) {
+  code.clear();
+  message.clear();
+  has_more = false;
+  if (directory.empty() || !PathExists(directory) || !IsDirectory(directory)) {
+    code = "not_a_directory";
+    message = "path is not a directory";
+    return std::nullopt;
+  }
+  if (max_entries <= 0) {
+    max_entries = 5000;
+  }
+  if (max_entries > 50000) {
+    max_entries = 50000;
+  }
+  std::vector<DirectoryEntry> entries;
+  std::error_code error;
+  const auto options = std::filesystem::directory_options::skip_permission_denied;
+  auto append_entry = [&](const std::filesystem::directory_entry& entry) {
+    const FsPath path = entry.path();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+      return;
+    }
+    if ((attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) {
+      return;
+    }
+    const bool isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (isDirectory && !include_directories) {
+      return;
+    }
+    if (!isDirectory && !include_files) {
+      return;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+      return;
+    }
+    DirectoryEntry result;
+    result.name = PathToUtf8(path.filename());
+    result.path = PathToUtf8(path);
+    result.is_directory = isDirectory;
+    if (!isDirectory) {
+      result.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) |
+                    data.nFileSizeLow;
+    }
+    result.modified_filetime =
+        static_cast<std::int64_t>(FileTimeToUInt64(data.ftLastWriteTime));
+    entries.push_back(std::move(result));
+  };
+  if (recursive) {
+    std::filesystem::recursive_directory_iterator iterator(directory, options,
+                                                           error);
+    if (error) {
+      code = "scan_failed";
+      message = error.message();
+      return std::nullopt;
+    }
+    const std::filesystem::recursive_directory_iterator end;
+    for (; iterator != end; iterator.increment(error)) {
+      if (error) {
+        error.clear();
+        continue;
+      }
+      const FsPath path = iterator->path();
+      const DWORD attributes = GetFileAttributesW(path.c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES) {
+        continue;
+      }
+      const bool hidden =
+          (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
+      const bool reparse = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+      if ((hidden || reparse) && iterator->is_directory(error)) {
+        iterator.disable_recursion_pending();
+        continue;
+      }
+      if (hidden || reparse) {
+        continue;
+      }
+      if (static_cast<int>(entries.size()) >= max_entries) {
+        has_more = true;
+        break;
+      }
+      append_entry(*iterator);
+    }
+  } else {
+    std::filesystem::directory_iterator iterator(directory, options, error);
+    if (error) {
+      code = "scan_failed";
+      message = error.message();
+      return std::nullopt;
+    }
+    const std::filesystem::directory_iterator end;
+    for (; iterator != end; iterator.increment(error)) {
+      if (error) {
+        error.clear();
+        continue;
+      }
+      if (static_cast<int>(entries.size()) >= max_entries) {
+        has_more = true;
+        break;
+      }
+      append_entry(*iterator);
+    }
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const DirectoryEntry& left, const DirectoryEntry& right) {
+              return LowerAscii(left.path) < LowerAscii(right.path);
+            });
+  return entries;
 }
 
 }  // namespace rh

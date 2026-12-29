@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <regex>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 #include "nlohmann/json.hpp"
 #include "renamehub/filesystem.hpp"
 #include "renamehub/local_hub.hpp"
+#include "renamehub/metadata.hpp"
 #include "renamehub/planner.hpp"
 #include "renamehub/rules.hpp"
 
@@ -745,4 +747,161 @@ TEST_CASE("local hub clears job history without touching renamed files") {
   // Clearing history must not rename, delete or restore any file.
   CHECK(std::filesystem::exists(folder / L"new-001-report.txt"));
   CHECK_FALSE(std::filesystem::exists(folder / L"001-report.txt"));
+}
+
+TEST_CASE("pinyin, name map and metadata template rules") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"advanced-rules";
+  std::filesystem::create_directories(folder);
+  const auto textFile = WriteFile(folder, L"报告A.txt");
+  const auto pdfFile = WriteFile(
+      folder, L"采购合同.pdf",
+      "%PDF-1.4\n7 0 obj\n<</Title<FEFF62A5544A>/Author<FEFF5F204E09>>>>\n"
+      "endobj\n%%EOF\n");
+
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"pinyin","mode":"full"}])"), rules, code,
+      message));
+  const NameOutcome full =
+      ApplyRuleSet(Utf8ToPath(PathToUtf8(textFile)), rules);
+  REQUIRE(full.ok);
+  CHECK(full.new_name == "baogaoA.txt");
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"pinyin","mode":"initials"}])"), rules, code,
+      message));
+  const NameOutcome initials =
+      ApplyRuleSet(Utf8ToPath(PathToUtf8(textFile)), rules);
+  REQUIRE(initials.ok);
+  CHECK(initials.new_name == "bgA.txt");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"name_map","text":"a.pdf=>new-a.pdf\nb.txt=>new-b"}])"),
+      rules, code, message));
+  const NameOutcome mappedA =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\a.pdf"), rules);
+  REQUIRE(mappedA.ok);
+  CHECK(mappedA.new_name == "new-a.pdf");
+  const NameOutcome mappedB =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\b.txt"), rules);
+  REQUIRE(mappedB.ok);
+  CHECK(mappedB.new_name == "new-b.txt");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"template","text":"{meta:title}-{meta:author}{ext}"}])"),
+      rules, code, message));
+  const NameOutcome metadata =
+      ApplyRuleSet(Utf8ToPath(PathToUtf8(pdfFile)), rules);
+  REQUIRE(metadata.ok);
+  CHECK(metadata.new_name == "报告-张三.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"([{"type":"template","text":"{meta:title|无题}-{pinyin:initials}{ext}"}])"),
+      rules, code, message));
+  const NameOutcome fallback =
+      ApplyRuleSet(Utf8ToPath(PathToUtf8(textFile)), rules);
+  REQUIRE(fallback.ok);
+  CHECK(fallback.new_name == "无题-bgA.txt");
+}
+
+TEST_CASE("conflict policies skip, suffix and backup replace") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"conflict";
+  std::filesystem::create_directories(folder);
+  const auto source = WriteFile(folder, L"a.txt", "A");
+  WriteFile(folder, L"new-a.txt", "OLD");
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"add_prefix","text":"new-"}])"), rules, code,
+      message));
+  const std::vector<std::string> sources = {PathToUtf8(source)};
+
+  ConflictOptions skip;
+  skip.policy = "skip";
+  const Plan skipped = BuildPlan(sources, rules, {}, false, {}, true, skip);
+  REQUIRE(skipped.items.size() == 1);
+  CHECK(skipped.items[0].state == PlanState::Skipped);
+  CHECK(skipped.items[0].code == "target_exists_skipped");
+
+  ConflictOptions suffix;
+  suffix.policy = "suffix";
+  const Plan suffixed = BuildPlan(sources, rules, {}, false, {}, true, suffix);
+  REQUIRE(suffixed.items.size() == 1);
+  CHECK(suffixed.items[0].state == PlanState::Ready);
+  CHECK(suffixed.items[0].new_name == "new-a (1).txt");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  REQUIRE(hub.Init(code, message));
+  json request;
+  request["paths"] = {PathToUtf8(source)};
+  request["rules"] = json::parse(R"([{"type":"add_prefix","text":"new-"}])");
+  request["conflict"] = {{"policy", "replace"}};
+  int status = 200;
+  const json applied = hub.Apply(request, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(applied["data"]["state"] == "succeeded");
+  CHECK(applied["data"]["conflict_policy"] == "replace");
+  CHECK(applied["data"]["items"][0]["backup"].get<std::string>().size() > 0);
+  CHECK(std::filesystem::exists(folder / L"new-a.txt"));
+
+  const json undone = hub.Undo(applied["data"]["id"].get<std::string>(),
+                               status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(folder / L"a.txt"));
+  CHECK(std::filesystem::exists(folder / L"new-a.txt"));
+  std::ifstream restored(folder / L"new-a.txt");
+  std::string content((std::istreambuf_iterator<char>(restored)),
+                      std::istreambuf_iterator<char>());
+  CHECK(content == "OLD");
+}
+
+TEST_CASE("filters and recursive scan") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"scan";
+  std::filesystem::create_directories(folder / L"sub" / L"deep");
+  const auto smallPdf = WriteFile(folder, L"a.pdf", "a");
+  WriteFile(folder, L"b.txt", "bbbbb");
+  WriteFile(folder / L"sub", L"c.pdf", "cccccccccc");
+  WriteFile(folder / L"sub" / L"deep", L"d.docx", "dddd");
+
+  bool hasMore = false;
+  std::string code;
+  std::string message;
+  const auto files = ScanDirectoryTree(folder, true, true, false, 100, hasMore,
+                                       code, message);
+  REQUIRE(files.has_value());
+  CHECK(files->size() == 4);
+  CHECK_FALSE(hasMore);
+  const auto directories = ScanDirectoryTree(folder, true, false, true, 100,
+                                              hasMore, code, message);
+  REQUIRE(directories.has_value());
+  CHECK(directories->size() == 2);
+  const auto direct = ScanDirectoryTree(folder, false, true, false, 100,
+                                        hasMore, code, message);
+  REQUIRE(direct.has_value());
+  CHECK(direct->size() == 2);
+
+  RuleSet rules;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"add_prefix","text":"new-"}])"), rules, code,
+      message));
+  Filters filters;
+  filters.extensions = {"pdf"};
+  filters.min_size = 2;
+  const std::vector<std::string> sources = {PathToUtf8(smallPdf),
+                                            PathToUtf8(folder / L"sub" / L"c.pdf")};
+  const Plan plan = BuildPlan(sources, rules, filters);
+  REQUIRE(plan.items.size() == 2);
+  CHECK(plan.items[0].state == PlanState::Skipped);
+  CHECK(plan.items[1].state == PlanState::Ready);
+  CHECK(plan.summary.ready == 1);
+  CHECK(plan.summary.skipped == 1);
 }

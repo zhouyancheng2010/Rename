@@ -16,6 +16,7 @@
 #endif
 
 #include "renamehub/filesystem.hpp"
+#include "renamehub/metadata.hpp"
 
 namespace rh {
 namespace {
@@ -32,6 +33,90 @@ constexpr std::size_t kMaxNameListLength = 4 * 1024 * 1024;
 constexpr int kMaxNumberStart = 999999;
 constexpr int kMaxNumberStep = 10000;
 constexpr int kMaxNumberPadding = 12;
+
+struct PinyinEntry {
+  std::uint32_t code;
+  const char* value;
+};
+
+#include "pinyin_data.inc"
+
+const char* LookupPinyin(std::uint32_t code) {
+  std::size_t left = 0;
+  std::size_t right = kPinyinTableSize;
+  while (left < right) {
+    const std::size_t middle = left + (right - left) / 2;
+    if (kPinyinTable[middle].code == code) {
+      return kPinyinTable[middle].value;
+    }
+    if (kPinyinTable[middle].code < code) {
+      left = middle + 1;
+    } else {
+      right = middle;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<std::uint32_t> DecodeUtf8Codes(const std::string& text,
+                                           std::vector<std::string>& raw) {
+  std::vector<std::uint32_t> codes;
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    std::uint32_t value = lead;
+    std::size_t length = 1;
+    if ((lead & 0xE0) == 0xC0) {
+      value = lead & 0x1F;
+      length = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+      value = lead & 0x0F;
+      length = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+      value = lead & 0x07;
+      length = 4;
+    }
+    if (index + length > text.size()) {
+      length = 1;
+      value = lead;
+    } else {
+      for (std::size_t offset = 1; offset < length; ++offset) {
+        const unsigned char continuation =
+            static_cast<unsigned char>(text[index + offset]);
+        if ((continuation & 0xC0) != 0x80) {
+          length = 1;
+          value = lead;
+          break;
+        }
+        value = (value << 6) | (continuation & 0x3F);
+      }
+    }
+    codes.push_back(value);
+    raw.push_back(text.substr(index, length));
+    index += length;
+  }
+  return codes;
+}
+
+std::string ConvertPinyin(const std::string& input, const std::string& mode) {
+  std::vector<std::string> raw;
+  const std::vector<std::uint32_t> codes = DecodeUtf8Codes(input, raw);
+  std::string output;
+  output.reserve(input.size() * 3);
+  for (std::size_t index = 0; index < codes.size(); ++index) {
+    const char* pinyin = LookupPinyin(codes[index]);
+    if (pinyin == nullptr) {
+      output += raw[index];
+      continue;
+    }
+    if (mode == "initials") {
+      output.push_back(pinyin[0]);
+    } else {
+      output += pinyin;
+    }
+  }
+  return output;
+}
 
 bool ValidateRegex(const std::string& pattern, std::string& message) {
   try {
@@ -308,6 +393,46 @@ bool ValidateDateFormat(const std::string& format, std::string& message) {
   return true;
 }
 
+std::string FormatMetaDate(const std::string& compact,
+                           const std::string& format) {
+  if (compact.size() < 8) {
+    return compact;
+  }
+  std::tm time{};
+  try {
+    time.tm_year = std::stoi(compact.substr(0, 4)) - 1900;
+    time.tm_mon = std::stoi(compact.substr(4, 2)) - 1;
+    time.tm_mday = std::stoi(compact.substr(6, 2));
+    if (compact.size() >= 14) {
+      time.tm_hour = std::stoi(compact.substr(8, 2));
+      time.tm_min = std::stoi(compact.substr(10, 2));
+      time.tm_sec = std::stoi(compact.substr(12, 2));
+    }
+  } catch (...) {
+    return compact;
+  }
+  return FormatDateTime(time, format.empty() ? "yyyyMMdd" : format);
+}
+
+std::string ResolveMetaField(const MetadataInfo& info, const std::string& field,
+                             const std::string& format) {
+  if (field == "title") return info.title;
+  if (field == "author") return info.author;
+  if (field == "subject") return info.subject;
+  if (field == "make") return info.make;
+  if (field == "model") return info.model;
+  if (field == "created") return FormatMetaDate(info.created, format);
+  if (field == "modified") return FormatMetaDate(info.modified, format);
+  if (field == "taken") return FormatMetaDate(info.taken, format);
+  if (field == "width") {
+    return info.width > 0 ? std::to_string(info.width) : std::string();
+  }
+  if (field == "height") {
+    return info.height > 0 ? std::to_string(info.height) : std::string();
+  }
+  return {};
+}
+
 bool GetModifiedLocalTime(const std::filesystem::path& source, std::tm& out) {
   out = std::tm{};
 #ifdef _WIN32
@@ -573,6 +698,43 @@ bool ParseTemplate(const std::string& text,
             return false;
           }
         }
+      } else if (token.name == "pinyin") {
+        if (!token.argument.empty() && token.argument != "full" &&
+            token.argument != "initials") {
+          message = "pinyin argument must be full or initials";
+          return false;
+        }
+      } else if (token.name == "meta") {
+        const std::size_t metaColon = token.argument.find(':');
+        const std::string head =
+            metaColon == std::string::npos
+                ? token.argument
+                : token.argument.substr(0, metaColon);
+        const std::size_t metaBar = head.find('|');
+        const std::string field =
+            metaBar == std::string::npos ? head : head.substr(0, metaBar);
+        static const char* kMetaFields[] = {
+            "title", "author", "subject", "created", "modified",
+            "taken", "make",   "model",   "width",   "height"};
+        bool known = false;
+        for (const char* candidate : kMetaFields) {
+          if (field == candidate) {
+            known = true;
+            break;
+          }
+        }
+        if (!known) {
+          message = "unknown metadata field: " + field;
+          return false;
+        }
+        if (metaColon != std::string::npos) {
+          std::string dateMessage;
+          if (!ValidateDateFormat(token.argument.substr(metaColon + 1),
+                                  dateMessage)) {
+            message = dateMessage;
+            return false;
+          }
+        }
       } else {
         message = "unknown template variable: {" + expression + "}";
         return false;
@@ -741,6 +903,64 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
           field_message = "name list must contain at least one name";
         }
       }
+    } else if (op.type == "name_map") {
+      ok = ReadStringField(item, "text", op.text, true, kMaxNameListLength,
+                           field_message);
+      if (ok) {
+        const std::vector<std::string> lines = SplitLines(op.text);
+        for (const std::string& line : lines) {
+          const std::string trimmed = TrimSpaces(line);
+          if (trimmed.empty()) {
+            continue;
+          }
+          std::size_t separator = trimmed.find("=>");
+          std::size_t separatorLength = 2;
+          if (separator == std::string::npos) {
+            separator = trimmed.find('\t');
+            separatorLength = 1;
+          }
+          if (separator == std::string::npos) {
+            ok = false;
+            field_message =
+                "mapping lines must use old=>new or a tab separator";
+            break;
+          }
+          const std::string oldName =
+              TrimSpaces(trimmed.substr(0, separator));
+          const std::string newName =
+              TrimSpaces(trimmed.substr(separator + separatorLength));
+          std::string reason;
+          if (oldName.empty() || newName.empty()) {
+            ok = false;
+            field_message = "mapping lines must not have empty names";
+            break;
+          }
+          if (!ValidateFileNameUtf8(newName, reason)) {
+            ok = false;
+            field_message = "invalid mapped name: " + newName;
+            break;
+          }
+          op.name_map.emplace_back(oldName, newName);
+        }
+        if (ok && op.name_map.empty()) {
+          ok = false;
+          field_message = "name map must contain at least one mapping";
+        }
+        if (ok) {
+          std::sort(op.name_map.begin(), op.name_map.end(),
+                    [](const auto& left, const auto& right) {
+                      return left.first < right.first;
+                    });
+          for (std::size_t index = 1; index < op.name_map.size(); ++index) {
+            if (op.name_map[index].first == op.name_map[index - 1].first) {
+              ok = false;
+              field_message =
+                  "duplicate mapping key: " + op.name_map[index].first;
+              break;
+            }
+          }
+        }
+      }
     } else if (op.type == "delete_position") {
       ok = ReadIntField(item, "start", 1, 10000, 1, op.start, field_message);
       if (ok) {
@@ -753,6 +973,9 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
     } else if (op.type == "chinese_convert") {
       ok = ReadEnumField(item, "mode", {"simplified", "traditional"},
                          "simplified", op.mode, field_message);
+    } else if (op.type == "pinyin") {
+      ok = ReadEnumField(item, "mode", {"full", "initials"}, "full", op.mode,
+                         field_message);
     } else if (op.type == "extension") {
       ok = ReadEnumField(item, "mode", {"set", "replace"}, "set", op.mode,
                          field_message);
@@ -937,6 +1160,28 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       } else {
         stem = imported;
       }
+    } else if (op.type == "name_map") {
+      const auto iterator = std::lower_bound(
+          op.name_map.begin(), op.name_map.end(), oldName,
+          [](const std::pair<std::string, std::string>& entry,
+             const std::string& key) { return entry.first < key; });
+      if (iterator != op.name_map.end() && iterator->first == oldName) {
+        const std::string& mapped = iterator->second;
+        if (!isDirectory) {
+          const FsPath mappedPath = Utf8ToPath(mapped);
+          const std::string mappedExtension =
+              PathToUtf8(mappedPath.extension());
+          if (!mappedExtension.empty()) {
+            stem = PathToUtf8(mappedPath.stem());
+            extension = mappedExtension;
+          } else {
+            stem = mapped;
+          }
+        } else {
+          stem = mapped;
+          extension.clear();
+        }
+      }
     } else if (op.type == "delete_position") {
       const std::size_t length = static_cast<std::size_t>(op.step);
       if (length > 0 && stem.size() > 0) {
@@ -961,6 +1206,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       }
     } else if (op.type == "chinese_convert") {
       stem = MapChinese(stem, op.mode != "traditional");
+    } else if (op.type == "pinyin") {
+      stem = ConvertPinyin(stem, op.mode.empty() ? "full" : op.mode);
     } else if (op.type == "extension") {
       if (!isDirectory) {
         const std::string normalized = NormalizeExtension(op.text);
@@ -990,6 +1237,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       }
       std::string rendered;
       rendered.reserve(op.text.size() + 32);
+      MetadataInfo metadata;
+      bool metadataLoaded = false;
       for (const TemplateToken& token : tokens) {
         if (!token.variable) {
           rendered += token.literal;
@@ -1032,10 +1281,43 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
             return outcome;
           }
           rendered += std::to_string(identity->size);
+        } else if (token.name == "pinyin") {
+          rendered += ConvertPinyin(stem, token.argument == "initials"
+                                              ? "initials"
+                                              : "full");
+        } else if (token.name == "meta") {
+          std::string argument = token.argument;
+          std::string format;
+          const std::size_t colon = argument.find(':');
+          if (colon != std::string::npos) {
+            format = argument.substr(colon + 1);
+            argument = argument.substr(0, colon);
+          }
+          std::string fallback;
+          const std::size_t bar = argument.find('|');
+          if (bar != std::string::npos) {
+            fallback = argument.substr(bar + 1);
+            argument = argument.substr(0, bar);
+          }
+          if (!metadataLoaded) {
+            ReadMetadata(source, metadata);
+            metadataLoaded = true;
+          }
+          std::string value = ResolveMetaField(metadata, argument, format);
+          if (value.empty()) {
+            value = fallback;
+          }
+          rendered += value;
         }
       }
       stem = rendered;
       extension.clear();
+      if (stem.empty()) {
+        outcome.code = "metadata_unavailable";
+        outcome.message =
+            "template produced an empty name; check metadata variables or add a fallback";
+        return outcome;
+      }
     } else {
       outcome.code = "unsupported_rule";
       outcome.message = "unsupported rule type: " + op.type;

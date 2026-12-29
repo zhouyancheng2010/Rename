@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -25,6 +26,7 @@ struct RuleOp {
   int padding = 0;
   std::string separator = "-";
   std::string position = "prefix";
+  std::vector<std::pair<std::string, std::string>> name_map;
 };
 
 struct RuleSet {

@@ -27,6 +27,7 @@ struct FileIdentity {
   std::int64_t last_write_filetime = 0;
   std::uint32_t volume_serial = 0;
   std::uint64_t file_index = 0;
+  std::uint32_t attributes = 0;
 };
 
 std::optional<FileIdentity> GetFileIdentity(const FsPath& path);
@@ -71,6 +72,11 @@ struct DirectoryPage {
 
 std::optional<DirectoryPage> ListDirectoryPage(
     const FsPath& directory, int offset, int limit,
+    std::string& code, std::string& message);
+
+std::optional<std::vector<DirectoryEntry>> ScanDirectoryTree(
+    const FsPath& directory, bool recursive, bool include_files,
+    bool include_directories, int max_entries, bool& has_more,
     std::string& code, std::string& message);
 
 }  // namespace rh

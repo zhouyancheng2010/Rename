@@ -30,6 +30,7 @@ struct PlanItem {
   std::string message;
   FileIdentity identity;
   bool has_identity = false;
+  bool replace_existing = false;
 };
 
 struct PlanSummary {
@@ -48,6 +49,13 @@ struct Plan {
 struct Filters {
   std::vector<std::string> include;
   std::vector<std::string> exclude;
+  std::vector<std::string> extensions;
+  std::uint64_t min_size = 0;
+  std::uint64_t max_size = 0;
+  std::int64_t modified_after = 0;   // unix seconds, 0 = unset
+  std::int64_t modified_before = 0;  // unix seconds, 0 = unset
+  bool only_readonly = false;
+  bool only_hidden = false;
 };
 
 // Where the renamed items should end up. "inplace" keeps the existing
@@ -58,8 +66,17 @@ struct OutputOptions {
   std::string dir;
 };
 
+struct ConflictOptions {
+  std::string policy = "fail";  // fail | skip | suffix | replace
+  std::string backup_dir;
+};
+
+using NameOverrides = std::vector<std::pair<std::string, std::string>>;
+
 Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
                const Filters& filters = {}, bool allow_directories = false,
-               const OutputOptions& output = {}, bool allow_files = true);
+               const OutputOptions& output = {}, bool allow_files = true,
+               const ConflictOptions& conflict = {},
+               const NameOverrides& overrides = {});
 
 }  // namespace rh

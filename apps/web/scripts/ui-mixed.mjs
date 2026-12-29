@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { readPreviewRows } from "./ui-preview.mjs";
 
 const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const baseUrl = (process.argv[2] || "http://127.0.0.1:18420").replace(/\/+$/, "");
@@ -56,9 +57,7 @@ try {
   await page.getByRole("button", { name: /开始命名/ }).click();
   await page.locator(".preview-modal").waitFor({ timeout: 20000 });
   await page.waitForTimeout(500);
-  const previewRows = (await page.locator(".preview-row:not(.is-head)").allInnerTexts()).map((row) =>
-    row.replace(/\s+/g, " ").trim(),
-  );
+  const previewRows = await readPreviewRows(page);
   console.log(`MIXED_PREVIEW=${previewRows.join(" || ")}`);
   const previewText = previewRows.join(" | ");
   if (!previewText.includes("001-报告.pdf 报告.pdf")) {

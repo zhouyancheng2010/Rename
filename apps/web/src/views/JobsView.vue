@@ -463,6 +463,18 @@ onMounted(async () => {
             <span class="drawer-path-value" :title="detail.output_dir">{{ detail.output_dir }}</span>
             <button type="button" class="btn-link" @click="copyText(detail.output_dir || '', '目标目录')">复制</button>
           </p>
+          <p v-if="detail && detail.conflict_policy && detail.conflict_policy !== 'fail'" class="drawer-path">
+            <span class="drawer-path-label">冲突处理</span>
+            <span class="drawer-path-value">
+              {{
+                detail.conflict_policy === "skip"
+                  ? "目标已存在时跳过"
+                  : detail.conflict_policy === "suffix"
+                    ? "目标已存在时自动加序号"
+                    : "目标已存在时备份后替换"
+              }}
+            </span>
+          </p>
         </div>
         <button type="button" class="icon-button" aria-label="关闭" @click="drawerOpen = false">
           <el-icon><CircleClose /></el-icon>

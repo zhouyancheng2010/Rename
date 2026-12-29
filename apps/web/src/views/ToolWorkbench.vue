@@ -37,6 +37,7 @@ import {
   makeFolders,
   pickNativePaths,
   previewChanges,
+  scanDirectory,
   statPath,
   timeAttributes,
   undoJob,
@@ -44,6 +45,7 @@ import {
   type DirectoryEntry,
   type DriveInfo,
   type ExtractResult,
+  type Filters,
   type Job,
   type PlanResult,
   type TargetKind,
@@ -102,6 +104,7 @@ interface BatchItem {
 }
 
 const items = ref<BatchItem[]>([]);
+const includeSubfolders = ref(false);
 const lastJob = ref<Job | null>(null);
 const resultText = ref("");
 const undoing = ref(false);
@@ -138,10 +141,20 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
   } else if (kind === "folder-files") {
     for (const path of paths) {
       try {
-        const page = await listDirectory(path, 0, 1000);
-        for (const entry of page.entries) {
-          if (!entry.is_directory) {
+        if (includeSubfolders.value) {
+          const result = await scanDirectory(path, true, true, false, 5000);
+          for (const entry of result.entries) {
             additions.push({ path: entry.path, name: entry.name, is_directory: false });
+          }
+          if (result.has_more) {
+            toast.warning("子文件夹内容较多，仅添加了前 5000 项");
+          }
+        } else {
+          const page = await listDirectory(path, 0, 1000);
+          for (const entry of page.entries) {
+            if (!entry.is_directory) {
+              additions.push({ path: entry.path, name: entry.name, is_directory: false });
+            }
           }
         }
       } catch (error) {
@@ -158,15 +171,48 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
         isDirectory = false;
       }
       if (isFolderMode.value) {
-        if (isDirectory) additions.push({ path, name: baseName(path), is_directory: true });
+        if (isDirectory) {
+          additions.push({ path, name: baseName(path), is_directory: true });
+          if (includeSubfolders.value) {
+            try {
+              const result = await scanDirectory(path, true, false, true, 5000);
+              for (const entry of result.entries) {
+                additions.push({ path: entry.path, name: entry.name, is_directory: true });
+              }
+            } catch {
+              // Ignore unreadable directories.
+            }
+          }
+        }
       } else if (isMixed.value) {
         additions.push({ path, name: baseName(path), is_directory: isDirectory });
+        if (isDirectory && includeSubfolders.value) {
+          try {
+            const result = await scanDirectory(path, true, true, true, 5000);
+            for (const entry of result.entries) {
+              additions.push({
+                path: entry.path,
+                name: entry.name,
+                is_directory: entry.is_directory,
+              });
+            }
+          } catch {
+            // Ignore unreadable directories.
+          }
+        }
       } else if (isDirectory) {
         try {
-          const page = await listDirectory(path, 0, 1000);
-          for (const entry of page.entries) {
-            if (!entry.is_directory) {
+          if (includeSubfolders.value) {
+            const result = await scanDirectory(path, true, true, false, 5000);
+            for (const entry of result.entries) {
               additions.push({ path: entry.path, name: entry.name, is_directory: false });
+            }
+          } else {
+            const page = await listDirectory(path, 0, 1000);
+            for (const entry of page.entries) {
+              if (!entry.is_directory) {
+                additions.push({ path: entry.path, name: entry.name, is_directory: false });
+              }
             }
           }
         } catch {
@@ -296,6 +342,53 @@ async function applyPickedPaths(
   }
   if (modeValue === "file") {
     await addPaths(picked, "file");
+    return;
+  }
+  if (includeSubfolders.value && modeValue === "folder-files") {
+    const additions: BatchItem[] = [];
+    for (const folder of picked) {
+      try {
+        const result = await scanDirectory(folder, true, true, false, 5000);
+        for (const entry of result.entries) {
+          additions.push({ path: entry.path, name: entry.name, is_directory: false });
+        }
+        if (result.has_more) {
+          ElMessage.warning("子文件夹内容较多，仅添加了前 5000 项");
+        }
+      } catch (error) {
+        ElMessage.warning(`无法扫描文件夹：${baseName(folder)}`);
+      }
+    }
+    addBatchItems(additions);
+    return;
+  }
+  if (includeSubfolders.value && modeValue === "folder") {
+    const additions: BatchItem[] = [];
+    for (const folder of picked) {
+      additions.push({ path: folder, name: baseName(folder), is_directory: true });
+      try {
+        const result = await scanDirectory(
+          folder,
+          true,
+          isMixed.value,
+          true,
+          5000,
+        );
+        for (const entry of result.entries) {
+          additions.push({
+            path: entry.path,
+            name: entry.name,
+            is_directory: entry.is_directory,
+          });
+        }
+        if (result.has_more) {
+          ElMessage.warning("子文件夹内容较多，仅添加了前 5000 项");
+        }
+      } catch {
+        ElMessage.warning(`无法扫描文件夹：${baseName(folder)}`);
+      }
+    }
+    addBatchItems(additions);
     return;
   }
   await addPaths(picked, modeValue === "folder-files" ? "folder-files" : "folder");
@@ -472,8 +565,10 @@ const rename = reactive({
   deleteStart: 1,
   deleteLength: 1,
   importNames: "",
+  importMode: "list" as "list" | "map",
   caseMode: "none",
   chineseMode: "none",
+  pinyinMode: "none",
   numbering: {
     enabled: false,
     onlyNumber: false,
@@ -492,6 +587,13 @@ const rename = reactive({
   },
   includeFilter: "",
   excludeFilter: "",
+  filterExtensions: "",
+  filterMinSizeMb: "",
+  filterMaxSizeMb: "",
+  filterModifiedAfter: "",
+  filterModifiedBefore: "",
+  filterReadonly: false,
+  filterHidden: false,
   cleanMode: "strip_prefix" as
     | "strip_prefix"
     | "strip_suffix"
@@ -503,6 +605,7 @@ const rename = reactive({
   cleanTrimMode: "both" as "both" | "start" | "end",
   saveMode: "inplace" as "inplace" | "move" | "copy",
   saveDir: "",
+  conflictPolicy: "fail" as "fail" | "skip" | "suffix" | "replace",
 });
 
 const presetRules = ref<ApiRule[] | null>(null);
@@ -533,8 +636,10 @@ function resetRenamePanel() {
   rename.deleteStart = 1;
   rename.deleteLength = 1;
   rename.importNames = "";
+  rename.importMode = "list";
   rename.caseMode = "none";
   rename.chineseMode = "none";
+  rename.pinyinMode = "none";
   rename.numbering.enabled = false;
   rename.numbering.onlyNumber = false;
   rename.numbering.position = "prefix";
@@ -549,12 +654,22 @@ function resetRenamePanel() {
   rename.extension.text = "";
   rename.includeFilter = "";
   rename.excludeFilter = "";
+  rename.filterExtensions = "";
+  rename.filterMinSizeMb = "";
+  rename.filterMaxSizeMb = "";
+  rename.filterModifiedAfter = "";
+  rename.filterModifiedBefore = "";
+  rename.filterReadonly = false;
+  rename.filterHidden = false;
   rename.cleanMode = "strip_prefix";
   rename.cleanPattern = "";
   rename.cleanReplacement = "";
   rename.cleanTrimMode = "both";
   rename.saveMode = "inplace";
   rename.saveDir = "";
+  rename.conflictPolicy = "fail";
+  ruleOrder.value = [];
+  ruleDisabled.value = [];
   presetRules.value = null;
   presetName.value = "";
 }
@@ -568,35 +683,36 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function buildRenameRules(): ApiRule[] {
-  const rules: ApiRule[] = [];
+function buildRenameRuleEntries(): Array<{ key: string; rule: ApiRule }> {
+  const entries: Array<{ key: string; rule: ApiRule }> = [];
+  const add = (key: string, rule: ApiRule) => entries.push({ key, rule });
   const onlyNumber = rename.numbering.enabled && rename.numbering.onlyNumber && rename.tab === "custom";
   if (!onlyNumber) {
     if (rename.tab === "custom") {
       const name = rename.customName.trim();
       if (name) {
         if (name.includes("{")) {
-          rules.push({ type: "template", text: name });
+          add("primary", { type: "template", text: name });
         } else if (hasExtension(name) || isFolderMode.value) {
-          rules.push({ type: "template", text: name });
+          add("primary", { type: "template", text: name });
         } else {
-          rules.push({ type: "template", text: `${name}{ext}` });
+          add("primary", { type: "template", text: `${name}{ext}` });
         }
       }
     } else if (rename.tab === "insert") {
       if (rename.insertText) {
-        rules.push({
+        add("primary", {
           type: rename.insertPosition === "suffix" ? "add_suffix" : "add_prefix",
           text: rename.insertText,
         });
       }
     } else if (rename.tab === "replace") {
       if (rename.findText) {
-        rules.push({ type: "find_replace", search: rename.findText, replace: rename.replaceText, match: "all" });
+        add("primary", { type: "find_replace", search: rename.findText, replace: rename.replaceText, match: "all" });
       }
       if (rename.swapDelimiter && rename.swapSeparator) {
         const sep = escapeRegex(rename.swapSeparator);
-        rules.push({
+        add("primary:swap", {
           type: "regex_replace",
           pattern: `^([^${sep}]+)${sep}(.+)$`,
           replacement: `$2${rename.swapSeparator}$1`,
@@ -605,10 +721,10 @@ function buildRenameRules(): ApiRule[] {
     } else if (rename.tab === "delete") {
       if (rename.deleteMode === "content") {
         if (rename.deleteContent) {
-          rules.push({ type: "find_replace", search: rename.deleteContent, replace: "", match: "all" });
+          add("primary", { type: "find_replace", search: rename.deleteContent, replace: "", match: "all" });
         }
       } else {
-        rules.push({
+        add("primary", {
           type: "delete_position",
           start: Math.max(1, Number(rename.deleteStart) || 1),
           step: Math.max(1, Number(rename.deleteLength) || 1),
@@ -617,21 +733,15 @@ function buildRenameRules(): ApiRule[] {
       }
     } else if (rename.tab === "clean") {
       if (rename.cleanMode === "strip_prefix") {
-        rules.push({
-          type: "strip_prefix",
-          pattern: rename.cleanPattern.trim() || undefined,
-        });
+        add("primary", { type: "strip_prefix", pattern: rename.cleanPattern.trim() || undefined });
       } else if (rename.cleanMode === "strip_suffix") {
-        rules.push({
-          type: "strip_suffix",
-          pattern: rename.cleanPattern.trim() || undefined,
-        });
+        add("primary", { type: "strip_suffix", pattern: rename.cleanPattern.trim() || undefined });
       } else if (rename.cleanMode === "trim") {
-        rules.push({ type: "trim", mode: rename.cleanTrimMode });
+        add("primary", { type: "trim", mode: rename.cleanTrimMode });
       } else if (rename.cleanMode === "parent_name") {
-        rules.push({ type: "parent_name" });
+        add("primary", { type: "parent_name" });
       } else if (rename.cleanPattern.trim()) {
-        rules.push({
+        add("primary", {
           type: "regex_replace",
           pattern: rename.cleanPattern.trim(),
           replacement: rename.cleanReplacement,
@@ -643,13 +753,16 @@ function buildRenameRules(): ApiRule[] {
         .map((line) => line.trim())
         .filter(Boolean);
       if (names.length > 0) {
-        rules.push({ type: "name_list", text: names.join("\n") });
+        add("primary", {
+          type: rename.importMode === "map" ? "name_map" : "name_list",
+          text: names.join("\n"),
+        });
       }
     }
   }
   if (rename.numbering.enabled) {
     const numbering = rename.numbering;
-    rules.push({
+    add("numbering", {
       type: "numbering",
       mode: numbering.mode,
       position: onlyNumber ? "only" : numbering.position,
@@ -661,18 +774,21 @@ function buildRenameRules(): ApiRule[] {
     });
   }
   if (rename.caseMode !== "none") {
-    rules.push({ type: "case", mode: rename.caseMode });
+    add("case", { type: "case", mode: rename.caseMode });
   }
   if (rename.chineseMode !== "none") {
-    rules.push({ type: "chinese_convert", mode: rename.chineseMode });
+    add("chinese", { type: "chinese_convert", mode: rename.chineseMode });
+  }
+  if (rename.pinyinMode !== "none") {
+    add("pinyin", { type: "pinyin", mode: rename.pinyinMode });
   }
   if (rename.extension.enabled && !isFolderMode.value) {
     const text = rename.extension.text.trim();
     if (text) {
-      rules.push({ type: "extension", mode: rename.extension.mode, text });
+      add("extension", { type: "extension", mode: rename.extension.mode, text });
     }
   }
-  return rules;
+  return entries;
 }
 
 function renameOutput() {
@@ -698,24 +814,194 @@ function saveModeLabel(): string {
   return "覆盖原文件";
 }
 
-function parseCsvFirstColumn(text: string): string[] {
-  const names: string[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    let line = rawLine.trim();
-    if (!line) continue;
-    if (line.startsWith('"')) {
-      const match = /^"((?:[^"]|"")*)"/.exec(line);
-      if (match) {
-        line = match[1].replace(/""/g, '"');
+function parseCsvRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let quoted = false;
+  const source = text.replace(/^\uFEFF/, "");
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index];
+    if (quoted) {
+      if (character === '"') {
+        if (source[index + 1] === '"') {
+          field += '"';
+          index += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        field += character;
       }
-    } else {
-      const comma = line.indexOf(",");
-      if (comma >= 0) line = line.slice(0, comma);
+      continue;
     }
-    line = line.trim();
-    if (line) names.push(line);
+    if (character === '"') {
+      quoted = true;
+    } else if (character === "," || character === "\t") {
+      row.push(field.trim());
+      field = "";
+    } else if (character === "\n") {
+      row.push(field.trim());
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      row = [];
+      field = "";
+    } else if (character !== "\r") {
+      field += character;
+    }
   }
-  return names;
+  row.push(field.trim());
+  if (row.some((cell) => cell.length > 0)) rows.push(row);
+  return rows;
+}
+
+function normalizeImportRows(rows: string[][]): { mode: "list" | "map"; lines: string[] } {
+  const cleaned = rows
+    .map((row) => row.map((cell) => cell.trim()))
+    .filter((row) => row.some((cell) => cell.length > 0));
+  if (cleaned.length > 0) {
+    const header = cleaned[0].map((cell) => cell.toLowerCase());
+    const isHeader =
+      header.length >= 2 &&
+      /旧名|原名|原名称|old|from/.test(header[0]) &&
+      /新名|新名称|new|to/.test(header[1]);
+    if (isHeader) cleaned.shift();
+  }
+  const mapping = cleaned.filter((row) => row.length >= 2 && row[0] && row[1]);
+  if (mapping.length > 0) {
+    return { mode: "map", lines: mapping.map((row) => `${row[0]}=>${row[1]}`) };
+  }
+  return {
+    mode: "list",
+    lines: cleaned.map((row) => row[0]).filter(Boolean),
+  };
+}
+
+function xmlDecode(value: string): string {
+  return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, digits: string) => String.fromCodePoint(Number(digits)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
+  const copy = data.slice();
+  const stream = new Blob([copy.buffer as ArrayBuffer])
+    .stream()
+    .pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function readXlsxRows(file: File): Promise<string[][]> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  let eocd = -1;
+  for (let index = bytes.length - 22; index >= Math.max(0, bytes.length - 65557); index -= 1) {
+    if (view.getUint32(index, true) === 0x06054b50) {
+      eocd = index;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("不是有效的 XLSX 文件");
+  const entryCount = view.getUint16(eocd + 10, true);
+  let cursor = view.getUint32(eocd + 16, true);
+  const decoder = new TextDecoder("utf-8");
+  const entries = new Map<string, { method: number; size: number; offset: number }>();
+  for (let index = 0; index < entryCount; index += 1) {
+    if (view.getUint32(cursor, true) !== 0x02014b50) break;
+    const method = view.getUint16(cursor + 10, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const nameLength = view.getUint16(cursor + 28, true);
+    const extraLength = view.getUint16(cursor + 30, true);
+    const commentLength = view.getUint16(cursor + 32, true);
+    const localOffset = view.getUint32(cursor + 42, true);
+    const name = decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLength));
+    entries.set(name, { method, size: compressedSize, offset: localOffset });
+    cursor += 46 + nameLength + extraLength + commentLength;
+  }
+  const readEntry = async (name: string): Promise<string | null> => {
+    const entry = entries.get(name);
+    if (!entry) return null;
+    if (view.getUint32(entry.offset, true) !== 0x04034b50) return null;
+    const nameLength = view.getUint16(entry.offset + 26, true);
+    const extraLength = view.getUint16(entry.offset + 28, true);
+    const dataStart = entry.offset + 30 + nameLength + extraLength;
+    const compressed = bytes.subarray(dataStart, dataStart + entry.size);
+    const raw = entry.method === 0 ? compressed : await inflateRaw(compressed);
+    return decoder.decode(raw);
+  };
+  const sharedXml = (await readEntry("xl/sharedStrings.xml")) ?? "";
+  const shared: string[] = [];
+  for (const match of sharedXml.matchAll(/<si>([\s\S]*?)<\/si>/g)) {
+    const texts = Array.from(match[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)).map((item) =>
+      xmlDecode(item[1]),
+    );
+    shared.push(texts.join(""));
+  }
+  const sheetName =
+    Array.from(entries.keys())
+      .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))
+      .sort()[0] ?? "xl/worksheets/sheet1.xml";
+  const sheetXml = (await readEntry(sheetName)) ?? "";
+  const rows: string[][] = [];
+  for (const rowMatch of sheetXml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
+    const cells: string[] = [];
+    for (const cellMatch of rowMatch[1].matchAll(/<c\s+([^>]*)>([\s\S]*?)<\/c>/g)) {
+      const attributes = cellMatch[1];
+      const body = cellMatch[2];
+      const ref = /r="([A-Z]+)\d+"/.exec(attributes)?.[1] ?? "";
+      let column = 0;
+      for (const letter of ref) column = column * 26 + (letter.charCodeAt(0) - 64);
+      column = Math.max(0, column - 1);
+      const type = /t="([^"]+)"/.exec(attributes)?.[1] ?? "";
+      let value = "";
+      if (type === "inlineStr") {
+        value = Array.from(body.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g))
+          .map((item) => xmlDecode(item[1]))
+          .join("");
+      } else {
+        const raw = /<v[^>]*>([\s\S]*?)<\/v>/.exec(body)?.[1] ?? "";
+        value = type === "s" ? shared[Number(raw)] ?? "" : xmlDecode(raw);
+      }
+      cells[column] = value;
+    }
+    if (cells.some((cell) => (cell ?? "").trim().length > 0)) {
+      rows.push(Array.from(cells, (cell) => cell ?? ""));
+    }
+  }
+  return rows;
+}
+
+function parseJsonImport(text: string): { mode: "list" | "map"; lines: string[] } | null {
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed)) {
+      if (parsed.every((item) => typeof item === "string")) {
+        return { mode: "list", lines: parsed.map((item) => item.trim()).filter(Boolean) };
+      }
+      const pairs = parsed
+        .map((item) => {
+          if (!item || typeof item !== "object") return null;
+          const oldName = item.old ?? item.from ?? item.old_name ?? item.source;
+          const newName = item.new ?? item.to ?? item.new_name ?? item.target;
+          return oldName && newName ? `${String(oldName).trim()}=>${String(newName).trim()}` : null;
+        })
+        .filter((item): item is string => Boolean(item));
+      return pairs.length > 0 ? { mode: "map", lines: pairs } : null;
+    }
+    if (parsed && typeof parsed === "object") {
+      const lines = Object.entries(parsed)
+        .filter(([key, value]) => key.trim() && typeof value === "string" && value.trim())
+        .map(([key, value]) => `${key.trim()}=>${String(value).trim()}`);
+      return lines.length > 0 ? { mode: "map", lines } : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 async function onImportFileChange(event: Event) {
@@ -723,13 +1009,25 @@ async function onImportFileChange(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    const text = await file.text();
-    const names = parseCsvFirstColumn(text);
-    if (names.length === 0) {
-      ElMessage.warning("文件里没有可用的名称");
+    const name = file.name.toLowerCase();
+    let result: { mode: "list" | "map"; lines: string[] } | null = null;
+    if (name.endsWith(".xlsx")) {
+      result = normalizeImportRows(await readXlsxRows(file));
+    } else if (name.endsWith(".json")) {
+      result = parseJsonImport(await file.text());
     } else {
-      rename.importNames = names.join("\n");
-      ElMessage.success(`已导入 ${names.length} 个名称`);
+      result = normalizeImportRows(parseCsvRows(await file.text()));
+    }
+    if (!result || result.lines.length === 0) {
+      ElMessage.warning("文件里没有可用的名称或映射");
+    } else {
+      rename.importMode = result.mode;
+      rename.importNames = result.lines.join("\n");
+      ElMessage.success(
+        result.mode === "map"
+          ? `已导入 ${result.lines.length} 条名称映射`
+          : `已导入 ${result.lines.length} 个名称`,
+      );
     }
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -745,6 +1043,7 @@ function importFromText() {
 /* --------------------------- preview modal -------------------------- */
 
 interface PreviewRow {
+  source: string;
   old: string;
   new: string;
   status: string;
@@ -758,6 +1057,8 @@ const preview = reactive({
   rules: [] as ApiRule[],
   ruleSource: "",
   rows: [] as PreviewRow[],
+  overrides: {} as Record<string, string>,
+  editable: false,
   summary: { ready: 0, conflict: 0, error: 0, unchanged: 0, skipped: 0 },
   confirmLabel: "执行",
   canConfirm: false,
@@ -804,16 +1105,38 @@ function rowStatusClass(status: string): string {
 /* ----------------------------- rename flow -------------------------- */
 
 function renameFilters() {
-  const include = rename.includeFilter
-    .split(/[;,\r\n]+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const exclude = rename.excludeFilter
-    .split(/[;,\r\n]+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-  if (include.length === 0 && exclude.length === 0) return undefined;
-  return { include, exclude };
+  const split = (value: string) =>
+    value
+      .split(/[;,\r\n]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  const include = split(rename.includeFilter);
+  const exclude = split(rename.excludeFilter);
+  const extensions = split(rename.filterExtensions).map((item) => item.replace(/^\./, ""));
+  const minSizeMb = Number(rename.filterMinSizeMb);
+  const maxSizeMb = Number(rename.filterMaxSizeMb);
+  const toUnix = (value: string, endOfDay: boolean) => {
+    if (!value) return 0;
+    const timestamp = new Date(`${value}T${endOfDay ? "23:59:59" : "00:00:00"}`).getTime();
+    return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : 0;
+  };
+  const filters: Filters = {};
+  if (include.length > 0) filters.include = include;
+  if (exclude.length > 0) filters.exclude = exclude;
+  if (extensions.length > 0) filters.extensions = extensions;
+  if (Number.isFinite(minSizeMb) && minSizeMb > 0) {
+    filters.min_size = Math.round(minSizeMb * 1024 * 1024);
+  }
+  if (Number.isFinite(maxSizeMb) && maxSizeMb > 0) {
+    filters.max_size = Math.round(maxSizeMb * 1024 * 1024);
+  }
+  const modifiedAfter = toUnix(rename.filterModifiedAfter, false);
+  const modifiedBefore = toUnix(rename.filterModifiedBefore, true);
+  if (modifiedAfter > 0) filters.modified_after = modifiedAfter;
+  if (modifiedBefore > 0) filters.modified_before = modifiedBefore;
+  if (rename.filterReadonly) filters.readonly = true;
+  if (rename.filterHidden) filters.hidden = true;
+  return Object.keys(filters).length > 0 ? filters : undefined;
 }
 
 async function startRename() {
@@ -829,9 +1152,9 @@ async function startRename() {
     ElMessage.warning("请输入正则表达式");
     return;
   }
-  const rules = presetRules.value && presetRules.value.length > 0 ? presetRules.value : buildRenameRules();
+  const rules = currentRules.value;
   if (rules.length === 0) {
-    ElMessage.warning("请先在右侧设置一种改名方式（或选择模板）");
+    ElMessage.warning("当前没有启用的规则，请先设置改名方式或启用规则");
     return;
   }
   const outputProblem = validateRenameOutput();
@@ -842,8 +1165,17 @@ async function startRename() {
   const paths = items.value.map((item) => item.path);
   const kind = itemKind.value;
   const output = renameOutput();
+  const conflict =
+    rename.conflictPolicy === "fail" ? undefined : { policy: rename.conflictPolicy };
   try {
-    const plan: PlanResult = await previewChanges(paths, rules, renameFilters(), kind, output);
+    const plan: PlanResult = await previewChanges(
+      paths,
+      rules,
+      renameFilters(),
+      kind,
+      output,
+      conflict,
+    );
     preview.title =
       rename.saveMode === "move"
         ? `预览${targetNoun.value}改名并移动`
@@ -851,15 +1183,25 @@ async function startRename() {
           ? `预览${targetNoun.value}改名并另存`
           : `预览${targetNoun.value}改名`;
     const presetNote = presetName.value ? `已套用模板「${presetName.value}」；` : "";
+    const conflictNote =
+      rename.conflictPolicy === "skip"
+        ? "；冲突处理：目标已存在时跳过"
+        : rename.conflictPolicy === "suffix"
+          ? "；冲突处理：目标已存在时自动加序号"
+          : rename.conflictPolicy === "replace"
+            ? "；冲突处理：目标已存在时先备份再替换"
+            : "";
     preview.subtitle =
       presetNote +
       (rename.saveMode === "inplace"
-        ? "核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销。"
-        : `核对每个新名称；执行后${rename.saveMode === "move" ? "文件会移动到" : "副本会保存到"}：${rename.saveDir.trim()}`);
+        ? `核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销${conflictNote}。`
+        : `核对每个新名称；执行后${rename.saveMode === "move" ? "文件会移动到" : "副本会保存到"}：${rename.saveDir.trim()}${conflictNote}。`);
     preview.rules = rules;
-    preview.ruleSource =
-      presetName.value && presetRules.value?.length ? `模板「${presetName.value}」` : "手动设置";
+    preview.ruleSource = currentRuleSource.value;
+    preview.overrides = {};
+    preview.editable = true;
     preview.rows = plan.items.map((item) => ({
+      source: item.source,
       old: item.old_name,
       new: item.new_name || item.old_name,
       status: item.status,
@@ -869,7 +1211,15 @@ async function startRename() {
     preview.confirmLabel = `执行 ${plan.summary.ready} 项改名`;
     preview.canConfirm = plan.summary.ready > 0 && plan.summary.conflict === 0 && plan.summary.error === 0;
     previewConfirmHandler = async () => {
-      const job = await applyChanges(paths, rules, renameFilters(), kind, output);
+      const job = await applyChanges(
+        paths,
+        rules,
+        renameFilters(),
+        kind,
+        output,
+        conflict,
+        { ...preview.overrides },
+      );
       lastJob.value = job;
       preview.open = false;
       previewConfirmHandler = null;
@@ -890,6 +1240,45 @@ async function startRename() {
   } catch (error) {
     ElMessage.error(errorText(error));
   }
+}
+
+async function revalidatePreview() {
+  const paths = items.value.map((item) => item.path);
+  if (paths.length === 0) return;
+  const output = renameOutput();
+  const conflict =
+    rename.conflictPolicy === "fail" ? undefined : { policy: rename.conflictPolicy };
+  try {
+    const plan = await previewChanges(
+      paths,
+      currentRules.value,
+      renameFilters(),
+      itemKind.value,
+      output,
+      conflict,
+      preview.overrides,
+    );
+    preview.rows = plan.items.map((item) => ({
+      source: item.source,
+      old: item.old_name,
+      new: item.new_name || item.old_name,
+      status: item.status,
+      reason: item.code ? describeCode(item.code, item.message) : "",
+    }));
+    preview.summary = { ...plan.summary };
+    preview.confirmLabel = `执行 ${plan.summary.ready} 项改名`;
+    preview.canConfirm =
+      plan.summary.ready > 0 && plan.summary.conflict === 0 && plan.summary.error === 0;
+  } catch (error) {
+    ElMessage.error(errorText(error));
+  }
+}
+
+function onPreviewNameChange(row: PreviewRow, value: string) {
+  const next = String(value ?? "").trim();
+  if (!next) return;
+  preview.overrides = { ...preview.overrides, [row.source]: next };
+  void revalidatePreview();
 }
 
 /* ------------------------------ time flow --------------------------- */
@@ -930,6 +1319,7 @@ async function startTime() {
         newParts.push(`修改 ${timeForm.modified.replace("T", " ")}`);
       }
       return {
+        source: item.path,
         old: item.exists ? oldParts.join(" / ") : "路径不存在",
         new: item.exists ? newParts.join(" / ") : "—",
         status: item.exists ? "ready" : "error",
@@ -940,6 +1330,8 @@ async function startTime() {
     preview.subtitle = "时间属性修改后不可撤销，请核对后再执行。";
     preview.rules = [];
     preview.ruleSource = "";
+    preview.overrides = {};
+    preview.editable = false;
     preview.rows = rows;
     preview.summary = {
       ready: rows.filter((row) => row.status === "ready").length,
@@ -1127,6 +1519,7 @@ async function startMkdir() {
     return;
   }
   const rows: PreviewRow[] = mkdirPreview.value.map((entry) => ({
+    source: "",
     old: entry.name,
     new: entry.name,
     status: entry.exists ? "existing" : "ready",
@@ -1136,6 +1529,8 @@ async function startMkdir() {
   preview.subtitle = "将按以下名称在目标目录中创建文件夹；已存在的同名文件夹会被跳过。";
   preview.rules = [];
   preview.ruleSource = "";
+  preview.overrides = {};
+  preview.editable = false;
   preview.rows = rows;
   preview.summary = {
     ready: rows.filter((row) => row.status === "ready").length,
@@ -1185,23 +1580,74 @@ const activePreset = computed(
 
 // The single source of truth shown to the user: what will actually run.
 // A template simply fills this list with its pre-configured rules.
-const currentRules = computed<ApiRule[]>(() => {
-  if (presetName.value && presetRules.value && presetRules.value.length > 0) {
-    return presetRules.value;
-  }
-  return buildRenameRules();
+const ruleOrder = ref<string[]>([]);
+const ruleDisabled = ref<string[]>([]);
+
+const orderedManualEntries = computed(() => {
+  const entries = buildRenameRuleEntries();
+  const keys = entries.map((entry) => entry.key);
+  const orderedKeys = [
+    ...ruleOrder.value.filter((key) => keys.includes(key)),
+    ...keys.filter((key) => !ruleOrder.value.includes(key)),
+  ];
+  return orderedKeys
+    .map((key) => entries.find((entry) => entry.key === key))
+    .filter((entry): entry is { key: string; rule: ApiRule } => Boolean(entry));
 });
+
+const currentRuleItems = computed<
+  Array<{ key: string; rule: ApiRule; disabled: boolean; editable: boolean }>
+>(() => {
+  if (presetName.value && presetRules.value && presetRules.value.length > 0) {
+    return presetRules.value.map((rule, index) => ({
+      key: `preset:${index}`,
+      rule,
+      disabled: false,
+      editable: false,
+    }));
+  }
+  return orderedManualEntries.value.map((entry) => ({
+    key: entry.key,
+    rule: entry.rule,
+    disabled: ruleDisabled.value.includes(entry.key),
+    editable: true,
+  }));
+});
+
+const currentRules = computed<ApiRule[]>(() =>
+  currentRuleItems.value.filter((item) => !item.disabled).map((item) => item.rule),
+);
 
 const currentRuleSource = computed(() => {
   if (presetName.value && presetRules.value && presetRules.value.length > 0) {
     return `模板「${presetName.value}」`;
   }
-  return currentRules.value.length > 0 ? "手动设置" : "未设置";
+  return currentRuleItems.value.length > 0 ? "手动设置" : "未设置";
 });
+
+function moveRuleKey(key: string, delta: number) {
+  const keys = orderedManualEntries.value.map((entry) => entry.key);
+  const index = keys.indexOf(key);
+  const target = index + delta;
+  if (index < 0 || target < 0 || target >= keys.length) return;
+  const [moved] = keys.splice(index, 1);
+  keys.splice(target, 0, moved);
+  ruleOrder.value = keys;
+}
+
+function toggleRuleDisabled(key: string) {
+  if (ruleDisabled.value.includes(key)) {
+    ruleDisabled.value = ruleDisabled.value.filter((item) => item !== key);
+  } else {
+    ruleDisabled.value = [...ruleDisabled.value, key];
+  }
+}
 
 function applyPreset(preset: RulePreset) {
   presetRules.value = preset.rules as PresetRule[];
   presetName.value = preset.name;
+  ruleOrder.value = [];
+  ruleDisabled.value = [];
   rename.tab = "templates";
   if (items.value.length === 0) {
     ElMessage.success(`已套用模板：${preset.name}，请先添加文件`);
@@ -1329,8 +1775,10 @@ watch(
     rename.deleteStart,
     rename.deleteLength,
     rename.importNames,
+    rename.importMode,
     rename.caseMode,
     rename.chineseMode,
+    rename.pinyinMode,
     rename.numbering.enabled,
     rename.numbering.onlyNumber,
     rename.numbering.position,
@@ -1387,6 +1835,10 @@ function clearPreset() {
           </div>
           <div class="center-actions">
             <template v-if="!isMkdir">
+              <label class="subfolder-toggle" title="添加文件夹时同时包含子文件夹">
+                <el-checkbox v-model="includeSubfolders" size="small" />
+                <span>包含子文件夹</span>
+              </label>
               <el-tooltip content="清空列表" placement="bottom">
                 <el-button :icon="Delete" :disabled="items.length === 0" aria-label="清空列表" @click="clearItems" />
               </el-tooltip>
@@ -1532,10 +1984,45 @@ function clearPreset() {
               <span class="current-rules-source">{{ currentRuleSource }}</span>
               <span class="current-rules-count">{{ currentRules.length }} 条</span>
             </div>
-            <div v-if="currentRules.length > 0" class="current-rules-list">
-              <span v-for="(rule, index) in currentRules" :key="index" class="rule-chip">
+            <div v-if="currentRuleItems.length > 0" class="current-rules-list">
+              <span
+                v-for="(item, index) in currentRuleItems"
+                :key="item.key"
+                class="rule-chip"
+                :class="{ 'is-disabled': item.disabled }"
+              >
+                <el-checkbox
+                  v-if="item.editable"
+                  :model-value="!item.disabled"
+                  size="small"
+                  :aria-label="item.disabled ? '启用规则' : '停用规则'"
+                  @change="toggleRuleDisabled(item.key)"
+                />
                 <span class="rule-chip-index">{{ index + 1 }}</span>
-                <RuleSummary :rule="rule" />
+                <RuleSummary :rule="item.rule" />
+                <span v-if="item.disabled" class="rule-disabled-tag">已停用</span>
+                <span v-if="item.editable" class="rule-order-actions">
+                  <button
+                    type="button"
+                    class="rule-order-button"
+                    :disabled="index === 0"
+                    aria-label="上移规则"
+                    title="上移规则"
+                    @click="moveRuleKey(item.key, -1)"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="rule-order-button"
+                    :disabled="index === currentRuleItems.length - 1"
+                    aria-label="下移规则"
+                    title="下移规则"
+                    @click="moveRuleKey(item.key, 1)"
+                  >
+                    ↓
+                  </button>
+                </span>
               </span>
             </div>
             <p v-else class="current-rules-empty">在下方页签选择改名方式，或从“模板”页签选一个场景。</p>
@@ -1589,7 +2076,7 @@ function clearPreset() {
                 resize="none"
                 placeholder="输入新文件名；留空表示保留原名，可配合下方编号、大小写等"
               />
-              <p class="p-hint">支持变量：{name} 原名、{ext} 扩展名、{parent} 文件夹名、{index} 序号、{date} 日期、{size} 大小。</p>
+              <p class="p-hint">支持变量：{name} 原名、{ext} 扩展名、{parent} 文件夹名、{index} 序号、{date} 日期、{size} 大小、{pinyin} 拼音、{meta:title} 标题、{meta:author} 作者、{meta:created} 创建日期。</p>
               <label class="p-check">
                 <el-checkbox v-model="rename.numbering.onlyNumber" :disabled="!rename.numbering.enabled" />
                 <span>仅使用编号作为文件名</span>
@@ -1698,18 +2185,27 @@ function clearPreset() {
             </div>
 
             <div v-else class="panel-section">
-              <label class="p-label" for="importNames">导入文件名</label>
+              <div class="p-field">
+                <label class="p-label" for="importMode">导入方式</label>
+                <el-select id="importMode" v-model="rename.importMode">
+                  <el-option label="按顺序对应（每行一个新名称）" value="list" />
+                  <el-option label="按旧名映射（每行 旧名=>新名）" value="map" />
+                </el-select>
+              </div>
+              <label class="p-label" for="importNames">导入内容</label>
               <el-input
                 id="importNames"
                 v-model="rename.importNames"
                 type="textarea"
                 :rows="7"
                 resize="none"
-                placeholder="每行一个名称，按列表顺序对应文件"
+                :placeholder="rename.importMode === 'map' ? '每行：旧名=>新名，例如 001-报告.pdf=>报告.pdf' : '每行一个名称，按列表顺序对应文件'"
               />
-              <p class="p-hint">支持粘贴或导入 CSV / TXT 名称表（Excel 请先另存为 CSV）；名称不足时会提示。</p>
-              <el-button :icon="Upload" @click="importFromText">导入 CSV / TXT 名称表</el-button>
-              <input ref="importFileInput" type="file" accept=".csv,.txt,text/csv,text/plain" hidden @change="onImportFileChange" />
+              <p class="p-hint">
+                支持 CSV / TXT / XLSX / JSON：单列按顺序对应；两列（旧名、新名）自动按旧名映射；JSON 支持字符串数组或 {"旧名":"新名"}。
+              </p>
+              <el-button :icon="Upload" @click="importFromText">导入 CSV / TXT / XLSX / JSON</el-button>
+              <input ref="importFileInput" type="file" accept=".csv,.txt,.xlsx,.json,text/csv,text/plain,application/json" hidden @change="onImportFileChange" />
             </div>
 
             <div class="panel-divider"></div>
@@ -1735,8 +2231,10 @@ function clearPreset() {
               </div>
               <div class="p-field">
                 <label class="p-label">中文转拼音</label>
-                <el-select model-value="none" disabled title="暂不支持中文转拼音，后续版本提供">
-                  <el-option label="不改变（暂不支持拼音转换）" value="none" />
+                <el-select v-model="rename.pinyinMode">
+                  <el-option label="不改变" value="none" />
+                  <el-option label="全拼（报告 → baogao）" value="full" />
+                  <el-option label="首字母（报告 → bg）" value="initials" />
                 </el-select>
               </div>
             </div>
@@ -1823,6 +2321,35 @@ function clearPreset() {
                 <label class="p-label" for="excludeFilter">排除（; 分隔）</label>
                 <el-input id="excludeFilter" v-model="rename.excludeFilter" placeholder="例如 ~$*;*.tmp" clearable />
               </div>
+              <div class="p-field">
+                <label class="p-label" for="filterExtensions">扩展名（; 分隔，不带点）</label>
+                <el-input id="filterExtensions" v-model="rename.filterExtensions" placeholder="例如 pdf;docx;xlsx" clearable />
+              </div>
+              <div class="p-grid-2">
+                <div class="p-field">
+                  <label class="p-label" for="filterMinSize">最小大小（MB）</label>
+                  <el-input id="filterMinSize" v-model="rename.filterMinSizeMb" placeholder="例如 1" clearable />
+                </div>
+                <div class="p-field">
+                  <label class="p-label" for="filterMaxSize">最大大小（MB）</label>
+                  <el-input id="filterMaxSize" v-model="rename.filterMaxSizeMb" placeholder="例如 100" clearable />
+                </div>
+              </div>
+              <div class="p-grid-2">
+                <div class="p-field">
+                  <label class="p-label" for="filterAfter">修改时间从</label>
+                  <input id="filterAfter" v-model="rename.filterModifiedAfter" class="date-input" type="date" />
+                </div>
+                <div class="p-field">
+                  <label class="p-label" for="filterBefore">修改时间到</label>
+                  <input id="filterBefore" v-model="rename.filterModifiedBefore" class="date-input" type="date" />
+                </div>
+              </div>
+              <div class="filter-checks">
+                <label class="p-radio"><input v-model="rename.filterReadonly" type="checkbox" /><span>仅只读文件</span></label>
+                <label class="p-radio"><input v-model="rename.filterHidden" type="checkbox" /><span>仅隐藏文件</span></label>
+              </div>
+              <p class="p-hint">扩展名/大小/时间/属性筛选只作用于文件；文件夹仅按名称包含/排除。</p>
             </details>
           </div>
           <div class="panel-footer">
@@ -1834,6 +2361,18 @@ function clearPreset() {
                 <el-option label="另存至" value="copy" />
               </el-select>
             </div>
+            <div class="save-mode-row">
+              <label class="p-label" for="conflictPolicy">冲突处理</label>
+              <el-select id="conflictPolicy" v-model="rename.conflictPolicy" class="save-mode-select">
+                <el-option label="默认失败（不覆盖）" value="fail" />
+                <el-option label="跳过已存在" value="skip" />
+                <el-option label="自动加序号" value="suffix" />
+                <el-option label="备份后替换" value="replace" />
+              </el-select>
+            </div>
+            <p v-if="rename.conflictPolicy === 'replace'" class="p-hint">
+              覆盖前会把已存在的目标文件备份到数据目录 backups/&lt;任务号&gt;，撤销时可恢复。
+            </p>
             <template v-if="rename.saveMode !== 'inplace'">
               <div class="save-dir-row">
                 <el-input
@@ -2089,7 +2628,16 @@ function clearPreset() {
           </div>
           <div v-for="(row, index) in preview.rows" :key="index" class="preview-row">
             <span class="p-old" :title="row.old">{{ row.old }}</span>
-            <span class="p-new" :title="row.new">{{ row.new }}</span>
+            <span class="p-new" :title="row.new">
+              <el-input
+                v-if="isRename && preview.editable && row.status !== 'skipped'"
+                v-model="row.new"
+                size="small"
+                class="preview-name-input"
+                @change="onPreviewNameChange(row, row.new)"
+              />
+              <template v-else>{{ row.new }}</template>
+            </span>
             <span class="p-reason" :title="row.reason">{{ row.reason || "—" }}</span>
             <span class="p-status">
               <span class="status-tag" :class="rowStatusClass(row.status)">
@@ -2190,6 +2738,34 @@ function clearPreset() {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.subfolder-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.date-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  color: var(--rh-ink);
+  font-size: 12px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 6px;
+}
+
+.filter-checks {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 2px;
 }
 
 .result-banner {
@@ -2557,6 +3133,47 @@ function clearPreset() {
   font-weight: 600;
   background: var(--rh-accent-soft);
   border-radius: 4px;
+}
+
+.current-rules-list .rule-chip.is-disabled {
+  opacity: 0.55;
+}
+
+.rule-disabled-tag {
+  color: var(--rh-faint);
+  font-size: 10px;
+}
+
+.rule-order-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.rule-order-button {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: var(--rh-muted);
+  font-size: 11px;
+  line-height: 1;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.rule-order-button:hover:not(:disabled) {
+  color: var(--rh-accent-strong);
+  background: var(--rh-accent-soft);
+}
+
+.rule-order-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.3;
 }
 
 .current-rules-empty {
@@ -3180,6 +3797,12 @@ function clearPreset() {
   font-weight: 550;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.preview-name-input :deep(.el-input__inner) {
+  color: var(--rh-accent-strong);
+  font-size: 12px;
+  font-weight: 550;
 }
 
 .preview-row .p-reason {

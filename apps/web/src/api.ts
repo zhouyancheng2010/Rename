@@ -65,8 +65,10 @@ export type RuleType =
   | "template"
   | "parent_name"
   | "name_list"
+  | "name_map"
   | "delete_position"
   | "chinese_convert"
+  | "pinyin"
   | "extension";
 
 export interface ApiRule {
@@ -92,6 +94,13 @@ export type TargetKind = "file" | "directory" | "mixed";
 export interface Filters {
   include?: string[];
   exclude?: string[];
+  extensions?: string[];
+  min_size?: number;
+  max_size?: number;
+  modified_after?: number;
+  modified_before?: number;
+  readonly?: boolean;
+  hidden?: boolean;
 }
 
 export interface PlanItem {
@@ -127,6 +136,7 @@ export interface JobItem {
   status: string;
   code: string;
   message: string;
+  backup?: string;
 }
 
 export interface Job {
@@ -137,6 +147,7 @@ export interface Job {
   source_dir?: string;
   output_mode?: "inplace" | "move" | "copy";
   output_dir?: string;
+  conflict_policy?: "fail" | "skip" | "suffix" | "replace";
   rules: ApiRule[];
   items: JobItem[];
   summary: Record<string, number>;
@@ -219,9 +230,52 @@ export function statPath(path: string): Promise<PathStat> {
   return request<PathStat>(`/fs/stat?${query.toString()}`);
 }
 
+export interface ScanResult {
+  path: string;
+  entries: DirectoryEntry[];
+  has_more: boolean;
+}
+
+export function scanDirectory(
+  path: string,
+  recursive: boolean,
+  includeFiles: boolean,
+  includeDirectories: boolean,
+  limit = 5000,
+): Promise<ScanResult> {
+  const query = new URLSearchParams({
+    path,
+    recursive: recursive ? "1" : "0",
+    include_files: includeFiles ? "1" : "0",
+    include_dirs: includeDirectories ? "1" : "0",
+    limit: String(limit),
+  });
+  return request<ScanResult>(`/fs/scan?${query.toString()}`);
+}
+
 export interface OutputOptions {
   mode: "inplace" | "move" | "copy";
   dir?: string;
+}
+
+export interface ConflictOptions {
+  policy: "fail" | "skip" | "suffix" | "replace";
+  backup_dir?: string;
+}
+
+function hasFilters(filters?: Filters): boolean {
+  if (!filters) return false;
+  return (
+    (filters.include?.length ?? 0) > 0 ||
+    (filters.exclude?.length ?? 0) > 0 ||
+    (filters.extensions?.length ?? 0) > 0 ||
+    Boolean(filters.min_size) ||
+    Boolean(filters.max_size) ||
+    Boolean(filters.modified_after) ||
+    Boolean(filters.modified_before) ||
+    Boolean(filters.readonly) ||
+    Boolean(filters.hidden)
+  );
 }
 
 function requestBody(
@@ -230,6 +284,8 @@ function requestBody(
   filters?: Filters,
   kind?: TargetKind,
   output?: OutputOptions,
+  conflict?: ConflictOptions,
+  overrides?: Record<string, string>,
 ) {
   const body: {
     paths: string[];
@@ -237,8 +293,10 @@ function requestBody(
     filters?: Filters;
     kind?: TargetKind;
     output?: OutputOptions;
+    conflict?: ConflictOptions;
+    overrides?: Record<string, string>;
   } = { paths, rules };
-  if (filters && ((filters.include?.length ?? 0) > 0 || (filters.exclude?.length ?? 0) > 0)) {
+  if (hasFilters(filters)) {
     body.filters = filters;
   }
   if (kind) {
@@ -246,6 +304,12 @@ function requestBody(
   }
   if (output && output.mode !== "inplace") {
     body.output = output;
+  }
+  if (conflict && conflict.policy !== "fail") {
+    body.conflict = conflict;
+  }
+  if (overrides && Object.keys(overrides).length > 0) {
+    body.overrides = overrides;
   }
   return JSON.stringify(body);
 }
@@ -256,10 +320,12 @@ export function previewChanges(
   filters?: Filters,
   kind?: TargetKind,
   output?: OutputOptions,
+  conflict?: ConflictOptions,
+  overrides?: Record<string, string>,
 ): Promise<PlanResult> {
   return request<PlanResult>("/preview", {
     method: "POST",
-    body: requestBody(paths, rules, filters, kind, output),
+    body: requestBody(paths, rules, filters, kind, output, conflict, overrides),
   });
 }
 
@@ -269,10 +335,12 @@ export function applyChanges(
   filters?: Filters,
   kind?: TargetKind,
   output?: OutputOptions,
+  conflict?: ConflictOptions,
+  overrides?: Record<string, string>,
 ): Promise<Job> {
   return request<Job>("/jobs", {
     method: "POST",
-    body: requestBody(paths, rules, filters, kind, output),
+    body: requestBody(paths, rules, filters, kind, output, conflict, overrides),
   });
 }
 

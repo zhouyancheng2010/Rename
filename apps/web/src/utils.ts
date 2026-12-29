@@ -3,6 +3,14 @@ import type { PlanItem } from "./api";
 
 const CODE_TEXT: Record<string, string> = {
   target_exists: "目标名称已存在，默认不会覆盖",
+  target_exists_skipped: "目标已存在，按冲突策略跳过",
+  target_exists_replace: "目标已存在，执行前会备份并替换",
+  target_suffixed: "目标已存在，已自动加序号",
+  name_list_exhausted: "导入的名称数量不足，无法继续对应",
+  backup_failed: "备份目标文件失败，未执行替换",
+  undo_backup_missing: "备份文件已不存在，无法恢复被替换的原文件",
+  undo_backup_target_exists: "目标路径被占用，无法恢复备份",
+  invalid_conflict: "冲突处理设置无效",
   duplicate_target: "多个源文件会改成同一个名称",
   path_not_absolute: "必须使用绝对路径",
   path_empty: "路径不能为空",

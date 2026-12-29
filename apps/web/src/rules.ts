@@ -139,8 +139,10 @@ export const RULE_LABELS: Record<RuleType, string> = {
   template: "自定义模板",
   parent_name: "按文件夹名重命名",
   name_list: "导入名称表",
+  name_map: "按名称映射表",
   delete_position: "按位置删除",
   chinese_convert: "简繁体转换",
+  pinyin: "中文转拼音",
   extension: "修改扩展名",
 };
 
@@ -283,6 +285,8 @@ export function ruleToApi(rule: RuleItem): ApiRule {
       };
     case "name_list":
       return { type: rule.type, text: rule.text };
+    case "name_map":
+      return { type: rule.type, text: rule.text };
     case "delete_position":
       return {
         type: rule.type,
@@ -292,6 +296,8 @@ export function ruleToApi(rule: RuleItem): ApiRule {
       };
     case "chinese_convert":
       return { type: rule.type, mode: rule.mode || "simplified" };
+    case "pinyin":
+      return { type: rule.type, mode: rule.mode || "full" };
     case "extension":
       return { type: rule.type, mode: rule.mode || "set", text: rule.text };
     case "date":
@@ -362,6 +368,8 @@ export function validateRule(rule: RuleItem): string | null {
       return validateTemplateText(rule.text);
     case "name_list":
       return rule.text.trim() ? null : "请导入或输入名称列表";
+    case "name_map":
+      return rule.text.trim() ? null : "请导入或输入名称映射";
     case "delete_position":
       if (rule.start < 1) return "起始位置必须大于等于 1";
       if (rule.step < 1) return "删除字符数必须大于等于 1";
@@ -373,7 +381,16 @@ export function validateRule(rule: RuleItem): string | null {
   }
 }
 
-const TEMPLATE_VARIABLES = new Set(["name", "ext", "parent", "index", "date", "size"]);
+const TEMPLATE_VARIABLES = new Set([
+  "name",
+  "ext",
+  "parent",
+  "index",
+  "date",
+  "size",
+  "pinyin",
+  "meta",
+]);
 
 function validateTemplateText(text: string): string | null {
   let index = 0;
@@ -494,6 +511,16 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
         ...(names.length > 0 ? [{ value: names.slice(0, 3).join("、") + (names.length > 3 ? "…" : "") }] : []),
       ];
     }
+    case "name_map": {
+      const lines = (rule.text ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      return [
+        { label: "映射表", value: `${lines.length} 条` },
+        ...(lines.length > 0 ? [{ value: lines.slice(0, 2).join("；") + (lines.length > 2 ? "…" : "") }] : []),
+      ];
+    }
     case "delete_position":
       return [
         { label: "起始", value: String(rule.start ?? 1) },
@@ -502,6 +529,8 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
       ];
     case "chinese_convert":
       return [{ value: CHINESE_MODES[rule.mode ?? "simplified"] ?? rule.mode ?? "繁体转简体" }];
+    case "pinyin":
+      return [{ value: rule.mode === "initials" ? "首字母" : "全拼" }];
     case "extension":
       return [
         { label: "新扩展名", value: rule.text ?? "", code: true },

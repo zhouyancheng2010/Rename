@@ -113,8 +113,173 @@ void PrintUsage() {
             << "  --data-dir <path>           default LOCALAPPDATA/RenameHub/data\n"
             << "  --web-root <path>           default <exe-dir>/web\n"
             << "  --pick <file|folder>        show the native Windows picker\n"
+            << "  --cli <preview|apply|undo|list|status> [options]\n"
             << "  --version\n"
             << "  --help\n";
+}
+
+int RunCli(const std::vector<std::string>& arguments) {
+  std::string command;
+  std::string dataDir = rh::GetDefaultDataDirectory();
+  std::string rulesText;
+  std::string filtersText;
+  std::vector<std::string> paths;
+  std::string kind = "file";
+  std::string outputMode = "inplace";
+  std::string outputDir;
+  std::string conflictPolicy = "fail";
+  std::string backupDir;
+  std::string jobId;
+  int limit = 50;
+  auto nextValue = [&](std::size_t& index, const std::string& option,
+                       std::string& target) {
+    if (index + 1 >= arguments.size()) {
+      std::cerr << option << " requires a value\n";
+      return false;
+    }
+    target = arguments[++index];
+    return true;
+  };
+  for (std::size_t index = 2; index < arguments.size(); ++index) {
+    const std::string& argument = arguments[index];
+    if (argument == "preview" || argument == "apply" || argument == "undo" ||
+        argument == "list" || argument == "status") {
+      if (command.empty()) {
+        command = argument;
+        continue;
+      }
+    }
+    std::string value;
+    if (argument == "--data-dir") {
+      if (!nextValue(index, argument, dataDir)) return 2;
+    } else if (argument == "--path") {
+      if (!nextValue(index, argument, value)) return 2;
+      paths.push_back(value);
+    } else if (argument == "--paths-file") {
+      if (!nextValue(index, argument, value)) return 2;
+      const std::string content = ReadFileText(rh::Utf8ToPath(value));
+      std::size_t start = 0;
+      for (std::size_t cursor = 0; cursor <= content.size(); ++cursor) {
+        if (cursor == content.size() || content[cursor] == '\n') {
+          std::string line = content.substr(start, cursor - start);
+          while (!line.empty() &&
+                 (line.back() == '\r' || line.back() == ' ' ||
+                  line.back() == '\t')) {
+            line.pop_back();
+          }
+          std::size_t begin = 0;
+          while (begin < line.size() &&
+                 (line[begin] == ' ' || line[begin] == '\t')) {
+            ++begin;
+          }
+          line = line.substr(begin);
+          if (!line.empty()) paths.push_back(line);
+          start = cursor + 1;
+        }
+      }
+    } else if (argument == "--rules") {
+      if (!nextValue(index, argument, rulesText)) return 2;
+    } else if (argument == "--rules-file") {
+      if (!nextValue(index, argument, value)) return 2;
+      rulesText = ReadFileText(rh::Utf8ToPath(value));
+    } else if (argument == "--filters") {
+      if (!nextValue(index, argument, filtersText)) return 2;
+    } else if (argument == "--filters-file") {
+      if (!nextValue(index, argument, value)) return 2;
+      filtersText = ReadFileText(rh::Utf8ToPath(value));
+    } else if (argument == "--kind") {
+      if (!nextValue(index, argument, kind)) return 2;
+    } else if (argument == "--output-mode") {
+      if (!nextValue(index, argument, outputMode)) return 2;
+    } else if (argument == "--output-dir") {
+      if (!nextValue(index, argument, outputDir)) return 2;
+    } else if (argument == "--conflict") {
+      if (!nextValue(index, argument, conflictPolicy)) return 2;
+    } else if (argument == "--backup-dir") {
+      if (!nextValue(index, argument, backupDir)) return 2;
+    } else if (argument == "--job") {
+      if (!nextValue(index, argument, jobId)) return 2;
+    } else if (argument == "--limit") {
+      if (!nextValue(index, argument, value)) return 2;
+      int parsed = 0;
+      if (!ParseInteger(value, 50, parsed) || parsed < 1) {
+        std::cerr << "invalid limit\n";
+        return 2;
+      }
+      limit = parsed;
+    } else if (argument == "--json") {
+      // JSON output is always used; flag accepted for clarity.
+    } else {
+      std::cerr << "unknown argument: " << argument << "\n";
+      return 2;
+    }
+  }
+  if (command.empty()) {
+    std::cerr << "--cli requires a command: preview, apply, undo, list, status\n";
+    return 2;
+  }
+  rh::LocalHub hub(dataDir);
+  std::string code;
+  std::string message;
+  if (!hub.Init(code, message)) {
+    std::cerr << "failed to initialize local hub: " << code << ": " << message
+              << "\n";
+    return 1;
+  }
+  int status = 200;
+  json result;
+  if (command == "status") {
+    result = hub.Health();
+  } else if (command == "list") {
+    result = hub.Jobs(limit, status, code, message);
+  } else if (command == "undo") {
+    if (jobId.empty()) {
+      std::cerr << "--job is required for undo\n";
+      return 2;
+    }
+    result = hub.Undo(jobId, status, code, message);
+  } else {
+    if (paths.empty()) {
+      std::cerr << "at least one --path or --paths-file is required\n";
+      return 2;
+    }
+    if (rulesText.empty()) {
+      std::cerr << "--rules or --rules-file is required\n";
+      return 2;
+    }
+    json request;
+    request["paths"] = paths;
+    request["kind"] = kind;
+    const json rules = json::parse(rulesText, nullptr, false);
+    if (rules.is_discarded()) {
+      std::cerr << "rules are not valid JSON\n";
+      return 2;
+    }
+    request["rules"] = rules;
+    if (!filtersText.empty()) {
+      const json filters = json::parse(filtersText, nullptr, false);
+      if (filters.is_discarded()) {
+        std::cerr << "filters are not valid JSON\n";
+        return 2;
+      }
+      request["filters"] = filters;
+    }
+    if (outputMode != "inplace" || !outputDir.empty()) {
+      request["output"] = {{"mode", outputMode}, {"dir", outputDir}};
+    }
+    if (conflictPolicy != "fail" || !backupDir.empty()) {
+      request["conflict"] = {{"policy", conflictPolicy},
+                             {"backup_dir", backupDir}};
+    }
+    if (command == "preview") {
+      result = hub.Preview(request, status, code, message);
+    } else {
+      result = hub.Apply(request, status, code, message);
+    }
+  }
+  std::cout << result.dump(2) << "\n";
+  const bool ok = result.value("ok", false);
+  return ok ? 0 : 1;
 }
 
 bool IsLoopbackHost(const std::string& host) {
@@ -348,6 +513,10 @@ int main() {
   }
   LocalFree(wideArguments);
 
+  if (arguments.size() >= 2 && arguments[1] == "--cli") {
+    return RunCli(arguments);
+  }
+
   if (arguments.size() >= 2 && arguments[1] == "--pick") {
     std::string mode = "file";
     std::string outPath;
@@ -529,6 +698,38 @@ int main() {
     std::string errorCode;
     std::string errorMessage;
     const json result = hub.Stat(path, status, errorCode, errorMessage);
+    SendJson(response, status, result);
+  });
+
+  server.Get("/api/v1/fs/scan", [&](const httplib::Request& request,
+                                    httplib::Response& response) {
+    if (!requireAuth(request, response)) {
+      return;
+    }
+    const std::string path =
+        request.has_param("path") ? request.get_param_value("path") : "";
+    const auto flag = [&](const char* name, bool fallback) {
+      if (!request.has_param(name)) {
+        return fallback;
+      }
+      const std::string value = request.get_param_value(name);
+      return value == "1" || value == "true" || value == "yes";
+    };
+    const bool recursive = flag("recursive", false);
+    const bool includeFiles = flag("include_files", true);
+    const bool includeDirectories = flag("include_dirs", false);
+    int limit = 5000;
+    if (request.has_param("limit") &&
+        !ParseInteger(request.get_param_value("limit"), 5000, limit)) {
+      SendApiError(response, 422, "invalid_query", "limit must be an integer");
+      return;
+    }
+    int status = 200;
+    std::string errorCode;
+    std::string errorMessage;
+    const json result = hub.Scan(path, recursive, includeFiles,
+                                 includeDirectories, limit, status, errorCode,
+                                 errorMessage);
     SendJson(response, status, result);
   });
 

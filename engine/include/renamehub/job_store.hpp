@@ -15,6 +15,7 @@ struct JobItemRecord {
   std::string status;
   std::string code;
   std::string message;
+  std::string backup;
   std::uint64_t size = 0;
   std::int64_t last_write_filetime = 0;
   std::uint32_t volume_serial = 0;
@@ -28,6 +29,7 @@ struct JobRecord {
   std::string rules_json;
   std::string output_mode = "inplace";
   std::string output_dir;
+  std::string conflict_policy = "fail";
   int item_count = 0;
   std::vector<JobItemRecord> items;
 };
@@ -54,6 +56,9 @@ class JobStore {
                      const std::string& status, const std::string& item_code,
                      const std::string& item_message,
                      std::string& code, std::string& message);
+  bool SetItemBackup(const std::string& job_id, int index,
+                     const std::string& backup, std::string& code,
+                     std::string& message);
   bool SetJobState(const std::string& job_id, const std::string& state,
                    std::string& code, std::string& message);
   bool GetJob(const std::string& job_id, JobRecord& job,

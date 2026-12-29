@@ -481,19 +481,59 @@ nlohmann::json LocalHub::Stat(const std::string& path, int& http_status,
   });
 }
 
+nlohmann::json LocalHub::Scan(const std::string& path, bool recursive,
+                              bool include_files, bool include_directories,
+                              int limit, int& http_status, std::string& code,
+                              std::string& message) {
+  if (path.empty()) {
+    return MakeError(http_status, 422, "path_empty", "path is required");
+  }
+  if (!IsAbsoluteUtf8(path)) {
+    return MakeError(http_status, 422, "path_not_absolute",
+                     "path must be absolute");
+  }
+  bool hasMore = false;
+  const auto entries = ScanDirectoryTree(
+      Utf8ToPath(path), recursive, include_files, include_directories, limit,
+      hasMore, code, message);
+  if (!entries.has_value()) {
+    const int status = code == "not_a_directory" ? 422 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  nlohmann::json items = nlohmann::json::array();
+  for (const DirectoryEntry& entry : *entries) {
+    items.push_back({
+        {"name", entry.name},
+        {"path", entry.path},
+        {"is_directory", entry.is_directory},
+        {"size", entry.size},
+        {"modified_filetime", entry.modified_filetime},
+    });
+  }
+  return MakeOk(nlohmann::json{
+      {"path", path},
+      {"entries", std::move(items)},
+      {"has_more", hasMore},
+  });
+}
+
 bool LocalHub::ParseRequest(const nlohmann::json& request,
                             std::vector<std::string>& paths, RuleSet& rules,
                             Filters& filters, std::string& raw_rules,
                             std::string& code, std::string& message,
                             bool& allow_directories,
                             bool& allow_files,
-                            OutputOptions& output) const {
+                            OutputOptions& output,
+                            ConflictOptions& conflict,
+                            NameOverrides& overrides) const {
   paths.clear();
   filters = Filters{};
   raw_rules.clear();
   allow_directories = false;
   allow_files = true;
   output = OutputOptions{};
+  conflict = ConflictOptions{};
+  overrides.clear();
   if (!request.is_object()) {
     code = "invalid_request";
     message = "request body must be a JSON object";
@@ -556,10 +596,63 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
     if (!ReadPatternList(filtersJson, "include", filters.include,
                          filtersMessage) ||
         !ReadPatternList(filtersJson, "exclude", filters.exclude,
+                         filtersMessage) ||
+        !ReadPatternList(filtersJson, "extensions", filters.extensions,
                          filtersMessage)) {
       code = "invalid_filters";
       message = filtersMessage;
       return false;
+    }
+    const auto readUnsigned = [&](const char* key, std::uint64_t& out,
+                                  std::uint64_t maximum) {
+      out = 0;
+      if (!filtersJson.contains(key) || filtersJson[key].is_null()) {
+        return true;
+      }
+      if (!filtersJson[key].is_number_integer() &&
+          !filtersJson[key].is_number_unsigned()) {
+        filtersMessage = std::string(key) + " must be an integer";
+        return false;
+      }
+      const long long value = filtersJson[key].get<long long>();
+      if (value < 0 || static_cast<std::uint64_t>(value) > maximum) {
+        filtersMessage = std::string(key) + " is out of range";
+        return false;
+      }
+      out = static_cast<std::uint64_t>(value);
+      return true;
+    };
+    std::uint64_t minSize = 0;
+    std::uint64_t maxSize = 0;
+    std::uint64_t modifiedAfter = 0;
+    std::uint64_t modifiedBefore = 0;
+    if (!readUnsigned("min_size", minSize, 1000000000000000ULL) ||
+        !readUnsigned("max_size", maxSize, 1000000000000000ULL) ||
+        !readUnsigned("modified_after", modifiedAfter, 4000000000ULL) ||
+        !readUnsigned("modified_before", modifiedBefore, 4000000000ULL)) {
+      code = "invalid_filters";
+      message = filtersMessage;
+      return false;
+    }
+    filters.min_size = minSize;
+    filters.max_size = maxSize;
+    filters.modified_after = static_cast<std::int64_t>(modifiedAfter);
+    filters.modified_before = static_cast<std::int64_t>(modifiedBefore);
+    if (filtersJson.contains("readonly") && !filtersJson["readonly"].is_null()) {
+      if (!filtersJson["readonly"].is_boolean()) {
+        code = "invalid_filters";
+        message = "readonly must be a boolean";
+        return false;
+      }
+      filters.only_readonly = filtersJson["readonly"].get<bool>();
+    }
+    if (filtersJson.contains("hidden") && !filtersJson["hidden"].is_null()) {
+      if (!filtersJson["hidden"].is_boolean()) {
+        code = "invalid_filters";
+        message = "hidden must be a boolean";
+        return false;
+      }
+      filters.only_hidden = filtersJson["hidden"].get<bool>();
     }
   }
   if (request.contains("output") && !request["output"].is_null()) {
@@ -603,6 +696,79 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
         message = "output directory does not exist";
         return false;
       }
+    }
+  }
+  if (request.contains("conflict") && !request["conflict"].is_null()) {
+    if (!request["conflict"].is_object()) {
+      code = "invalid_conflict";
+      message = "conflict must be an object";
+      return false;
+    }
+    const auto& conflictJson = request["conflict"];
+    if (conflictJson.contains("policy") && !conflictJson["policy"].is_null()) {
+      if (!conflictJson["policy"].is_string()) {
+        code = "invalid_conflict";
+        message = "conflict.policy must be a string";
+        return false;
+      }
+      conflict.policy = conflictJson["policy"].get<std::string>();
+    }
+    if (conflict.policy != "fail" && conflict.policy != "skip" &&
+        conflict.policy != "suffix" && conflict.policy != "replace") {
+      code = "invalid_conflict";
+      message = "conflict.policy must be fail, skip, suffix or replace";
+      return false;
+    }
+    if (conflictJson.contains("backup_dir") &&
+        !conflictJson["backup_dir"].is_null()) {
+      if (!conflictJson["backup_dir"].is_string()) {
+        code = "invalid_conflict";
+        message = "conflict.backup_dir must be a string";
+        return false;
+      }
+      conflict.backup_dir = conflictJson["backup_dir"].get<std::string>();
+      if (!conflict.backup_dir.empty() &&
+          !IsAbsoluteUtf8(conflict.backup_dir)) {
+        code = "invalid_conflict";
+        message = "conflict.backup_dir must be an absolute path";
+        return false;
+      }
+    }
+  }
+  if (request.contains("overrides") && !request["overrides"].is_null()) {
+    const auto& overridesJson = request["overrides"];
+    if (overridesJson.is_object()) {
+      for (auto iterator = overridesJson.begin(); iterator != overridesJson.end();
+           ++iterator) {
+        if (!iterator.value().is_string()) {
+          code = "invalid_overrides";
+          message = "override values must be strings";
+          return false;
+        }
+        overrides.emplace_back(iterator.key(),
+                               iterator.value().get<std::string>());
+      }
+    } else if (overridesJson.is_array()) {
+      for (const auto& entry : overridesJson) {
+        if (!entry.is_object() || !entry.contains("source") ||
+            !entry["source"].is_string() || !entry.contains("new_name") ||
+            !entry["new_name"].is_string()) {
+          code = "invalid_overrides";
+          message = "each override must contain source and new_name";
+          return false;
+        }
+        overrides.emplace_back(entry["source"].get<std::string>(),
+                               entry["new_name"].get<std::string>());
+      }
+    } else {
+      code = "invalid_overrides";
+      message = "overrides must be an object or an array";
+      return false;
+    }
+    if (overrides.size() > 100000) {
+      code = "invalid_overrides";
+      message = "too many overrides";
+      return false;
     }
   }
   raw_rules = rulesJson.dump();
@@ -658,6 +824,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
         {"status", item.status},
         {"code", item.code},
         {"message", item.message},
+        {"backup", item.backup},
     });
     if (item.status == "done" || item.status == "undo_failed") {
       canUndo = true;
@@ -695,6 +862,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
       {"source_dir", sourceDir},
       {"output_mode", job.output_mode.empty() ? "inplace" : job.output_mode},
       {"output_dir", job.output_dir},
+      {"conflict_policy", job.conflict_policy.empty() ? "fail" : job.conflict_policy},
       {"rules", std::move(rules)},
       {"items", std::move(items)},
       {"summary", {
@@ -719,12 +887,15 @@ nlohmann::json LocalHub::Preview(const nlohmann::json& request,
   bool allowDirectories = false;
   bool allowFiles = true;
   OutputOptions output;
+  ConflictOptions conflict;
+  NameOverrides overrides;
   if (!ParseRequest(request, paths, rules, filters, rawRules, code, message,
-                    allowDirectories, allowFiles, output)) {
+                    allowDirectories, allowFiles, output, conflict, overrides)) {
     return MakeError(http_status, 422, code, message);
   }
   const Plan plan =
-      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles);
+      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles,
+                conflict, overrides);
   return MakeOk(PlanToJson(plan));
 }
 
@@ -738,8 +909,10 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   bool allowDirectories = false;
   bool allowFiles = true;
   OutputOptions output;
+  ConflictOptions conflict;
+  NameOverrides overrides;
   if (!ParseRequest(request, paths, rules, filters, rawRules, code, message,
-                    allowDirectories, allowFiles, output)) {
+                    allowDirectories, allowFiles, output, conflict, overrides)) {
     return MakeError(http_status, 422, code, message);
   }
   if (paths.empty()) {
@@ -747,7 +920,8 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   }
   std::lock_guard<std::mutex> lock(job_mutex_);
   const Plan plan =
-      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles);
+      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles,
+                conflict, overrides);
   if (plan.summary.conflict > 0 || plan.summary.error > 0) {
     return MakeError(http_status, 409, "plan_blocked",
                      "preview contains conflicts or errors", PlanToJson(plan));
@@ -764,6 +938,7 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   job.rules_json = rawRules;
   job.output_mode = output.mode;
   job.output_dir = output.mode == "inplace" ? std::string() : output.dir;
+  job.conflict_policy = conflict.policy;
   job.item_count = static_cast<int>(plan.items.size());
   job.items.reserve(plan.items.size());
   for (const PlanItem& item : plan.items) {
@@ -777,8 +952,10 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
       record.message = "name would not change";
     } else if (item.state == PlanState::Skipped) {
       record.status = "skipped";
-      record.code = "filtered_out";
-      record.message = "file did not match the include/exclude filters";
+      record.code = item.code.empty() ? "filtered_out" : item.code;
+      record.message = item.message.empty()
+                           ? "file did not match the include/exclude filters"
+                           : item.message;
     } else {
       record.status = "pending";
     }
@@ -799,6 +976,13 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   std::size_t failedCount = 0;
   std::string storeErrorCode;
   std::string storeErrorMessage;
+  FsPath backupRoot;
+  if (conflict.policy == "replace") {
+    const FsPath base = conflict.backup_dir.empty()
+                            ? Utf8ToPath(GetDefaultDataDirectory()) / L"backups"
+                            : Utf8ToPath(conflict.backup_dir);
+    backupRoot = base / Utf8ToPath(job.id);
+  }
 
   for (std::size_t index = 0; index < plan.items.size(); ++index) {
     const PlanItem& item = plan.items[index];
@@ -821,26 +1005,69 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
           !SameIdentity(item.identity, *currentIdentity)) {
         failureCode = "source_changed";
         failureMessage = "source changed since preview";
-      } else if (PathExists(targetPath)) {
-        failureCode = "target_exists";
-        failureMessage = "target already exists";
       } else {
-        std::string operationCode;
-        std::string operationMessage;
-        bool operated = false;
-        if (output.mode == "copy") {
-          operated = CopyPathNoReplace(sourcePath, targetPath, operationCode,
-                                       operationMessage);
-        } else if (output.mode == "move") {
-          operated = MovePathNoReplace(sourcePath, targetPath, operationCode,
-                                       operationMessage);
-        } else {
-          operated = RenameNoReplace(sourcePath, targetPath, operationCode,
-                                     operationMessage);
+        bool backedUp = false;
+        FsPath backupPath;
+        if (PathExists(targetPath)) {
+          if (item.replace_existing) {
+            std::error_code directoryError;
+            std::filesystem::create_directories(backupRoot, directoryError);
+            if (directoryError) {
+              failureCode = "backup_failed";
+              failureMessage = "could not create backup directory";
+            } else {
+              backupPath = backupRoot /
+                           Utf8ToPath(std::to_string(item.index) + "-" +
+                                      PathToUtf8(targetPath.filename()));
+              std::string backupCode;
+              std::string backupMessage;
+              if (MovePathNoReplace(targetPath, backupPath, backupCode,
+                                    backupMessage)) {
+                backedUp = true;
+                record.backup = PathToUtf8(backupPath);
+                store_.SetItemBackup(job.id, record.index, record.backup,
+                                     storeErrorCode, storeErrorMessage);
+              } else {
+                failureCode = "backup_failed";
+                failureMessage = backupMessage;
+              }
+            }
+          } else {
+            failureCode = "target_exists";
+            failureMessage = "target already exists";
+          }
         }
-        if (!operated) {
-          failureCode = operationCode;
-          failureMessage = operationMessage;
+        if (failureCode.empty()) {
+          std::string operationCode;
+          std::string operationMessage;
+          bool operated = false;
+          if (output.mode == "copy") {
+            operated = CopyPathNoReplace(sourcePath, targetPath, operationCode,
+                                         operationMessage);
+          } else if (output.mode == "move") {
+            operated = MovePathNoReplace(sourcePath, targetPath, operationCode,
+                                         operationMessage);
+          } else {
+            operated = RenameNoReplace(sourcePath, targetPath, operationCode,
+                                       operationMessage);
+          }
+          if (!operated) {
+            failureCode = operationCode;
+            failureMessage = operationMessage;
+            if (backedUp) {
+              std::string restoreCode;
+              std::string restoreMessage;
+              if (MovePathNoReplace(backupPath, targetPath, restoreCode,
+                                    restoreMessage)) {
+                record.backup.clear();
+                store_.SetItemBackup(job.id, record.index, "", storeErrorCode,
+                                     storeErrorMessage);
+              } else {
+                failureMessage += "; backup kept at " +
+                                  PathToUtf8(backupPath);
+              }
+            }
+          }
         }
       }
     }
@@ -945,6 +1172,28 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
         if (!restored) {
           failureCode = renameCode;
           failureMessage = renameMessage;
+        }
+      }
+    }
+    if (failureCode.empty() && !item.backup.empty()) {
+      const FsPath backupPath = Utf8ToPath(item.backup);
+      if (!PathExists(backupPath)) {
+        failureCode = "undo_backup_missing";
+        failureMessage = "backup file no longer exists";
+      } else if (PathExists(targetPath)) {
+        failureCode = "undo_backup_target_exists";
+        failureMessage = "target path is occupied while restoring backup";
+      } else {
+        std::string restoreCode;
+        std::string restoreMessage;
+        if (!MovePathNoReplace(backupPath, targetPath, restoreCode,
+                               restoreMessage)) {
+          failureCode = restoreCode;
+          failureMessage = restoreMessage;
+        } else {
+          item.backup.clear();
+          store_.SetItemBackup(job.id, item.index, "", storeErrorCode,
+                               storeErrorMessage);
         }
       }
     }

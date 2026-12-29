@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -88,7 +89,9 @@ bool GlobMatch(const std::string& pattern, const std::string& text) {
   return patternIndex == patternChars.size();
 }
 
-bool MatchesFilters(const std::string& name, const Filters& filters) {
+bool MatchesFilters(const FsPath& source, const std::string& name,
+                    bool isDirectory, const FileIdentity& identity,
+                    const Filters& filters) {
   if (!filters.include.empty()) {
     bool included = false;
     for (const std::string& pattern : filters.include) {
@@ -105,6 +108,56 @@ bool MatchesFilters(const std::string& name, const Filters& filters) {
     if (GlobMatch(pattern, name)) {
       return false;
     }
+  }
+  if (isDirectory) {
+    return true;
+  }
+  if (!filters.extensions.empty()) {
+    const std::string extension =
+        LowerAscii(PathToUtf8(source.extension()));
+    const std::string bare =
+        extension.size() > 1 && extension[0] == '.'
+            ? extension.substr(1)
+            : extension;
+    bool matched = false;
+    for (const std::string& candidate : filters.extensions) {
+      std::string normalized = LowerAscii(candidate);
+      if (!normalized.empty() && normalized[0] == '.') {
+        normalized.erase(0, 1);
+      }
+      if (normalized == "*" || normalized == bare) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return false;
+    }
+  }
+  if (filters.min_size > 0 && identity.size < filters.min_size) {
+    return false;
+  }
+  if (filters.max_size > 0 && identity.size > filters.max_size) {
+    return false;
+  }
+  if (filters.modified_after > 0 || filters.modified_before > 0) {
+    if (identity.last_write_filetime <= 0) {
+      return false;
+    }
+    const std::int64_t unixSeconds =
+        identity.last_write_filetime / 10000000LL - 11644473600LL;
+    if (filters.modified_after > 0 && unixSeconds < filters.modified_after) {
+      return false;
+    }
+    if (filters.modified_before > 0 && unixSeconds > filters.modified_before) {
+      return false;
+    }
+  }
+  if (filters.only_readonly && (identity.attributes & 0x1) == 0) {
+    return false;
+  }
+  if (filters.only_hidden && (identity.attributes & 0x2) == 0) {
+    return false;
   }
   return true;
 }
@@ -153,9 +206,14 @@ const char* PlanStateName(PlanState state) {
 
 Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
                const Filters& filters, bool allow_directories,
-               const OutputOptions& output, bool allow_files) {
+               const OutputOptions& output, bool allow_files,
+               const ConflictOptions& conflict,
+               const NameOverrides& overrides) {
   Plan plan;
   plan.items.reserve(sources.size());
+  const std::string policy =
+      conflict.policy.empty() ? "fail" : conflict.policy;
+  std::unordered_set<std::string> reservedTargets;
   const bool toDirectory = output.mode == "move" || output.mode == "copy";
   const FsPath outputDir = toDirectory ? Utf8ToPath(output.dir) : FsPath{};
   const bool outputDirValid =
@@ -237,7 +295,8 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
     item.has_identity = true;
     item.old_name = PathToUtf8(sourcePath.filename());
 
-    if (!MatchesFilters(item.old_name, filters)) {
+    if (!MatchesFilters(sourcePath, item.old_name, isDirectory, *identity,
+                        filters)) {
       item.state = PlanState::Skipped;
       item.code = "filtered_out";
       item.message = "file did not match the include/exclude filters";
@@ -254,11 +313,32 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       plan.items.push_back(std::move(item));
       continue;
     }
-    item.new_name = outcome.new_name;
+    std::string effectiveName = outcome.new_name;
+    bool overrideApplied = false;
+    for (const auto& entry : overrides) {
+      if (entry.first == item.source) {
+        effectiveName = entry.second;
+        overrideApplied = true;
+        break;
+      }
+    }
+    if (overrideApplied) {
+      std::string reason;
+      if (!ValidateFileNameUtf8(effectiveName, reason)) {
+        item.state = PlanState::Error;
+        item.code = "invalid_target_name";
+        item.message = reason;
+        plan.items.push_back(std::move(item));
+        continue;
+      }
+    }
+    item.new_name = effectiveName;
     const FsPath targetParent =
         toDirectory ? outputDir : sourcePath.parent_path();
     const FsPath targetPath = targetParent / Utf8ToPath(item.new_name);
-    if (!outcome.changed &&
+    const bool changed =
+        overrideApplied ? (effectiveName != item.old_name) : outcome.changed;
+    if (!changed &&
         NormalizePathKey(targetPath) == NormalizePathKey(sourcePath)) {
       item.state = PlanState::Unchanged;
       item.target = item.source;
@@ -273,13 +353,68 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       plan.items.push_back(std::move(item));
       continue;
     }
-    if (PathExists(targetPath)) {
+    const std::string targetKey = NormalizePathKey(targetPath);
+    const bool reserved =
+        reservedTargets.find(targetKey) != reservedTargets.end();
+    const bool targetTaken =
+        PathExists(targetPath) ||
+        (reserved && (policy == "suffix" || policy == "skip"));
+    if (targetTaken) {
+      if (policy == "skip") {
+        item.state = PlanState::Skipped;
+        item.code = "target_exists_skipped";
+        item.message = "target already exists; skipped by policy";
+        plan.items.push_back(std::move(item));
+        continue;
+      }
+      if (policy == "suffix") {
+        const FsPath namePath = Utf8ToPath(item.new_name);
+        const std::string stem = PathToUtf8(namePath.stem());
+        const std::string extension = PathToUtf8(namePath.extension());
+        bool resolved = false;
+        for (int attempt = 1; attempt <= 9999; ++attempt) {
+          const std::string candidate =
+              stem + " (" + std::to_string(attempt) + ")" + extension;
+          const FsPath candidatePath = targetParent / Utf8ToPath(candidate);
+          const std::string candidateKey = NormalizePathKey(candidatePath);
+          if (!PathExists(candidatePath) &&
+              reservedTargets.find(candidateKey) == reservedTargets.end()) {
+            item.new_name = candidate;
+            item.target = PathToUtf8(candidatePath);
+            item.state = PlanState::Ready;
+            item.code = "target_suffixed";
+            item.message = "target already exists; added a numeric suffix";
+            reservedTargets.insert(candidateKey);
+            resolved = true;
+            break;
+          }
+        }
+        if (resolved) {
+          plan.items.push_back(std::move(item));
+          continue;
+        }
+        item.state = PlanState::Conflict;
+        item.code = "target_exists";
+        item.message = "target already exists";
+        plan.items.push_back(std::move(item));
+        continue;
+      }
+      if (policy == "replace") {
+        item.replace_existing = true;
+        item.state = PlanState::Ready;
+        item.code = "target_exists_replace";
+        item.message = "target will be backed up and replaced";
+        reservedTargets.insert(targetKey);
+        plan.items.push_back(std::move(item));
+        continue;
+      }
       item.state = PlanState::Conflict;
       item.code = "target_exists";
       item.message = "target already exists";
       plan.items.push_back(std::move(item));
       continue;
     }
+    reservedTargets.insert(targetKey);
     item.state = PlanState::Ready;
     plan.items.push_back(std::move(item));
   }

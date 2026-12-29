@@ -4,6 +4,7 @@ add_library(rh_core STATIC
   src/planner.cpp
   src/job_store.cpp
   src/local_hub.cpp
+  src/metadata.cpp
 )
 
 target_compile_features(rh_core PUBLIC cxx_std_20)
@@ -18,7 +19,7 @@ configure_file(
 target_include_directories(rh_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
 
 if(WIN32)
-  target_link_libraries(rh_core PUBLIC bcrypt ws2_32 winsqlite3)
+  target_link_libraries(rh_core PUBLIC bcrypt ws2_32 winsqlite3 shell32 ole32 propsys)
 endif()
 
 add_executable(rh-hub src/main.cpp)

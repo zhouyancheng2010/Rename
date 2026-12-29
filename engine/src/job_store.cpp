@@ -105,7 +105,8 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
           "rules_json TEXT NOT NULL,"
           "item_count INTEGER NOT NULL,"
           "output_mode TEXT NOT NULL DEFAULT 'inplace',"
-          "output_dir TEXT NOT NULL DEFAULT ''"
+          "output_dir TEXT NOT NULL DEFAULT '',"
+          "conflict_policy TEXT NOT NULL DEFAULT 'fail'"
           ");",
           code, message) ||
       !ExecLocked(
@@ -117,6 +118,7 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
           "status TEXT NOT NULL,"
           "code TEXT NOT NULL DEFAULT '',"
           "message TEXT NOT NULL DEFAULT '',"
+          "backup TEXT NOT NULL DEFAULT '',"
           "size INTEGER NOT NULL DEFAULT 0,"
           "mtime INTEGER NOT NULL DEFAULT 0,"
           "volume_serial INTEGER NOT NULL DEFAULT 0,"
@@ -141,6 +143,14 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
     ignoredCode.clear();
     ignoredMessage.clear();
     ExecLocked("ALTER TABLE jobs ADD COLUMN output_dir TEXT NOT NULL DEFAULT '';",
+               ignoredCode, ignoredMessage);
+    ignoredCode.clear();
+    ignoredMessage.clear();
+    ExecLocked("ALTER TABLE job_items ADD COLUMN backup TEXT NOT NULL DEFAULT '';",
+               ignoredCode, ignoredMessage);
+    ignoredCode.clear();
+    ignoredMessage.clear();
+    ExecLocked("ALTER TABLE jobs ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'fail';",
                ignoredCode, ignoredMessage);
   }
   return true;
@@ -185,7 +195,8 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
   Statement insertJob;
   if (!Prepare(db,
                "INSERT INTO jobs(id, created_at, state, rules_json, item_count, "
-               "output_mode, output_dir) VALUES(?, ?, ?, ?, ?, ?, ?);",
+               "output_mode, output_dir, conflict_policy) "
+               "VALUES(?, ?, ?, ?, ?, ?, ?, ?);",
                insertJob, code, message)) {
     rollback();
     return false;
@@ -197,7 +208,8 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
       sqlite3_bind_int(insertJob.handle, 5,
                        static_cast<int>(job.items.size())) != SQLITE_OK ||
       !BindText(insertJob.handle, 6, job.output_mode) ||
-      !BindText(insertJob.handle, 7, job.output_dir)) {
+      !BindText(insertJob.handle, 7, job.output_dir) ||
+      !BindText(insertJob.handle, 8, job.conflict_policy)) {
     code = "db_error";
     message = "cannot bind job";
     rollback();
@@ -214,8 +226,8 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
     Statement insertItem;
     if (!Prepare(db,
                  "INSERT INTO job_items(job_id, idx, source, target, status, "
-                 "code, message, size, mtime, volume_serial, file_index) "
-                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                 "code, message, backup, size, mtime, volume_serial, "
+                 "file_index) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
                  insertItem, code, message)) {
       rollback();
       return false;
@@ -227,15 +239,16 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
         !BindText(insertItem.handle, 5, item.status) ||
         !BindText(insertItem.handle, 6, item.code) ||
         !BindText(insertItem.handle, 7, item.message) ||
-        sqlite3_bind_int64(insertItem.handle, 8,
-                           static_cast<sqlite3_int64>(item.size)) != SQLITE_OK ||
+        !BindText(insertItem.handle, 8, item.backup) ||
         sqlite3_bind_int64(insertItem.handle, 9,
+                           static_cast<sqlite3_int64>(item.size)) != SQLITE_OK ||
+        sqlite3_bind_int64(insertItem.handle, 10,
                            static_cast<sqlite3_int64>(
                                item.last_write_filetime)) != SQLITE_OK ||
-        sqlite3_bind_int64(insertItem.handle, 10,
+        sqlite3_bind_int64(insertItem.handle, 11,
                            static_cast<sqlite3_int64>(item.volume_serial)) !=
             SQLITE_OK ||
-        sqlite3_bind_int64(insertItem.handle, 11,
+        sqlite3_bind_int64(insertItem.handle, 12,
                            static_cast<sqlite3_int64>(item.file_index)) !=
             SQLITE_OK) {
       code = "db_error";
@@ -300,6 +313,39 @@ bool JobStore::SetItemStatus(const std::string& job_id, int index,
   return true;
 }
 
+bool JobStore::SetItemBackup(const std::string& job_id, int index,
+                             const std::string& backup, std::string& code,
+                             std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE job_items SET backup = ? WHERE job_id = ? AND idx = ?;",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, backup) ||
+      !BindText(statement.handle, 2, job_id) ||
+      sqlite3_bind_int(statement.handle, 3, index) != SQLITE_OK) {
+    code = "db_error";
+    message = "cannot bind job item backup";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  return true;
+}
+
 bool JobStore::SetJobState(const std::string& job_id, const std::string& state,
                            std::string& code, std::string& message) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -350,7 +396,7 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
   Statement jobStatement;
   if (!Prepare(db,
                "SELECT id, created_at, state, rules_json, item_count, "
-               "output_mode, output_dir "
+               "output_mode, output_dir, conflict_policy "
                "FROM jobs WHERE id = ?;",
                jobStatement, code, message)) {
     return false;
@@ -378,12 +424,13 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
   job.item_count = sqlite3_column_int(jobStatement.handle, 4);
   job.output_mode = ColumnText(jobStatement.handle, 5);
   job.output_dir = ColumnText(jobStatement.handle, 6);
+  job.conflict_policy = ColumnText(jobStatement.handle, 7);
 
   Statement itemStatement;
   if (!Prepare(db,
-               "SELECT idx, source, target, status, code, message, size, mtime, "
-               "volume_serial, file_index FROM job_items WHERE job_id = ? "
-               "ORDER BY idx ASC;",
+               "SELECT idx, source, target, status, code, message, backup, "
+               "size, mtime, volume_serial, file_index FROM job_items "
+               "WHERE job_id = ? ORDER BY idx ASC;",
                itemStatement, code, message)) {
     return false;
   }
@@ -409,14 +456,15 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
     item.status = ColumnText(itemStatement.handle, 3);
     item.code = ColumnText(itemStatement.handle, 4);
     item.message = ColumnText(itemStatement.handle, 5);
+    item.backup = ColumnText(itemStatement.handle, 6);
     item.size = static_cast<std::uint64_t>(
-        sqlite3_column_int64(itemStatement.handle, 6));
+        sqlite3_column_int64(itemStatement.handle, 7));
     item.last_write_filetime =
-        static_cast<std::int64_t>(sqlite3_column_int64(itemStatement.handle, 7));
+        static_cast<std::int64_t>(sqlite3_column_int64(itemStatement.handle, 8));
     item.volume_serial = static_cast<std::uint32_t>(
-        sqlite3_column_int64(itemStatement.handle, 8));
-    item.file_index = static_cast<std::uint64_t>(
         sqlite3_column_int64(itemStatement.handle, 9));
+    item.file_index = static_cast<std::uint64_t>(
+        sqlite3_column_int64(itemStatement.handle, 10));
     job.items.push_back(std::move(item));
   }
   return true;

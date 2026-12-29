@@ -27,6 +27,10 @@ class LocalHub {
                          std::string& message);
   nlohmann::json Stat(const std::string& path, int& http_status,
                       std::string& code, std::string& message);
+  nlohmann::json Scan(const std::string& path, bool recursive,
+                      bool include_files, bool include_directories, int limit,
+                      int& http_status, std::string& code,
+                      std::string& message);
   nlohmann::json Preview(const nlohmann::json& request, int& http_status,
                          std::string& code, std::string& message);
   nlohmann::json Apply(const nlohmann::json& request, int& http_status,
@@ -55,7 +59,8 @@ class LocalHub {
                     Filters& filters, std::string& raw_rules,
                     std::string& code, std::string& message,
                     bool& allow_directories, bool& allow_files,
-                    OutputOptions& output) const;
+                    OutputOptions& output, ConflictOptions& conflict,
+                    NameOverrides& overrides) const;
   nlohmann::json PlanToJson(const Plan& plan) const;
   nlohmann::json JobToJson(const JobRecord& job) const;
 
