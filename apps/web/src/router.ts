@@ -23,7 +23,7 @@ const routes: RouteRecordRaw[] = [
     component: () => import("./views/WorkbenchView.vue"),
     meta: {
       title: "重命名工作台",
-      subtitle: "选择文件、配置规则、预览结果，确认后再执行",
+    subtitle: "三步完成：选择文件 → 选择改名方式 → 预览并执行",
     },
   },
   {
@@ -41,7 +41,7 @@ const routes: RouteRecordRaw[] = [
     component: () => import("./views/TemplatesView.vue"),
     meta: {
       title: "规则模板",
-      subtitle: "针对常见命名场景的规则预设，一键带入工作台",
+    subtitle: "按场景选择，套用后可在工作台预览和调整",
     },
   },
 ];

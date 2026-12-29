@@ -59,6 +59,16 @@ const drivesView = computed(() =>
     const used = Math.max(0, drive.total_bytes - drive.free_bytes);
     const percent =
       drive.total_bytes > 0 ? Math.min(100, Math.round((used / drive.total_bytes) * 100)) : 0;
+    const typeLabel =
+      drive.type === "fixed"
+        ? "本地磁盘"
+        : drive.type === "removable"
+          ? "可移动磁盘"
+          : drive.type === "remote"
+            ? "网络磁盘"
+            : drive.type === "cdrom"
+              ? "光盘"
+              : "磁盘";
     return {
       ...drive,
       used,
@@ -68,16 +78,7 @@ const drivesView = computed(() =>
           ? "系统盘"
           : drive.label || typeLabel,
       level: percent >= 90 ? "danger" : percent >= 78 ? "warning" : "normal",
-      typeLabel:
-        drive.type === "fixed"
-          ? "本地磁盘"
-          : drive.type === "removable"
-            ? "可移动磁盘"
-            : drive.type === "remote"
-              ? "网络磁盘"
-              : drive.type === "cdrom"
-                ? "光盘"
-                : "磁盘",
+      typeLabel,
     };
   }),
 );

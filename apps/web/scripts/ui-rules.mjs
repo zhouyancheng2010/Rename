@@ -21,16 +21,34 @@ page.on("console", (message) => {
   if (message.type() === "error") errors.push(`console: ${message.text()}`);
 });
 
-async function chooseRuleType(label) {
-  await page.locator(".rule-card .rule-type-toggle").first().click();
-  const option = page.locator(".type-picker .type-option").filter({ hasText: label }).first();
+async function backToMethods() {
+  await page.getByRole("button", { name: /上一步：修改改名方式/ }).click();
+  await page.waitForTimeout(400);
+}
+
+async function chooseMethod(label) {
+  if ((await page.locator(".method-option").count()) === 0) {
+    await page.getByRole("button", { name: "更换方式" }).click();
+    await page.waitForTimeout(300);
+  }
+  const option = page.locator(".method-option").filter({ hasText: label }).first();
+  if (!(await option.isVisible().catch(() => false))) {
+    await page.locator(".method-more").click();
+    await page.waitForTimeout(300);
+  }
   await option.waitFor({ state: "visible", timeout: 10000 });
   await option.click();
+  await page.waitForTimeout(400);
+}
+
+async function nextToPreview() {
+  await page.getByRole("button", { name: /下一步：预览结果/ }).click();
+  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
   await page.waitForTimeout(300);
-  if (await page.locator(".el-message-box").isVisible().catch(() => false)) {
-    await page.locator(".el-message-box__btns .el-button--primary").click();
-  }
-  await page.waitForTimeout(300);
+}
+
+async function previewFirst() {
+  return (await page.locator(".preview-table .el-table__row").first().innerText()).replace(/\s+/g, " ");
 }
 
 try {
@@ -40,33 +58,25 @@ try {
   });
   await page.getByText("项目概况说明.txt").waitFor({ timeout: 30000 });
   await page.getByRole("button", { name: "全选文件" }).click();
-  await page.getByRole("button", { name: "预览改名" }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
-  const defaultFirst = await page.locator(".preview-table .el-table__row").first().innerText();
-  console.log(`DEFAULT_PREVIEW_FIRST=${defaultFirst.replace(/\s+/g, " ")}`);
+  await page.getByRole("button", { name: /下一步：选择改名方式/ }).click();
+  await page.waitForTimeout(400);
 
-  // Sidebar rule toolbox adds a rule directly (rules are expanded, not a dropdown).
-  await page.locator(".sidebar-tool").filter({ hasText: "添加前缀" }).first().click();
-  await page.locator(".rule-card").nth(1).waitFor({ timeout: 10000 });
-  const ruleCountAfterAdd = await page.locator(".rule-card").count();
-  console.log(`SIDEBAR_RULE_ADDED=${ruleCountAfterAdd}`);
-  if (ruleCountAfterAdd !== 2) {
-    throw new Error(`sidebar rule tool did not add a rule: ${ruleCountAfterAdd}`);
-  }
-  await page.locator(".rule-card").nth(1).locator(".rule-action.is-danger").click();
-  await page.waitForTimeout(300);
-  if ((await page.locator(".rule-card").count()) !== 1) {
-    throw new Error("could not remove the rule added from the sidebar");
+  await chooseMethod("去掉开头编号");
+  await nextToPreview();
+  const defaultFirst = await previewFirst();
+  console.log(`DEFAULT_PREVIEW_FIRST=${defaultFirst}`);
+  if (!defaultFirst.includes("内科项目-受控图纸-A0.pdf")) {
+    throw new Error("strip prefix preview did not apply");
   }
 
-  await chooseRuleType("查找替换");
+  await backToMethods();
+  await chooseMethod("查找替换");
   const fieldInputs = page.locator(".rule-card .field-row .el-input__inner");
   await fieldInputs.nth(0).fill("项目");
   await fieldInputs.nth(1).fill("工程");
-  await page.getByRole("button", { name: "预览改名" }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
-  const replaceFirst = await page.locator(".preview-table .el-table__row").first().innerText();
-  console.log(`REPLACE_PREVIEW_FIRST=${replaceFirst.replace(/\s+/g, " ")}`);
+  await nextToPreview();
+  const replaceFirst = await previewFirst();
+  console.log(`REPLACE_PREVIEW_FIRST=${replaceFirst}`);
   if (!replaceFirst.includes("工程")) {
     throw new Error("find_replace preview did not apply");
   }
@@ -75,12 +85,12 @@ try {
     fullPage: false,
   });
 
-  await chooseRuleType("序号编号");
-  await page.locator(".number-grid").waitFor({ timeout: 10000 });
-  await page.getByRole("button", { name: "预览改名" }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
-  const numberFirst = await page.locator(".preview-table .el-table__row").first().innerText();
-  console.log(`NUMBER_PREVIEW_FIRST=${numberFirst.replace(/\s+/g, " ")}`);
+  await backToMethods();
+  await chooseMethod("批量编号");
+  await page.locator(".number-grid").first().waitFor({ timeout: 10000 });
+  await nextToPreview();
+  const numberFirst = await previewFirst();
+  console.log(`NUMBER_PREVIEW_FIRST=${numberFirst}`);
   if (!numberFirst.includes("001-")) {
     throw new Error("numbering preview did not apply");
   }
@@ -89,33 +99,36 @@ try {
     fullPage: false,
   });
 
-  await chooseRuleType("模板命名");
+  await backToMethods();
+  await chooseMethod("自定义模板");
   const templateInput = page.locator(".rule-card textarea");
   await templateInput.waitFor({ timeout: 10000 });
   await templateInput.fill("{name}-{index:2}{ext}");
-  await page.getByRole("button", { name: "预览改名" }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
-  const templateFirst = await page.locator(".preview-table .el-table__row").first().innerText();
-  console.log(`TEMPLATE_PREVIEW_FIRST=${templateFirst.replace(/\s+/g, " ")}`);
+  await nextToPreview();
+  const templateFirst = await previewFirst();
+  console.log(`TEMPLATE_PREVIEW_FIRST=${templateFirst}`);
   if (!templateFirst.includes("-01.pdf")) {
     throw new Error("template preview did not apply");
   }
 
-  await chooseRuleType("日期前缀/后缀");
-  await page.locator(".date-grid").waitFor({ timeout: 10000 });
-  await page.getByRole("button", { name: "预览改名" }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
-  const dateFirst = await page.locator(".preview-table .el-table__row").first().innerText();
-  console.log(`DATE_PREVIEW_FIRST=${dateFirst.replace(/\s+/g, " ")}`);
+  await backToMethods();
+  await chooseMethod("加日期");
+  await page.locator(".date-grid").first().waitFor({ timeout: 10000 });
+  await nextToPreview();
+  const dateFirst = await previewFirst();
+  console.log(`DATE_PREVIEW_FIRST=${dateFirst}`);
   if (!/\d{8}-/.test(dateFirst)) {
     throw new Error("date preview did not apply");
   }
 
-  const filterInputs = page.locator(".filter-box .filter-row .el-input__inner");
+  await backToMethods();
+  await chooseMethod("去掉开头编号");
+  await page.locator(".advanced-box summary").click();
+  await page.waitForTimeout(300);
+  const filterInputs = page.locator(".advanced-box .filter-row .el-input__inner");
   await filterInputs.nth(0).fill("*.pdf");
   await filterInputs.nth(1).fill("~$*");
-  await page.getByRole("button", { name: "预览改名" }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
+  await nextToPreview();
   const skippedCount = (
     await page.locator(".preview-tile.is-skipped .tile-value").innerText()
   ).trim();

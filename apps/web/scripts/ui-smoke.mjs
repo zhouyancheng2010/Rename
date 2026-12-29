@@ -64,7 +64,9 @@ try {
     .locator(".sidebar")
     .evaluate((element) => getComputedStyle(element).backgroundImage);
   await page.getByRole("button", { name: "全选文件" }).click();
-  await page.getByRole("button", { name: "预览改名" }).click();
+  await page.getByRole("button", { name: /下一步：选择改名方式/ }).click();
+  await page.locator(".method-option").filter({ hasText: "去掉开头编号" }).first().click();
+  await page.getByRole("button", { name: /下一步：预览结果/ }).click();
   await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 20000 });
   await page.waitForTimeout(300);
   await checkOverflow("workbench");

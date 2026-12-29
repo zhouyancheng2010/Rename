@@ -11,11 +11,10 @@ import {
   Refresh,
   Sunny,
 } from "@element-plus/icons-vue";
-import { getDrives, getHealth, listJobs, type DriveInfo, type Health, type RuleType } from "./api";
-import { RULE_LABELS, RULE_TYPE_GROUPS } from "./rules";
+import { getDrives, getHealth, listJobs, type DriveInfo, type Health } from "./api";
 import { theme, toggleTheme } from "./theme";
 import { formatBytes } from "./utils";
-import { pendingPath, pendingRuleType, workbenchPath } from "./workbenchState";
+import { pendingPath, recentDirs, workbenchPath } from "./workbenchState";
 
 const route = useRoute();
 const router = useRouter();
@@ -24,14 +23,6 @@ const healthState = ref<"checking" | "online" | "offline">("checking");
 const jobCount = ref<number | null>(null);
 const drives = ref<DriveInfo[]>([]);
 const drivesLoading = ref(false);
-
-const ruleOptions = RULE_TYPE_GROUPS.flatMap((group) =>
-  group.options.map((option) => ({
-    value: option.value,
-    short: RULE_LABELS[option.value],
-    hint: option.hint,
-  })),
-);
 
 const activeDrive = computed(() => {
   if (route.name !== "workbench") {
@@ -105,8 +96,8 @@ function openDrive(root: string) {
   }
 }
 
-function addRuleFromSidebar(type: RuleType) {
-  pendingRuleType.value = type;
+function openRecent(path: string) {
+  pendingPath.value = path;
   if (route.name !== "workbench") {
     void router.push({ name: "workbench" });
   }
@@ -171,25 +162,6 @@ watch(
         </RouterLink>
       </nav>
 
-      <section class="sidebar-section sidebar-tools" aria-label="规则工具">
-        <div class="sidebar-section-head">
-          <span>规则工具</span>
-          <span class="sidebar-section-hint">点击添加</span>
-        </div>
-        <div class="sidebar-tool-grid">
-          <button
-            v-for="option in ruleOptions"
-            :key="option.value"
-            type="button"
-            class="sidebar-tool"
-            :title="option.hint"
-            @click="addRuleFromSidebar(option.value)"
-          >
-            {{ option.short }}
-          </button>
-        </div>
-      </section>
-
       <section class="sidebar-section sidebar-drives" aria-label="本机磁盘">
         <div class="sidebar-section-head">
           <span>本机磁盘</span>
@@ -218,6 +190,24 @@ watch(
             <span class="sidebar-drive-letter">{{ drive.letter }}:</span>
             <span class="sidebar-drive-label">{{ driveLabel(drive) }}</span>
             <span class="sidebar-drive-free">{{ formatBytes(drive.free_bytes) }}</span>
+          </button>
+        </div>
+      </section>
+
+      <section v-if="recentDirs.length > 0" class="sidebar-section sidebar-recent" aria-label="最近目录">
+        <div class="sidebar-section-head">
+          <span>最近目录</span>
+        </div>
+        <div class="sidebar-recent-list">
+          <button
+            v-for="path in recentDirs"
+            :key="path"
+            type="button"
+            class="sidebar-recent-item"
+            :title="path"
+            @click="openRecent(path)"
+          >
+            {{ path }}
           </button>
         </div>
       </section>

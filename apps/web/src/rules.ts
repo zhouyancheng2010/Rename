@@ -23,6 +23,7 @@ export interface RuleTypeOption {
   value: RuleType;
   label: string;
   hint: string;
+  example: string;
 }
 
 export interface RuleTypeGroup {
@@ -30,107 +31,113 @@ export interface RuleTypeGroup {
   options: RuleTypeOption[];
 }
 
+// Tiers: 常用 (plain-language tasks most users need), 更多 (occasional
+// cleanup), 高级 (regex / custom template). Every option carries a concrete
+// before → after example so users can recognise the outcome without knowing
+// the rule jargon.
 export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
   {
-    label: "清理",
+    label: "常用",
     options: [
       {
         value: "strip_prefix",
-        label: "去除前缀（正则）",
-        hint: "匹配文件名开头的编号与分隔符并移除，例如 001-、02_ 等。",
-      },
-      {
-        value: "strip_suffix",
-        label: "去除后缀（正则）",
-        hint: "匹配名称末尾的版本号、日期等并移除，例如 -v2、_20260112。",
-      },
-      {
-        value: "trim",
-        label: "去除首尾空白",
-        hint: "移除文件名主体首尾的空格与制表符，不改变扩展名。",
-      },
-    ],
-  },
-  {
-    label: "替换",
-    options: [
-      {
-        value: "find_replace",
-        label: "查找替换",
-        hint: "按明文查找并替换，可选择全部替换或仅替换首个匹配。",
-      },
-      {
-        value: "regex_replace",
-        label: "正则替换（捕获组）",
-        hint: "使用正则表达式与 $1、$2 捕获组重排或改写名称。",
-      },
-    ],
-  },
-  {
-    label: "添加与大小写",
-    options: [
-      {
-        value: "add_prefix",
-        label: "添加前缀",
-        hint: "在文件名主体前统一添加文本，例如项目编号、日期。",
-      },
-      {
-        value: "add_suffix",
-        label: "添加后缀",
-        hint: "在文件名主体后、扩展名前统一添加文本，例如版本号。",
-      },
-      {
-        value: "case",
-        label: "大小写转换",
-        hint: "将英文名称转为小写、大写、标题式或首字母大写。",
-      },
-    ],
-  },
-  {
-    label: "编号与目录",
-    options: [
-      {
-        value: "numbering",
-        label: "序号编号",
-        hint: "按当前选择顺序生成连续编号，支持起始值、步长、补零与位置。",
+        label: "去掉开头编号",
+        hint: "自动去掉文件名开头的 001-、02_ 等编号和分隔符。",
+        example: "001-报告.pdf → 报告.pdf",
       },
       {
         value: "parent_name",
-        label: "使用父目录名",
-        hint: "保留扩展名，把文件名主体替换为所在文件夹的名称。",
+        label: "按文件夹名重命名",
+        hint: "用所在文件夹的名称替换文件名，保留扩展名。",
+        example: "报告.pdf → 项目A.pdf",
+      },
+      {
+        value: "add_prefix",
+        label: "加前缀",
+        hint: "在文件名前统一加一段文字，例如项目名或日期。",
+        example: "报告.pdf → 2026-报告.pdf",
+      },
+      {
+        value: "add_suffix",
+        label: "加后缀",
+        hint: "在文件名末尾、扩展名前统一加一段文字。",
+        example: "报告.pdf → 报告-终版.pdf",
+      },
+      {
+        value: "find_replace",
+        label: "查找替换",
+        hint: "把文件名中的某段文字替换成另一段。",
+        example: "旧项目-报告.pdf → 新项目-报告.pdf",
+      },
+      {
+        value: "numbering",
+        label: "批量编号",
+        hint: "按当前顺序给文件加上 001、002 这样的编号。",
+        example: "报告.pdf → 001-报告.pdf",
       },
     ],
   },
   {
-    label: "日期与模板",
+    label: "更多",
     options: [
       {
+        value: "strip_suffix",
+        label: "去掉结尾编号/版本",
+        hint: "去掉文件名末尾的 -v2、_20260112 等编号或版本号。",
+        example: "报告-v2.pdf → 报告.pdf",
+      },
+      {
+        value: "trim",
+        label: "去掉首尾空格",
+        hint: "清理文件名首尾多余的空格和制表符。",
+        example: "  报告 .pdf → 报告.pdf",
+      },
+      {
         value: "date",
-        label: "日期前缀/后缀",
-        hint: "使用文件修改日期生成日期文本，可放在名称开头或末尾。",
+        label: "加日期",
+        hint: "按文件修改日期加日期前缀或后缀。",
+        example: "报告.pdf → 20261229-报告.pdf",
+      },
+      {
+        value: "case",
+        label: "英文大小写",
+        hint: "把英文统一成小写、大写、标题式或首字母大写。",
+        example: "report.PDF → Report.pdf",
+      },
+    ],
+  },
+  {
+    label: "高级",
+    options: [
+      {
+        value: "regex_replace",
+        label: "正则替换",
+        hint: "用正则表达式和 $1、$2 捕获组重排或改写名称，适合复杂格式。",
+        example: "001-报告.pdf → 报告-001.pdf",
       },
       {
         value: "template",
-        label: "模板命名",
+        label: "自定义模板",
         hint: "用 {name}、{ext}、{parent}、{index}、{date}、{size} 组合出完整文件名。",
+        example: "报告.pdf → 项目A-报告-01.pdf",
       },
     ],
   },
 ];
 
 export const RULE_LABELS: Record<RuleType, string> = {
-  strip_prefix: "去除前缀",
-  strip_suffix: "去除后缀",
-  trim: "去除首尾空白",
+  strip_prefix: "去掉开头编号",
+  strip_suffix: "去掉结尾编号",
+  trim: "去掉首尾空格",
   find_replace: "查找替换",
   regex_replace: "正则替换",
-  add_prefix: "添加前缀",
-  add_suffix: "添加后缀",
-  case: "大小写转换",
-  numbering: "序号编号",
-  date: "日期前缀/后缀",
-  template: "模板命名",
-  parent_name: "使用父目录名",
+  add_prefix: "加前缀",
+  add_suffix: "加后缀",
+  case: "英文大小写",
+  numbering: "批量编号",
+  date: "加日期",
+  template: "自定义模板",
+  parent_name: "按文件夹名重命名",
 };
 
 export function ruleTypeLabel(type: RuleType): string {
@@ -142,6 +149,16 @@ export function ruleTypeHint(type: RuleType): string {
     const option = group.options.find((item) => item.value === type);
     if (option) {
       return option.hint;
+    }
+  }
+  return "";
+}
+
+export function ruleTypeExample(type: RuleType): string {
+  for (const group of RULE_TYPE_GROUPS) {
+    const option = group.options.find((item) => item.value === type);
+    if (option) {
+      return option.example;
     }
   }
   return "";

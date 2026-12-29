@@ -3,13 +3,10 @@ import { useRouter } from "vue-router";
 import { ElMessageBox } from "element-plus";
 import {
   ArrowRight,
-  CircleCheck,
   Collection,
   Document,
   InfoFilled,
-  Lock,
   MagicStick,
-  Operation,
 } from "@element-plus/icons-vue";
 import NameDiff from "../components/NameDiff.vue";
 import RuleSummary from "../components/RuleSummary.vue";
@@ -51,7 +48,7 @@ function openBlank() {
 <template>
   <div class="templates-page">
     <div class="templates-toolbar">
-      <span class="templates-toolbar-note">套用后进入工作台，由你确认文件与预览结果</span>
+      <span class="templates-toolbar-note">不知道选哪个？选最接近的场景即可，套用后可在工作台预览并调整。</span>
       <div class="page-head-actions">
         <el-button :icon="MagicStick" @click="openBlank">打开空白工作台</el-button>
       </div>
@@ -61,9 +58,7 @@ function openBlank() {
       <span class="notice-icon"><el-icon><InfoFilled /></el-icon></span>
       <div class="notice-copy">
         <strong>模板只提供规则配置，不会自动执行改名</strong>
-        <p>
-          套用后请先预览，确认没有冲突或错误再执行；默认不覆盖、不删除任何已有文件。
-        </p>
+        <p>套用后请先预览，确认没有冲突或错误再执行；默认不覆盖、不删除任何已有文件。</p>
       </div>
     </section>
 
@@ -76,11 +71,6 @@ function openBlank() {
 
         <h3>{{ preset.name }}</h3>
         <p class="template-tagline">{{ preset.tagline }}</p>
-        <p class="template-desc">{{ preset.description }}</p>
-
-        <div class="template-tags">
-          <span v-for="tag in preset.tags" :key="tag" class="rh-pill">{{ tag }}</span>
-        </div>
 
         <div class="template-example">
           <div class="example-row">
@@ -94,18 +84,18 @@ function openBlank() {
           </div>
         </div>
 
-        <div class="template-rules">
-          <div v-for="(rule, index) in preset.rules" :key="index" class="template-rule">
-            <span class="template-rule-index">{{ index + 1 }}</span>
-            <RuleSummary :rule="rule" />
+        <details class="template-details">
+          <summary>查看规则明细</summary>
+          <p class="template-desc">{{ preset.description }}</p>
+          <div class="template-rules">
+            <div v-for="(rule, index) in preset.rules" :key="index" class="template-rule">
+              <span class="template-rule-index">{{ index + 1 }}</span>
+              <RuleSummary :rule="rule" />
+            </div>
           </div>
-        </div>
+        </details>
 
         <div class="template-footer">
-          <span class="template-safety">
-            <el-icon><Lock /></el-icon>
-            仅配置规则，执行前需预览
-          </span>
           <el-button type="primary" @click="usePreset(preset)">
             使用此模板
             <el-icon class="el-icon--right"><ArrowRight /></el-icon>
@@ -113,32 +103,6 @@ function openBlank() {
         </div>
       </article>
     </div>
-
-    <section class="rh-card tips-card">
-      <div class="rh-card-head is-tight">
-        <div>
-          <div class="rh-eyebrow">执行说明</div>
-          <h3 class="rh-card-title">规则如何生效</h3>
-        </div>
-      </div>
-      <div class="tips-grid">
-        <div class="tip">
-          <span class="tip-icon"><el-icon><Operation /></el-icon></span>
-          <strong>按顺序依次应用</strong>
-          <p>规则从上到下依次作用于文件名，前一条的结果会作为后一条的输入。</p>
-        </div>
-        <div class="tip">
-          <span class="tip-icon"><el-icon><CircleCheck /></el-icon></span>
-          <strong>保留扩展名</strong>
-          <p>去除前缀只修改名称开头部分；父目录命名会保留原扩展名。</p>
-        </div>
-        <div class="tip">
-          <span class="tip-icon"><el-icon><Lock /></el-icon></span>
-          <strong>冲突直接拦截</strong>
-          <p>目标名称已存在或批内重名时，预览会标红并禁止执行，不会覆盖文件。</p>
-        </div>
-      </div>
-    </section>
   </div>
 </template>
 
@@ -372,6 +336,30 @@ function openBlank() {
   font-size: 12px;
 }
 
+.template-details {
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.template-details summary {
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.template-details summary:hover {
+  color: var(--rh-accent-strong);
+}
+
+.template-details .template-desc {
+  margin: 8px 0 0;
+}
+
+.template-details .template-rules {
+  margin-top: 8px;
+}
+
 .template-rules {
   position: relative;
   z-index: 1;
@@ -413,9 +401,9 @@ function openBlank() {
   z-index: 1;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 12px;
-  margin-top: 18px;
+  margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid var(--rh-border-soft);
 }
