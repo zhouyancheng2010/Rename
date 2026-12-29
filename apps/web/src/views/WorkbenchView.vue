@@ -862,6 +862,7 @@ onBeforeUnmount(() => {
         <span v-if="effectiveSelectedPaths.length > 0" class="rh-pill is-accent">
           已选 {{ effectiveSelectedPaths.length }} 个文件 · {{ formatBytes(selectedBytes) }}
         </span>
+        <span v-else-if="lastJob" class="rh-pill is-success">本次任务已完成</span>
         <span v-else class="rh-pill">未选择文件</span>
       </div>
     </div>
