@@ -40,6 +40,7 @@ import { findPreset, type PresetRule } from "../presets";
 import {
   createRule,
   createRuleFromApi,
+  RULE_LABELS,
   RULE_TYPE_GROUPS,
   ruleToApi,
   ruleTypeExample,
@@ -202,6 +203,10 @@ function invalidatePreview() {
 
 function ruleError(rule: RuleItem): string {
   return validateRule(rule) || "";
+}
+
+function ruleTitle(rule: RuleItem): string {
+  return RULE_LABELS[rule.type] ?? "改名方式";
 }
 
 const TEMPLATE_HINTS = [
@@ -1087,7 +1092,7 @@ onBeforeUnmount(() => {
               <div class="rule-body">
                 <div class="rule-head">
                   <div class="rule-type-line">
-                    <span class="rule-type-name">{{ ruleTypeHint(rule.type) ? rule.type === "strip_prefix" ? "去掉开头编号" : rule.type === "strip_suffix" ? "去掉结尾编号" : rule.type === "trim" ? "去掉首尾空格" : rule.type === "find_replace" ? "查找替换" : rule.type === "regex_replace" ? "正则替换" : rule.type === "add_prefix" ? "加前缀" : rule.type === "add_suffix" ? "加后缀" : rule.type === "case" ? "英文大小写" : rule.type === "numbering" ? "批量编号" : rule.type === "date" ? "加日期" : rule.type === "template" ? "自定义模板" : "按文件夹名重命名" : "改名方式" }}</span>
+                    <span class="rule-type-name">{{ ruleTitle(rule) }}</span>
                   </div>
                   <div class="rule-actions">
                     <el-tooltip content="上移" placement="top">
