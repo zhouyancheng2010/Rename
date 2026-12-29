@@ -100,7 +100,7 @@ try {
     console.log(`${route} SCREENSHOT=${await screenshot(shot)}`);
   }
 
-  // 6. Jobs and templates
+  // 6. Jobs
   await page.goto(`${baseUrl}/#/jobs`, { waitUntil: "load", timeout: 60000 });
   await page.getByText("任务列表").waitFor({ timeout: 20000 });
   await page.waitForTimeout(600);
@@ -118,11 +118,30 @@ try {
     await page.locator(".job-drawer").waitFor({ state: "hidden", timeout: 10000 });
   }
 
-  await page.goto(`${baseUrl}/#/templates`, { waitUntil: "load", timeout: 60000 });
-  await page.getByText("使用此模板").first().waitFor({ timeout: 20000 });
+  // 7. Templates now live inside the workbench panel
+  await page.goto(`${baseUrl}/#/files?path=${encodeURIComponent(demoPath)}&templates=1`, {
+    waitUntil: "load",
+    timeout: 60000,
+  });
+  await page.locator(".template-item").first().waitFor({ timeout: 20000 });
   await page.waitForTimeout(500);
-  await checkOverflow("templates");
-  console.log(`TEMPLATES_SCREENSHOT=${await screenshot("templates-light.png")}`);
+  await checkOverflow("templates-tab");
+  console.log(`TEMPLATES_SCREENSHOT=${await screenshot("jz-templates-tab.png")}`);
+  await page.locator(".template-item").first().click();
+  await page.locator(".preview-modal").waitFor({ timeout: 20000 });
+  await page.waitForTimeout(500);
+  const templateSubtitle = (await page.locator(".preview-modal .modal-sub").innerText())
+    .replace(/\s+/g, " ")
+    .trim();
+  console.log(`TEMPLATE_PREVIEW_SUBTITLE=${templateSubtitle}`);
+  if (!templateSubtitle.includes("已套用模板")) {
+    throw new Error("template preview did not mention the applied template");
+  }
+  console.log(`TEMPLATE_PREVIEW_SCREENSHOT=${await screenshot("jz-template-preview.png")}`);
+  await page.locator(".preview-modal .modal-close").click();
+  await page.locator(".preview-modal").waitFor({ state: "hidden", timeout: 10000 });
+  await page.locator(".template-active").waitFor({ timeout: 10000 });
+  console.log(`TEMPLATE_ACTIVE=${(await page.locator(".template-active").innerText()).replace(/\s+/g, " ").trim().slice(0, 120)}`);
 
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) {

@@ -48,7 +48,8 @@ import {
   type TargetKind,
   type TimeAttributeItem,
 } from "../api";
-import { findPreset, type PresetRule } from "../presets";
+import RuleSummary from "../components/RuleSummary.vue";
+import { findPreset, RULE_PRESETS, type PresetRule, type RulePreset } from "../presets";
 import { describeCode, errorText, formatBytes, getParentPath, planStatusLabel, planStatusType, shortenId, stateLabel } from "../utils";
 import type { ToolMode } from "../router";
 
@@ -442,7 +443,7 @@ async function browserConfirm() {
 
 /* ----------------------------- rename panel ------------------------- */
 
-type RenameTab = "custom" | "insert" | "replace" | "delete" | "clean" | "import";
+type RenameTab = "templates" | "custom" | "insert" | "replace" | "delete" | "clean" | "import";
 
 const rename = reactive({
   tab: "custom" as RenameTab,
@@ -496,6 +497,7 @@ const presetName = ref("");
 const importFileInput = ref<HTMLInputElement | null>(null);
 
 const renameTabs: Array<{ key: RenameTab; label: string }> = [
+  { key: "templates", label: "模板" },
   { key: "custom", label: "自定义" },
   { key: "insert", label: "插入" },
   { key: "replace", label: "替换" },
@@ -833,10 +835,12 @@ async function startRename() {
         : rename.saveMode === "copy"
           ? `预览${targetNoun.value}改名并另存`
           : `预览${targetNoun.value}改名`;
+    const presetNote = presetName.value ? `已套用模板「${presetName.value}」；` : "";
     preview.subtitle =
-      rename.saveMode === "inplace"
+      presetNote +
+      (rename.saveMode === "inplace"
         ? "核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销。"
-        : `核对每个新名称；执行后${rename.saveMode === "move" ? "文件会移动到" : "副本会保存到"}：${rename.saveDir.trim()}`;
+        : `核对每个新名称；执行后${rename.saveMode === "move" ? "文件会移动到" : "副本会保存到"}：${rename.saveDir.trim()}`);
     preview.rows = plan.items.map((item) => ({
       old: item.old_name,
       new: item.new_name || item.old_name,
@@ -1134,14 +1138,39 @@ async function startMkdir() {
 /* ------------------------------ lifecycle --------------------------- */
 
 function applyPresetFromRoute() {
+  const wantsTemplates = route.query.templates === "1";
   const presetId = typeof route.query.preset === "string" ? route.query.preset : "";
-  if (!presetId) return;
+  if (wantsTemplates || presetId) {
+    rename.tab = "templates";
+  }
+  if (!presetId) {
+    if (wantsTemplates) {
+      void router.replace({ name: "files" });
+    }
+    return;
+  }
   const preset = findPreset(presetId);
   if (!preset) return;
   presetRules.value = preset.rules as PresetRule[];
   presetName.value = preset.name;
   ElMessage.success(`已套用模板：${preset.name}`);
   void router.replace({ name: "files" });
+}
+
+const activePreset = computed(
+  () => RULE_PRESETS.find((preset) => preset.name === presetName.value) || null,
+);
+
+function applyPreset(preset: RulePreset) {
+  presetRules.value = preset.rules as PresetRule[];
+  presetName.value = preset.name;
+  rename.tab = "templates";
+  if (items.value.length === 0) {
+    ElMessage.success(`已套用模板：${preset.name}，请先添加文件`);
+    return;
+  }
+  ElMessage.success(`已套用模板：${preset.name}`);
+  void startRename();
 }
 
 async function applySelectionFromHub() {
@@ -1250,7 +1279,6 @@ watch(
 
 watch(
   () => [
-    rename.tab,
     rename.customName,
     rename.insertPosition,
     rename.insertText,
@@ -1461,7 +1489,44 @@ function clearPreset() {
           </div>
 
           <div class="panel-scroll">
-            <div v-if="rename.tab === 'custom'" class="panel-section">
+            <div v-if="rename.tab === 'templates'" class="panel-section template-panel">
+              <p class="p-hint">
+                按场景选一个模板，套用后会自动预览；也可继续在其他页签里微调，修改设置后模板自动取消。
+              </p>
+              <div v-if="activePreset" class="template-active">
+                <div class="template-active-head">
+                  <strong>已套用：{{ activePreset.name }}</strong>
+                  <button type="button" class="btn-link" @click="clearPreset">取消模板</button>
+                </div>
+                <div class="template-active-rules">
+                  <span v-for="(rule, index) in activePreset.rules" :key="index" class="rule-chip">
+                    <span class="rule-chip-index">{{ index + 1 }}</span>
+                    <RuleSummary :rule="rule" />
+                  </span>
+                </div>
+                <div class="template-active-actions">
+                  <el-button type="primary" plain size="small" @click="startRename">预览效果</el-button>
+                </div>
+              </div>
+              <div class="template-list">
+                <button
+                  v-for="preset in RULE_PRESETS"
+                  :key="preset.id"
+                  type="button"
+                  class="template-item"
+                  :class="{ 'is-active': presetName === preset.name }"
+                  @click="applyPreset(preset)"
+                >
+                  <span class="template-item-scenario">{{ preset.scenario }}</span>
+                  <span class="template-item-name">{{ preset.name }}</span>
+                  <span class="template-item-tagline">{{ preset.tagline }}</span>
+                  <span class="template-item-example">{{ preset.example.before }} → {{ preset.example.after }}</span>
+                  <span class="template-item-cta">{{ presetName === preset.name ? "已套用 · 点击重新预览" : "使用此模板 →" }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div v-else-if="rename.tab === 'custom'" class="panel-section">
               <label class="p-label" for="customName">新文件名</label>
               <el-input
                 id="customName"
@@ -2530,6 +2595,136 @@ function clearPreset() {
 .save-dir-row .el-input {
   flex: 1;
   min-width: 0;
+}
+
+.template-panel {
+  gap: 10px;
+}
+
+.template-active {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 8px;
+}
+
+.template-active-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.template-active-head strong {
+  color: var(--rh-accent-strong);
+  font-weight: 600;
+}
+
+.btn-link {
+  padding: 0;
+  color: var(--rh-accent-strong);
+  font-size: 11.5px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.btn-link:hover {
+  text-decoration: underline;
+}
+
+.template-active-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.template-active-rules .rule-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 7px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 5px;
+}
+
+.template-active-rules .rule-chip-index {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--rh-accent-strong);
+  font-size: 9.5px;
+  font-weight: 600;
+  background: var(--rh-accent-soft);
+  border-radius: 4px;
+}
+
+.template-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.template-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 11px;
+  text-align: left;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.template-item:hover {
+  background: var(--rh-accent-soft);
+  border-color: var(--rh-accent-border);
+}
+
+.template-item.is-active {
+  background: var(--rh-accent-soft);
+  border-color: var(--rh-accent);
+}
+
+.template-item-scenario {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+}
+
+.template-item-name {
+  color: var(--rh-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.template-item-tagline {
+  color: var(--rh-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.template-item-example {
+  color: var(--rh-ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.template-item-cta {
+  margin-top: 1px;
+  color: var(--rh-accent-strong);
+  font-size: 11px;
+  font-weight: 550;
 }
 
 /* Modals */

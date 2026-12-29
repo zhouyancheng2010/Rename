@@ -3,7 +3,6 @@ import { computed, onMounted, ref, watch } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
 import {
   Clock,
-  Collection,
   Document,
   Files,
   Folder,
@@ -147,10 +146,6 @@ watch(
             </span>
             <span class="rail-label">任务记录</span>
           </RouterLink>
-          <RouterLink to="/templates" class="rail-item" title="规则模板">
-            <span class="rail-icon"><el-icon><Collection /></el-icon></span>
-            <span class="rail-label">规则模板</span>
-          </RouterLink>
         </nav>
       </aside>
 
@@ -185,7 +180,6 @@ watch(
       </div>
       <div class="status-center">
         <RouterLink to="/jobs">任务记录</RouterLink>
-        <RouterLink to="/templates">规则模板</RouterLink>
         <span>预览后才执行 · 执行后可撤销</span>
       </div>
       <div class="status-right">

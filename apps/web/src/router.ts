@@ -106,12 +106,7 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: "/templates",
-    name: "templates",
-    component: () => import("./views/TemplatesView.vue"),
-    meta: {
-      title: "规则模板",
-      subtitle: "按场景选择，套用后可在文件重命名中预览和调整",
-    },
+    redirect: "/files?templates=1",
   },
   { path: "/:pathMatch(.*)*", redirect: "/files" },
 ];

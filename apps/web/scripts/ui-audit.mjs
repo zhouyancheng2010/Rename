@@ -20,7 +20,7 @@ const routes = [
   { name: "extract-files", url: `${baseUrl}/#/extract/files` },
   { name: "mkdir", url: `${baseUrl}/#/mkdir` },
   { name: "jobs", url: `${baseUrl}/#/jobs` },
-  { name: "templates", url: `${baseUrl}/#/templates` },
+  { name: "templates-tab", url: `${baseUrl}/#/files?templates=1` },
 ];
 const viewports = [
   { width: 1600, height: 1000 },
