@@ -8,89 +8,54 @@
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>
-    <div class="cp-shell">
-      <aside class="brand-panel">
-        <div class="brand-glow brand-glow-one"></div>
-        <div class="brand-glow brand-glow-two"></div>
+    <div class="cp-app" id="cpApp">
+      <div class="cp-backdrop" aria-hidden="true">
+        <span class="backdrop-glow backdrop-glow-one"></span>
+        <span class="backdrop-glow backdrop-glow-two"></span>
+      </div>
 
-        <div class="brand-top">
+      <header class="cp-topbar">
+        <div class="brand">
           <span class="brand-mark" aria-hidden="true">R</span>
           <span class="brand-copy">
             <strong>RenameHub</strong>
-            <span>企业文件命名治理平台</span>
+            <span>文件命名治理 · 控制面</span>
           </span>
         </div>
-
-        <div class="brand-hero">
-          <span class="brand-kicker">CONTROL PLANE</span>
-          <h1>让企业文件命名<br />有章可循。</h1>
-          <p>
-            统一认证、会话与运行状态观测，为文件重命名与整理提供受控、可追溯的中央入口。
-          </p>
-        </div>
-
-        <ul class="brand-points">
-          <li>
-            <span class="point-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                <path d="M12 3 4.5 6v5.2c0 4.4 3.1 8.5 7.5 9.8 4.4-1.3 7.5-5.4 7.5-9.8V6L12 3Z" />
-                <path d="m9 12 2 2 4-4" />
-              </svg>
-            </span>
-            <span>
-              <strong>集中认证与会话</strong>
-              <em>管理员身份统一校验，会话令牌只保存哈希值，不落明文。</em>
-            </span>
-          </li>
-          <li>
-            <span class="point-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                <path d="M4 19V5M4 19h16" />
-                <path d="m7 15 4-4 3 3 5-6" />
-              </svg>
-            </span>
-            <span>
-              <strong>运行状态可观测</strong>
-              <em>健康检查、数据库连接、构建版本与运行时长集中呈现。</em>
-            </span>
-          </li>
-          <li>
-            <span class="point-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                <rect x="4" y="4" width="7" height="7" rx="1.5" />
-                <rect x="13" y="4" width="7" height="7" rx="1.5" />
-                <rect x="4" y="13" width="7" height="7" rx="1.5" />
-                <path d="M16.5 13v7M13 16.5h7" />
-              </svg>
-            </span>
-            <span>
-              <strong>为执行节点预留</strong>
-              <em>控制面与 Windows 本机执行引擎解耦，后续接入受权 Agent。</em>
-            </span>
-          </li>
-        </ul>
-
-        <div class="brand-foot">
-          <span class="brand-badge">M0 控制面</span>
-          <span class="brand-version" id="brandVersion">RenameHub</span>
-          <span class="brand-copyline">© RenameHub · 内部使用</span>
-        </div>
-      </aside>
-
-      <main class="auth-panel">
-        <header class="auth-top">
-          <div class="top-health" id="topHealth" data-state="checking">
+        <div class="top-right">
+          <span class="top-health" id="topHealth" data-state="checking">
             <span class="health-dot" id="healthDot"></span>
             <span id="healthText">正在检查控制面</span>
-          </div>
+          </span>
           <span class="top-build" id="topBuild">—</span>
-        </header>
+          <div class="console-user" id="consoleUser" hidden>
+            <span class="avatar" id="userAvatar" aria-hidden="true">A</span>
+            <span class="user-copy">
+              <strong id="userDisplay">—</strong>
+              <span id="userRole">—</span>
+            </span>
+            <button
+              type="button"
+              class="ghost-button icon-ghost"
+              id="logout"
+              aria-label="退出登录"
+              title="退出登录"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M10 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20H10" />
+                <path d="M14 8l4 4-4 4M18 12H9" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
 
+      <main class="cp-main">
         <section class="login-view" id="loginView">
           <div class="login-card">
-            <div class="login-eyebrow">欢迎回来</div>
-            <h2>登录控制台</h2>
-            <p class="login-desc">使用管理员账号登录，管理 RenameHub 控制面与执行节点。</p>
+            <div class="login-eyebrow">CONTROL PLANE</div>
+            <h1>登录 RenameHub 控制台</h1>
+            <p class="login-desc">统一管理认证会话、运行状态与执行节点。请输入管理员账号继续。</p>
 
             <div class="alert" id="loginError" role="alert" hidden>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -136,8 +101,23 @@
                     placeholder="请输入口令"
                     required
                   />
-                  <button type="button" class="input-action" id="togglePassword" aria-label="显示口令">
-                    <span id="togglePasswordText">显示</span>
+                  <button
+                    type="button"
+                    class="input-action password-toggle"
+                    id="togglePassword"
+                    aria-label="显示口令"
+                    title="显示口令"
+                    data-visible="false"
+                  >
+                    <svg class="eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                      <path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z" />
+                      <circle cx="12" cy="12" r="2.8" />
+                    </svg>
+                    <svg class="eye-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                      <path d="M3 3l18 18" />
+                      <path d="M10.6 6.2A9.7 9.7 0 0 1 12 6c6.1 0 9.5 6 9.5 6a17.6 17.6 0 0 1-3.3 4" />
+                      <path d="M6.2 6.9A17.9 17.9 0 0 0 2.5 12s3.4 6 9.5 6c1.4 0 2.7-.3 3.9-.8" />
+                    </svg>
                   </button>
                 </span>
               </label>
@@ -162,23 +142,80 @@
               <span>仅限授权人员访问；生产环境请通过反向代理启用 HTTPS。</span>
             </div>
           </div>
+
+          <ul class="login-features">
+            <li>
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M12 3 4.5 6v5.2c0 4.4 3.1 8.5 7.5 9.8 4.4-1.3 7.5-5.4 7.5-9.8V6L12 3Z" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
+              </span>
+              <span>
+                <strong>集中认证</strong>
+                <em>会话令牌只保存哈希值</em>
+              </span>
+            </li>
+            <li>
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M4 19V5M4 19h16" />
+                  <path d="m7 15 4-4 3 3 5-6" />
+                </svg>
+              </span>
+              <span>
+                <strong>运行可观测</strong>
+                <em>健康、数据库与构建版本</em>
+              </span>
+            </li>
+            <li>
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <rect x="4" y="4" width="7" height="7" rx="1.5" />
+                  <rect x="13" y="4" width="7" height="7" rx="1.5" />
+                  <rect x="4" y="13" width="7" height="7" rx="1.5" />
+                  <path d="M16.5 13v7M13 16.5h7" />
+                </svg>
+              </span>
+              <span>
+                <strong>执行节点就绪</strong>
+                <em>与本机引擎解耦，支持接入 Agent</em>
+              </span>
+            </li>
+          </ul>
         </section>
 
         <section class="console-view" id="consoleView" hidden>
           <div class="console-head">
             <div>
               <div class="console-eyebrow">控制台</div>
-              <h2 id="welcomeTitle">欢迎回来</h2>
+              <h1 id="welcomeTitle">欢迎回来</h1>
               <p id="welcomeSub">正在读取控制面状态…</p>
             </div>
-            <div class="console-user">
-              <span class="avatar" id="userAvatar" aria-hidden="true">A</span>
-              <span class="user-copy">
-                <strong id="userDisplay">—</strong>
-                <span id="userRole">—</span>
-              </span>
-              <button type="button" class="ghost-button" id="logout">退出登录</button>
+            <div class="console-actions">
+              <a
+                class="workbench-button"
+                id="openWorkbench"
+                href="http://127.0.0.1:18420/#/workbench"
+                target="_blank"
+                rel="noopener"
+              >
+                <span>进入本机工作台</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M5 12h13M13 6l6 6-6 6" />
+                </svg>
+              </a>
             </div>
+          </div>
+
+          <div class="workbench-hint" id="workbenchHint">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 11v5M12 8v.2" />
+            </svg>
+            <span>
+              本机工作台由 Windows 电脑上的 RenameHub 提供；请先启动 RenameHub 桌面端或本机服务，再点击“进入本机工作台”。
+            </span>
           </div>
 
           <div class="stat-grid">
@@ -212,7 +249,7 @@
               <div class="panel-head">
                 <div>
                   <span class="panel-eyebrow">账号</span>
-                  <h3>当前登录信息</h3>
+                  <h2>当前登录信息</h2>
                 </div>
                 <span class="tag tag-success">已认证</span>
               </div>
@@ -243,7 +280,7 @@
               <div class="panel-head">
                 <div>
                   <span class="panel-eyebrow">范围</span>
-                  <h3>M0 能力范围</h3>
+                  <h2>M0 能力范围</h2>
                 </div>
                 <span class="tag">M0</span>
               </div>
@@ -266,7 +303,7 @@
                 </li>
               </ul>
               <p class="panel-note">
-                完整的重命名工作台请在 Windows 电脑上使用 RenameHub 本机 Web 或桌面端；文件内容不出本机。
+                文件重命名工作台请在 Windows 电脑上使用 RenameHub 本机 Web 或桌面端；文件内容不出本机。
               </p>
             </section>
           </div>
@@ -277,6 +314,11 @@
           </div>
         </section>
       </main>
+
+      <footer class="cp-footer">
+        <span>© RenameHub · 内部使用</span>
+        <span class="footer-version" id="brandVersion">RenameHub</span>
+      </footer>
     </div>
     <script src="/assets/app.js"></script>
   </body>

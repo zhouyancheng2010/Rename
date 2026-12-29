@@ -152,6 +152,130 @@ function stopOwnedHub() {
   }
 }
 
+function extractSelectionFile(argv) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (let index = 0; index < list.length; index += 1) {
+    const argument = String(list[index] || "");
+    if (argument === "--selection-file" && list[index + 1]) {
+      return String(list[index + 1]);
+    }
+    if (argument.startsWith("--selection-file=")) {
+      return argument.slice("--selection-file=".length);
+    }
+  }
+  return "";
+}
+
+function readSelectionPaths(filePath) {
+  if (!filePath) {
+    return [];
+  }
+  try {
+    const text = fs.readFileSync(filePath, "utf8");
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // The temp file is best-effort cleanup.
+    }
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter((entry) => typeof entry === "string" && entry.trim().length > 0)
+      .map((entry) => entry.trim())
+      .slice(0, 1000);
+  } catch (error) {
+    log(`could not read selection file: ${error.message}`);
+    return [];
+  }
+}
+
+function fetchHubToken() {
+  return new Promise((resolve) => {
+    const request = http.get(`${hubUrl}/`, { timeout: 1500 }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 8192) {
+          request.destroy();
+        }
+      });
+      response.on("end", () => {
+        const match = /name="rh-token" content="([0-9a-f]+)"/.exec(body);
+        resolve(match ? match[1] : "");
+      });
+    });
+    request.on("timeout", () => {
+      request.destroy();
+      resolve("");
+    });
+    request.on("error", () => resolve(""));
+  });
+}
+
+async function pushSelectionToHub(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    return false;
+  }
+  try {
+    const token = await fetchHubToken();
+    if (!token) {
+      throw new Error("Local Hub token was not available");
+    }
+    const payload = JSON.stringify({ paths });
+    const target = new URL(`${hubUrl}/api/v1/selection`);
+    await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port || 80,
+          path: target.pathname,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+            "X-RH-Token": token,
+          },
+          timeout: 4000,
+        },
+        (response) => {
+          response.resume();
+          response.on("end", () => {
+            if (response.statusCode && response.statusCode >= 400) {
+              reject(new Error(`selection rejected with HTTP ${response.statusCode}`));
+              return;
+            }
+            resolve();
+          });
+        },
+      );
+      request.on("timeout", () => request.destroy(new Error("selection request timed out")));
+      request.on("error", reject);
+      request.end(payload);
+    });
+    log(`selection forwarded to Local Hub: ${paths.length} path(s)`);
+    return true;
+  } catch (error) {
+    log(`selection forwarding failed: ${error.message}`);
+    return false;
+  }
+}
+
+async function openWithSelection(paths) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  const forwarded = await pushSelectionToHub(paths);
+  const target = forwarded
+    ? `${hubUrl}/#/workbench?selection=1&t=${Date.now()}`
+    : `${hubUrl}/#/workbench`;
+  await mainWindow.loadURL(target);
+  showMainWindow();
+  log(`workbench loaded after Explorer selection: ${paths.length} path(s)`);
+}
+
 async function ensureHub() {
   if (await checkHealth(hubUrl)) {
     log(`attached to existing Local Hub at ${hubUrl}`);
@@ -407,9 +531,14 @@ async function onReady() {
 
   try {
     await ensureHub();
-    await mainWindow.loadURL(hubUrl);
-    showMainWindow();
-    log(`workbench loaded: ${hubUrl}`);
+    const selectionPaths = readSelectionPaths(extractSelectionFile(process.argv));
+    if (selectionPaths.length > 0) {
+      await openWithSelection(selectionPaths);
+    } else {
+      await mainWindow.loadURL(hubUrl);
+      showMainWindow();
+      log(`workbench loaded: ${hubUrl}`);
+    }
   } catch (error) {
     await showStartupError(error);
   }
@@ -419,8 +548,18 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", async (_event, commandLine) => {
     showMainWindow();
+    const selectionPaths = readSelectionPaths(extractSelectionFile(commandLine));
+    if (selectionPaths.length === 0 || !mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    try {
+      await ensureHub();
+      await openWithSelection(selectionPaths);
+    } catch (error) {
+      log(`second-instance selection failed: ${error.message}`);
+    }
   });
 
   app.on("before-quit", () => {

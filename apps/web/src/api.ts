@@ -233,3 +233,18 @@ export function undoJob(jobId: string): Promise<Job> {
 export function getJob(jobId: string): Promise<Job> {
   return request<Job>(`/jobs/${encodeURIComponent(jobId)}`);
 }
+
+export interface PendingSelection {
+  paths: string[];
+}
+
+export function getSelection(): Promise<PendingSelection> {
+  return request<PendingSelection>("/selection");
+}
+
+export function clearSelection(): Promise<{ count: number }> {
+  return request<{ count: number }>("/selection/clear", {
+    method: "POST",
+    body: "{}",
+  });
+}

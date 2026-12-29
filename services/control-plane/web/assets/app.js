@@ -4,8 +4,11 @@
   const tokenKey = "renamehub.session";
   const expiresKey = "renamehub.session.expires";
   const apiBase = "/api/v1";
+  const localWorkbenchUrl = "http://127.0.0.1:18420/#/workbench";
+  const skipAutoWorkbench = new URLSearchParams(window.location.search).has("noauto");
 
   const el = {
+    cpApp: document.getElementById("cpApp"),
     brandVersion: document.getElementById("brandVersion"),
     topHealth: document.getElementById("topHealth"),
     healthText: document.getElementById("healthText"),
@@ -18,7 +21,6 @@
     name: document.getElementById("name"),
     password: document.getElementById("password"),
     togglePassword: document.getElementById("togglePassword"),
-    togglePasswordText: document.getElementById("togglePasswordText"),
     loginButton: document.getElementById("loginButton"),
     loginButtonText: document.getElementById("loginButtonText"),
     loginSpinner: document.getElementById("loginSpinner"),
@@ -27,7 +29,9 @@
     userAvatar: document.getElementById("userAvatar"),
     userDisplay: document.getElementById("userDisplay"),
     userRole: document.getElementById("userRole"),
+    consoleUser: document.getElementById("consoleUser"),
     logout: document.getElementById("logout"),
+    workbenchHint: document.getElementById("workbenchHint"),
     statHealth: document.getElementById("statHealth"),
     statHealthDot: document.getElementById("statHealthDot"),
     statUptime: document.getElementById("statUptime"),
@@ -197,6 +201,8 @@
   }
 
   function showLogin() {
+    el.cpApp.classList.remove("is-console");
+    el.consoleUser.hidden = true;
     el.consoleView.hidden = true;
     el.loginView.hidden = false;
     window.requestAnimationFrame(() => {
@@ -225,8 +231,85 @@
     el.infoExpires.textContent = formatDate(expires);
 
     el.loginView.hidden = true;
+    el.consoleUser.hidden = false;
     el.consoleView.hidden = false;
+    el.cpApp.classList.add("is-console");
     loadHealth();
+    void maybeEnterWorkbench();
+  }
+
+  function probeLocalHubWithFetch() {
+    return new Promise((resolve) => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => {
+        controller.abort();
+        resolve(false);
+      }, 1400);
+      fetch("http://127.0.0.1:18420/api/v1/health", {
+        mode: "no-cors",
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then(() => {
+          window.clearTimeout(timer);
+          resolve(true);
+        })
+        .catch(() => {
+          window.clearTimeout(timer);
+          resolve(false);
+        });
+    });
+  }
+
+  function probeLocalHubWithImage() {
+    return new Promise((resolve) => {
+      const image = new Image();
+      const timer = window.setTimeout(() => resolve(false), 1400);
+      image.onload = () => {
+        window.clearTimeout(timer);
+        resolve(true);
+      };
+      image.onerror = () => {
+        window.clearTimeout(timer);
+        resolve(false);
+      };
+      image.src = `http://127.0.0.1:18420/assets/favicon.svg?probe=${Date.now()}`;
+    });
+  }
+
+  async function probeLocalHub() {
+    if (await probeLocalHubWithFetch()) {
+      return true;
+    }
+    return probeLocalHubWithImage();
+  }
+
+  async function maybeEnterWorkbench() {
+    const available = await probeLocalHub();
+    if (el.workbenchHint) {
+      el.workbenchHint.classList.toggle("is-local", available);
+      const text = el.workbenchHint.querySelector("span");
+      if (text) {
+        text.textContent = available
+          ? "已检测到本机 RenameHub 工作台。若未自动跳转，请点击右上角“进入本机工作台”。"
+          : "未检测到本机工作台（127.0.0.1:18420）。请先启动 RenameHub 桌面端或本机服务，再点击“进入本机工作台”。";
+      }
+    }
+    if (!available) {
+      return;
+    }
+    if (skipAutoWorkbench) {
+      return;
+    }
+    try {
+      if (sessionStorage.getItem("renamehub.autoWorkbench") === "1") {
+        return;
+      }
+      sessionStorage.setItem("renamehub.autoWorkbench", "1");
+      window.location.assign(localWorkbenchUrl);
+    } catch {
+      // If navigation is blocked, the visible workbench button remains available.
+    }
   }
 
   async function refreshSession() {
@@ -320,8 +403,10 @@
   el.togglePassword.addEventListener("click", () => {
     const showing = el.password.type === "text";
     el.password.type = showing ? "password" : "text";
-    el.togglePasswordText.textContent = showing ? "显示" : "隐藏";
-    el.togglePassword.setAttribute("aria-label", showing ? "显示口令" : "隐藏口令");
+    el.togglePassword.dataset.visible = showing ? "false" : "true";
+    const label = showing ? "显示口令" : "隐藏口令";
+    el.togglePassword.setAttribute("aria-label", label);
+    el.togglePassword.setAttribute("title", label);
     el.password.focus();
   });
 

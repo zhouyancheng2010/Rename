@@ -35,6 +35,9 @@ class LocalHub {
                       std::string& message);
   nlohmann::json Job(const std::string& job_id, int& http_status,
                      std::string& code, std::string& message);
+  nlohmann::json SetSelection(const std::vector<std::string>& paths);
+  nlohmann::json GetSelection();
+  nlohmann::json ClearSelection();
 
  private:
   bool ParseRequest(const nlohmann::json& request,
@@ -49,6 +52,8 @@ class LocalHub {
   std::chrono::steady_clock::time_point started_at_;
   bool initialized_ = false;
   std::mutex job_mutex_;
+  std::mutex selection_mutex_;
+  std::vector<std::string> selection_;
 };
 
 }  // namespace rh

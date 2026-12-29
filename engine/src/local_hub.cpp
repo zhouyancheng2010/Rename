@@ -639,4 +639,21 @@ nlohmann::json LocalHub::Job(const std::string& job_id, int& http_status,
   return MakeOk(JobToJson(job));
 }
 
+nlohmann::json LocalHub::SetSelection(const std::vector<std::string>& paths) {
+  std::lock_guard<std::mutex> lock(selection_mutex_);
+  selection_ = paths;
+  return MakeOk(nlohmann::json{{"count", selection_.size()}});
+}
+
+nlohmann::json LocalHub::GetSelection() {
+  std::lock_guard<std::mutex> lock(selection_mutex_);
+  return MakeOk(nlohmann::json{{"paths", selection_}});
+}
+
+nlohmann::json LocalHub::ClearSelection() {
+  std::lock_guard<std::mutex> lock(selection_mutex_);
+  selection_.clear();
+  return MakeOk(nlohmann::json{{"count", 0}});
+}
+
 }  // namespace rh

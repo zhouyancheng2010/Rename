@@ -11,6 +11,7 @@ import {
   Delete,
   Document,
   Folder,
+  FolderOpened,
   MagicStick,
   Operation,
   Plus,
@@ -22,7 +23,9 @@ import {
 } from "@element-plus/icons-vue";
 import {
   applyChanges,
+  clearSelection as clearPendingSelection,
   getDrives,
+  getSelection,
   listDirectory,
   previewChanges,
   undoJob,
@@ -78,6 +81,7 @@ const filterText = ref("");
 const loadingDir = ref(false);
 const loadingMore = ref(false);
 const selectedPaths = ref<string[]>([]);
+const externalPaths = ref<string[]>([]);
 const rules = ref<RuleItem[]>([createRule("strip_prefix")]);
 const presetSelection = ref("");
 const filterInclude = ref("");
@@ -145,9 +149,12 @@ const filteredEntries = computed(() => {
 });
 
 const visibleFiles = computed(() => filteredEntries.value.filter((entry) => !entry.is_directory));
+const effectiveSelectedPaths = computed(() =>
+  Array.from(new Set([...selectedPaths.value, ...externalPaths.value])),
+);
 const selectedBytes = computed(() =>
   entries.value
-    .filter((entry) => selectedPaths.value.includes(entry.path))
+    .filter((entry) => effectiveSelectedPaths.value.includes(entry.path))
     .reduce((sum, entry) => sum + entry.size, 0),
 );
 const allVisibleSelected = computed(
@@ -165,7 +172,7 @@ const currentStep = computed(() => {
   if (previewResult.value) {
     return 3;
   }
-  if (selectedPaths.value.length > 0) {
+  if (effectiveSelectedPaths.value.length > 0) {
     return 2;
   }
   return 1;
@@ -288,6 +295,11 @@ function toggleSelectAll() {
 function clearSelection() {
   tableRef.value?.clearSelection();
   selectedPaths.value = [];
+  externalPaths.value = [];
+}
+
+function clearExternalSelection() {
+  externalPaths.value = [];
 }
 
 function handleFilterChange() {
@@ -419,7 +431,7 @@ function rulesToApi() {
 }
 
 async function previewChangesClicked() {
-  if (selectedPaths.value.length === 0) {
+  if (effectiveSelectedPaths.value.length === 0) {
     ElMessage.warning("请先勾选至少一个文件");
     return;
   }
@@ -437,7 +449,7 @@ async function previewChangesClicked() {
   const sequence = ++previewSequence;
   previewLoading.value = true;
   try {
-    const result = await previewChanges(selectedPaths.value, rulesToApi(), filtersToApi());
+    const result = await previewChanges(effectiveSelectedPaths.value, rulesToApi(), filtersToApi());
     if (sequence !== previewSequence) {
       return;
     }
@@ -460,7 +472,7 @@ async function executeChanges() {
   if (!previewResult.value || !canExecute.value) {
     return;
   }
-  const paths = [...selectedPaths.value];
+  const paths = [...effectiveSelectedPaths.value];
   const apiRules = rulesToApi();
   applying.value = true;
   try {
@@ -475,6 +487,7 @@ async function executeChanges() {
     } else {
       ElMessage.error(`改名失败：${job.summary.failed ?? 0} 项`);
     }
+    externalPaths.value = [];
     await refreshCurrent();
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -528,9 +541,53 @@ watch(selectedPaths, () => {
   invalidatePreview();
 });
 
+watch(externalPaths, () => {
+  invalidatePreview();
+});
+
 watch([filterInclude, filterExclude], () => {
   invalidatePreview();
 });
+
+async function applyPendingSelection(): Promise<boolean> {
+  try {
+    const pending = await getSelection();
+    await clearPendingSelection();
+    const paths = pending.paths ?? [];
+    if (paths.length === 0) {
+      return false;
+    }
+    externalPaths.value = paths;
+    const firstParent = getParentPath(paths[0]) || drives.value[0]?.root || "";
+    if (!firstParent) {
+      return false;
+    }
+    await openDirectory(firstParent);
+    await nextTick();
+    for (const entry of entries.value) {
+      if (entry.is_directory) {
+        continue;
+      }
+      if (externalPaths.value.includes(entry.path)) {
+        tableRef.value?.toggleRowSelection(entry, true);
+        externalPaths.value = externalPaths.value.filter((item) => item !== entry.path);
+      }
+    }
+    return true;
+  } catch (error) {
+    ElMessage.error(errorText(error));
+    return false;
+  }
+}
+
+watch(
+  () => route.query.t,
+  async () => {
+    if (route.query.selection === "1") {
+      await applyPendingSelection();
+    }
+  },
+);
 
 onMounted(async () => {
   try {
@@ -541,13 +598,21 @@ onMounted(async () => {
       rules.value = rulesFromPreset(preset.rules);
       ElMessage.success(`已应用模板：${preset.name}`);
     }
-    const queryPath = typeof route.query.path === "string" ? route.query.path : "";
-    const initialPath = queryPath || drives.value[0]?.root || "";
-    if (!initialPath) {
-      ElMessage.warning("没有发现可用磁盘");
-      return;
+    let handledSelection = false;
+    if (route.query.selection === "1") {
+      handledSelection = await applyPendingSelection();
     }
-    await openDirectory(initialPath);
+    const queryPath = typeof route.query.path === "string" ? route.query.path : "";
+    if (queryPath) {
+      await openDirectory(queryPath);
+    } else if (!handledSelection && !currentPath.value) {
+      const initialPath = drives.value[0]?.root || "";
+      if (!initialPath) {
+        ElMessage.warning("没有发现可用磁盘");
+      } else {
+        await openDirectory(initialPath);
+      }
+    }
   } catch (error) {
     ElMessage.error(errorText(error));
   }
@@ -593,8 +658,8 @@ onMounted(async () => {
             <p class="rh-card-sub">浏览本机磁盘；点击文件夹进入，勾选需要处理的文件</p>
           </div>
           <div class="file-head-pills">
-            <span v-if="selectedPaths.length > 0" class="rh-pill is-accent">
-              已选 {{ selectedPaths.length }} 个文件 · {{ formatBytes(selectedBytes) }}
+            <span v-if="effectiveSelectedPaths.length > 0" class="rh-pill is-accent">
+              已选 {{ effectiveSelectedPaths.length }} 个文件 · {{ formatBytes(selectedBytes) }}
             </span>
             <span v-else class="rh-pill">未选择文件</span>
           </div>
@@ -674,6 +739,14 @@ onMounted(async () => {
           </div>
         </div>
 
+        <div v-if="externalPaths.length > 0" class="external-selection">
+          <el-icon><FolderOpened /></el-icon>
+          <span>
+            已从资源管理器带入 {{ externalPaths.length }} 个文件（可跨文件夹），将与其他已选文件一起参与预览与执行。
+          </span>
+          <el-button text type="primary" size="small" @click="clearExternalSelection">移除</el-button>
+        </div>
+
         <div class="table-shell file-table-shell">
           <el-table
             ref="tableRef"
@@ -730,10 +803,10 @@ onMounted(async () => {
         <div class="list-footer">
           <span>
             {{ filterText ? `筛选出 ${filteredEntries.length} 项` : `当前目录 ${entries.length} 项` }}
-            <template v-if="selectedPaths.length > 0"> · 已选 {{ selectedPaths.length }} 个文件</template>
+            <template v-if="effectiveSelectedPaths.length > 0"> · 已选 {{ effectiveSelectedPaths.length }} 个文件</template>
           </span>
           <div class="list-footer-actions">
-            <el-button v-if="selectedPaths.length > 0" text type="primary" @click="clearSelection">
+            <el-button v-if="effectiveSelectedPaths.length > 0" text type="primary" @click="clearSelection">
               清空选择
             </el-button>
             <el-button v-if="hasMore" link type="primary" :loading="loadingMore" @click="loadMore">
@@ -1048,7 +1121,7 @@ onMounted(async () => {
               type="primary"
               :icon="VideoPlay"
               :loading="previewLoading"
-              :disabled="selectedPaths.length === 0"
+              :disabled="effectiveSelectedPaths.length === 0"
               @click="previewChangesClicked"
             >
               预览改名
@@ -1452,6 +1525,30 @@ onMounted(async () => {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.external-selection {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  color: var(--rh-accent-strong);
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 9px;
+}
+
+.external-selection .el-icon {
+  flex-shrink: 0;
+  font-size: 14px;
+}
+
+.external-selection > span {
+  flex: 1;
+  min-width: 0;
 }
 
 .filter-input {

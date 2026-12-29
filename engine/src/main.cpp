@@ -377,6 +377,63 @@ int main() {
                 SendJson(response, status, result);
               });
 
+  server.Post("/api/v1/selection",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                if (!body.is_object() || !body.contains("paths") ||
+                    !body["paths"].is_array()) {
+                  SendApiError(response, 422, "invalid_request",
+                               "paths must be an array");
+                  return;
+                }
+                if (body["paths"].size() > 1000) {
+                  SendApiError(response, 422, "invalid_request",
+                               "too many selected paths");
+                  return;
+                }
+                std::vector<std::string> paths;
+                paths.reserve(body["paths"].size());
+                for (const auto& entry : body["paths"]) {
+                  if (!entry.is_string()) {
+                    SendApiError(response, 422, "invalid_request",
+                                 "every selected path must be a string");
+                    return;
+                  }
+                  const std::string value = entry.get<std::string>();
+                  if (!rh::IsAbsoluteUtf8(value)) {
+                    SendApiError(response, 422, "path_not_absolute",
+                                 "selected paths must be absolute");
+                    return;
+                  }
+                  paths.push_back(value);
+                }
+                SendJson(response, 200, hub.SetSelection(paths));
+              });
+  server.Get("/api/v1/selection",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               SendJson(response, 200, hub.GetSelection());
+             });
+  server.Post("/api/v1/selection/clear",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                SendJson(response, 200, hub.ClearSelection());
+              });
+
   auto serveIndex = [&](const httplib::Request&, httplib::Response& response) {
     const std::filesystem::path indexPath =
         rh::Utf8ToPath(webRoot) / L"index.html";

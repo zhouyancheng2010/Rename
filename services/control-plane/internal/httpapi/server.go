@@ -74,7 +74,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
-				"img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "+
+				"img-src 'self' data: http://127.0.0.1:18420 http://localhost:18420; "+
+				"font-src 'self' data:; "+
+				"connect-src 'self' http://127.0.0.1:18420 http://localhost:18420; "+
 				"frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})

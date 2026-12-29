@@ -38,12 +38,22 @@ async function overflow(label) {
 }
 
 try {
-  await page.goto(`${baseUrl}/`, { waitUntil: "load", timeout: 60000 });
-  await page.getByRole("heading", { name: "登录控制台" }).waitFor({ timeout: 20000 });
+  await page.goto(`${baseUrl}/?noauto=1`, { waitUntil: "load", timeout: 60000 });
+  await page.getByRole("heading", { name: /登录 RenameHub 控制台/ }).waitFor({ timeout: 20000 });
   await page.getByText("控制面在线").waitFor({ timeout: 20000 });
   await page.waitForTimeout(400);
   await overflow("login-desktop");
   await page.screenshot({ path: path.join(outputDir, "login-light.png"), fullPage: false });
+
+  await page.locator("#togglePassword").click();
+  const revealed = await page.locator("#password").getAttribute("type");
+  const toggleState = await page.locator("#togglePassword").getAttribute("data-visible");
+  console.log(`PASSWORD_REVEAL_TYPE=${revealed}`);
+  console.log(`PASSWORD_TOGGLE_STATE=${toggleState}`);
+  if (revealed !== "text" || toggleState !== "true") {
+    throw new Error("Password icon toggle did not reveal the password");
+  }
+  await page.locator("#togglePassword").click();
 
   await page.locator("#name").fill("admin");
   await page.locator("#password").fill(adminPassword);
@@ -54,13 +64,15 @@ try {
   const welcome = await page.locator("#welcomeTitle").innerText();
   const role = await page.locator("#statRole").innerText();
   const health = await page.locator("#statHealth").innerText();
+  const workbenchHref = await page.locator("#openWorkbench").getAttribute("href");
   console.log(`WELCOME=${welcome}`);
   console.log(`ROLE=${role}`);
   console.log(`HEALTH=${health}`);
+  console.log(`WORKBENCH_HREF=${workbenchHref}`);
   await page.screenshot({ path: path.join(outputDir, "console-light.png"), fullPage: false });
 
   await page.locator("#logout").click();
-  await page.getByRole("heading", { name: "登录控制台" }).waitFor({ timeout: 20000 });
+  await page.getByRole("heading", { name: /登录 RenameHub 控制台/ }).waitFor({ timeout: 20000 });
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(300);
