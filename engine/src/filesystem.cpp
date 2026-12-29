@@ -237,6 +237,208 @@ bool RenameNoReplace(const FsPath& source, const FsPath& target,
   return true;
 }
 
+namespace {
+
+bool CopyFileNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message) {
+  if (!CopyFileW(source.c_str(), target.c_str(), TRUE)) {
+    const DWORD error = GetLastError();
+    switch (error) {
+      case ERROR_FILE_EXISTS:
+      case ERROR_ALREADY_EXISTS:
+        code = "target_exists";
+        break;
+      case ERROR_FILE_NOT_FOUND:
+      case ERROR_PATH_NOT_FOUND:
+        code = "source_not_found";
+        break;
+      case ERROR_ACCESS_DENIED:
+        code = "access_denied";
+        break;
+      case ERROR_SHARING_VIOLATION:
+      case ERROR_LOCK_VIOLATION:
+        code = "file_in_use";
+        break;
+      case ERROR_DISK_FULL:
+      case ERROR_HANDLE_DISK_FULL:
+        code = "disk_full";
+        break;
+      default:
+        code = "copy_failed";
+        break;
+    }
+    message = LastErrorText(error);
+    return false;
+  }
+  return true;
+}
+
+bool CopyTreeNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message) {
+  if (PathExists(target)) {
+    code = "target_exists";
+    message = "target already exists";
+    return false;
+  }
+  if (!CreateDirectoryW(target.c_str(), nullptr)) {
+    const DWORD error = GetLastError();
+    code = error == ERROR_ALREADY_EXISTS ? "target_exists" : "copy_failed";
+    message = LastErrorText(error);
+    return false;
+  }
+  std::error_code ec;
+  std::filesystem::directory_iterator iterator(
+      source, std::filesystem::directory_options::skip_permission_denied, ec);
+  if (ec) {
+    code = "copy_failed";
+    message = ec.message();
+    return false;
+  }
+  for (const auto& entry : iterator) {
+    const FsPath childSource = entry.path();
+    const FsPath childTarget = target / entry.path().filename();
+    if (entry.is_directory(ec)) {
+      if (!CopyTreeNoReplace(childSource, childTarget, code, message)) {
+        return false;
+      }
+    } else {
+      if (!CopyFileNoReplace(childSource, childTarget, code, message)) {
+        return false;
+      }
+    }
+  }
+  // Preserve the folder's last-write time so a copied folder stays
+  // recognisable (and undo can verify it was not modified afterwards).
+  WIN32_FILE_ATTRIBUTE_DATA sourceData{};
+  if (GetFileAttributesExW(source.c_str(), GetFileExInfoStandard,
+                           &sourceData)) {
+    HANDLE targetHandle = CreateFileW(
+        target.c_str(), FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (targetHandle != INVALID_HANDLE_VALUE) {
+      SetFileTime(targetHandle, nullptr, nullptr, &sourceData.ftLastWriteTime);
+      CloseHandle(targetHandle);
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool CopyPathNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message) {
+  code.clear();
+  message.clear();
+  if (source.empty() || target.empty()) {
+    code = "invalid_path";
+    message = "source and target paths are required";
+    return false;
+  }
+  if (!PathExists(source)) {
+    code = "source_not_found";
+    message = "source no longer exists";
+    return false;
+  }
+  if (PathExists(target)) {
+    code = "target_exists";
+    message = "target already exists";
+    return false;
+  }
+  if (IsDirectory(source)) {
+    return CopyTreeNoReplace(source, target, code, message);
+  }
+  return CopyFileNoReplace(source, target, code, message);
+}
+
+bool MovePathNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message) {
+  code.clear();
+  message.clear();
+  if (source.empty() || target.empty()) {
+    code = "invalid_path";
+    message = "source and target paths are required";
+    return false;
+  }
+  if (!PathExists(source)) {
+    code = "source_not_found";
+    message = "source no longer exists";
+    return false;
+  }
+  if (PathExists(target)) {
+    code = "target_exists";
+    message = "target already exists";
+    return false;
+  }
+  if (MoveFileExW(source.c_str(), target.c_str(), 0)) {
+    return true;
+  }
+  const DWORD error = GetLastError();
+  if (error != ERROR_NOT_SAME_DEVICE && error != ERROR_NOT_SUPPORTED) {
+    switch (error) {
+      case ERROR_FILE_EXISTS:
+      case ERROR_ALREADY_EXISTS:
+        code = "target_exists";
+        break;
+      case ERROR_FILE_NOT_FOUND:
+      case ERROR_PATH_NOT_FOUND:
+        code = "source_not_found";
+        break;
+      case ERROR_ACCESS_DENIED:
+        code = "access_denied";
+        break;
+      case ERROR_SHARING_VIOLATION:
+      case ERROR_LOCK_VIOLATION:
+        code = "file_in_use";
+        break;
+      default:
+        code = "move_failed";
+        break;
+    }
+    message = LastErrorText(error);
+    return false;
+  }
+  // Cross-volume move: copy first, then remove the source only after the copy
+  // succeeded, so an interrupted move never loses data.
+  if (!CopyPathNoReplace(source, target, code, message)) {
+    return false;
+  }
+  std::string removeCode;
+  std::string removeMessage;
+  if (!RemovePath(source, removeCode, removeMessage)) {
+    // Roll back the copy so the operation remains all-or-nothing.
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    RemovePath(target, ignoredCode, ignoredMessage);
+    code = removeCode;
+    message = "copied to target but could not remove source: " + removeMessage;
+    return false;
+  }
+  return true;
+}
+
+bool RemovePath(const FsPath& path, std::string& code, std::string& message) {
+  code.clear();
+  message.clear();
+  if (path.empty() || !PathExists(path)) {
+    code = "not_found";
+    message = "path does not exist";
+    return false;
+  }
+  std::error_code ec;
+  if (IsDirectory(path)) {
+    std::filesystem::remove_all(path, ec);
+  } else {
+    std::filesystem::remove(path, ec);
+  }
+  if (ec) {
+    code = "remove_failed";
+    message = ec.message();
+    return false;
+  }
+  return true;
+}
+
 bool ValidateFileNameUtf8(const std::string& name, std::string& reason) {
   reason.clear();
   if (name.empty()) {

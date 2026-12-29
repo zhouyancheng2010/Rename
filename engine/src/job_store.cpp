@@ -103,7 +103,9 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
           "created_at TEXT NOT NULL,"
           "state TEXT NOT NULL,"
           "rules_json TEXT NOT NULL,"
-          "item_count INTEGER NOT NULL"
+          "item_count INTEGER NOT NULL,"
+          "output_mode TEXT NOT NULL DEFAULT 'inplace',"
+          "output_dir TEXT NOT NULL DEFAULT ''"
           ");",
           code, message) ||
       !ExecLocked(
@@ -128,6 +130,18 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
           "ON job_items(job_id, status);",
           code, message)) {
     return false;
+  }
+  // Migrate databases created before output modes existed. A duplicate column
+  // error is expected on already-migrated databases and is safe to ignore.
+  {
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    ExecLocked("ALTER TABLE jobs ADD COLUMN output_mode TEXT NOT NULL DEFAULT 'inplace';",
+               ignoredCode, ignoredMessage);
+    ignoredCode.clear();
+    ignoredMessage.clear();
+    ExecLocked("ALTER TABLE jobs ADD COLUMN output_dir TEXT NOT NULL DEFAULT '';",
+               ignoredCode, ignoredMessage);
   }
   return true;
 }
@@ -170,8 +184,8 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
 
   Statement insertJob;
   if (!Prepare(db,
-               "INSERT INTO jobs(id, created_at, state, rules_json, item_count) "
-               "VALUES(?, ?, ?, ?, ?);",
+               "INSERT INTO jobs(id, created_at, state, rules_json, item_count, "
+               "output_mode, output_dir) VALUES(?, ?, ?, ?, ?, ?, ?);",
                insertJob, code, message)) {
     rollback();
     return false;
@@ -181,7 +195,9 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
       !BindText(insertJob.handle, 3, job.state) ||
       !BindText(insertJob.handle, 4, job.rules_json) ||
       sqlite3_bind_int(insertJob.handle, 5,
-                       static_cast<int>(job.items.size())) != SQLITE_OK) {
+                       static_cast<int>(job.items.size())) != SQLITE_OK ||
+      !BindText(insertJob.handle, 6, job.output_mode) ||
+      !BindText(insertJob.handle, 7, job.output_dir)) {
     code = "db_error";
     message = "cannot bind job";
     rollback();
@@ -333,7 +349,8 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
   sqlite3* db = static_cast<sqlite3*>(db_);
   Statement jobStatement;
   if (!Prepare(db,
-               "SELECT id, created_at, state, rules_json, item_count "
+               "SELECT id, created_at, state, rules_json, item_count, "
+               "output_mode, output_dir "
                "FROM jobs WHERE id = ?;",
                jobStatement, code, message)) {
     return false;
@@ -359,6 +376,8 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
   job.state = ColumnText(jobStatement.handle, 2);
   job.rules_json = ColumnText(jobStatement.handle, 3);
   job.item_count = sqlite3_column_int(jobStatement.handle, 4);
+  job.output_mode = ColumnText(jobStatement.handle, 5);
+  job.output_dir = ColumnText(jobStatement.handle, 6);
 
   Statement itemStatement;
   if (!Prepare(db,

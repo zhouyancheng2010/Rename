@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { useRouter } from "vue-router";
-import { ElMessageBox } from "element-plus";
 import {
   ArrowRight,
   Collection,
@@ -14,34 +13,12 @@ import { RULE_PRESETS, type RulePreset } from "../presets";
 
 const router = useRouter();
 
-function hasWorkbenchDraft(): boolean {
-  try {
-    const raw = sessionStorage.getItem("renamehub.workbench.draft");
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as { rules?: unknown[] };
-    return Array.isArray(parsed.rules) && parsed.rules.length > 0;
-  } catch {
-    return false;
-  }
-}
-
-async function usePreset(preset: RulePreset) {
-  if (hasWorkbenchDraft()) {
-    try {
-      await ElMessageBox.confirm(
-        `工作台当前有未完成的规则配置，套用模板“${preset.name}”会替换它们，是否继续？`,
-        "套用模板",
-        { confirmButtonText: "套用模板", cancelButtonText: "取消", type: "warning" },
-      );
-    } catch {
-      return;
-    }
-  }
-  void router.push({ name: "workbench", query: { preset: preset.id } });
+function usePreset(preset: RulePreset) {
+  void router.push({ name: "files", query: { preset: preset.id } });
 }
 
 function openBlank() {
-  void router.push({ name: "workbench" });
+  void router.push({ name: "files" });
 }
 </script>
 

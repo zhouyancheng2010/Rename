@@ -25,6 +25,8 @@ class LocalHub {
   nlohmann::json ListDir(const std::string& path, int offset, int limit,
                          int& http_status, std::string& code,
                          std::string& message);
+  nlohmann::json Stat(const std::string& path, int& http_status,
+                      std::string& code, std::string& message);
   nlohmann::json Preview(const nlohmann::json& request, int& http_status,
                          std::string& code, std::string& message);
   nlohmann::json Apply(const nlohmann::json& request, int& http_status,
@@ -38,12 +40,20 @@ class LocalHub {
   nlohmann::json SetSelection(const std::vector<std::string>& paths);
   nlohmann::json GetSelection();
   nlohmann::json ClearSelection();
+  nlohmann::json TimeAttributes(const nlohmann::json& request, int& http_status,
+                                std::string& code, std::string& message);
+  nlohmann::json Extract(const nlohmann::json& request, int& http_status,
+                         std::string& code, std::string& message);
+  nlohmann::json MakeFolders(const nlohmann::json& request, int& http_status,
+                             std::string& code, std::string& message);
 
  private:
   bool ParseRequest(const nlohmann::json& request,
                     std::vector<std::string>& paths, RuleSet& rules,
                     Filters& filters, std::string& raw_rules,
-                    std::string& code, std::string& message) const;
+                    std::string& code, std::string& message,
+                    bool& allow_directories, bool& allow_files,
+                    OutputOptions& output) const;
   nlohmann::json PlanToJson(const Plan& plan) const;
   nlohmann::json JobToJson(const JobRecord& job) const;
 

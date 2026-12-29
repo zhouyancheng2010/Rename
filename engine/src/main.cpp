@@ -310,6 +310,20 @@ int main() {
     SendJson(response, status, result);
   });
 
+  server.Get("/api/v1/fs/stat", [&](const httplib::Request& request,
+                                    httplib::Response& response) {
+    if (!requireAuth(request, response)) {
+      return;
+    }
+    const std::string path =
+        request.has_param("path") ? request.get_param_value("path") : "";
+    int status = 200;
+    std::string errorCode;
+    std::string errorMessage;
+    const json result = hub.Stat(path, status, errorCode, errorMessage);
+    SendJson(response, status, result);
+  });
+
   server.Post("/api/v1/preview", [&](const httplib::Request& request,
                                      httplib::Response& response) {
     if (!requireAuth(request, response)) {
@@ -326,6 +340,63 @@ int main() {
     const json result = hub.Preview(body, status, errorCode, errorMessage);
     SendJson(response, status, result);
   });
+
+  server.Post("/api/v1/attributes/time",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result = hub.TimeAttributes(body, status, errorCode,
+                                                       errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post("/api/v1/extract",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.Extract(body, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post("/api/v1/fs/mkdir",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.MakeFolders(body, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
 
   server.Post("/api/v1/jobs", [&](const httplib::Request& request,
                                   httplib::Response& response) {

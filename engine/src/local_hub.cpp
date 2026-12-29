@@ -3,9 +3,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
+#include <cstdint>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "renamehub/filesystem.hpp"
 #include "renamehub/planner.hpp"
@@ -64,6 +73,14 @@ FileIdentity IdentityFrom(const JobItemRecord& item) {
   identity.volume_serial = item.volume_serial;
   identity.file_index = item.file_index;
   return identity;
+}
+
+// Copies get a new file index, so undo for a copy compares the preserved
+// content metadata (size and last-write time) instead of the file identity.
+bool SameCopyIdentity(const FileIdentity& original,
+                      const FileIdentity& current) {
+  return original.valid && current.valid && original.size == current.size &&
+         original.last_write_filetime == current.last_write_filetime;
 }
 
 std::string TrimWhitespace(const std::string& value) {
@@ -129,6 +146,225 @@ bool ReadPatternList(const nlohmann::json& filters, const char* key,
     }
   }
   return true;
+}
+
+std::string FormatLocalFileTime(const FILETIME& utcTime) {
+#ifdef _WIN32
+  FILETIME localTime{};
+  if (!FileTimeToLocalFileTime(&utcTime, &localTime)) {
+    return {};
+  }
+  SYSTEMTIME systemTime{};
+  if (!FileTimeToSystemTime(&localTime, &systemTime)) {
+    return {};
+  }
+  char buffer[40];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d",
+                systemTime.wYear, systemTime.wMonth, systemTime.wDay,
+                systemTime.wHour, systemTime.wMinute, systemTime.wSecond);
+  return buffer;
+#else
+  (void)utcTime;
+  return {};
+#endif
+}
+
+bool ParseLocalDateTime(const std::string& text, FILETIME& out) {
+#ifdef _WIN32
+  SYSTEMTIME local{};
+  int year = 0;
+  int month = 0;
+  int day = 0;
+  int hour = 0;
+  int minute = 0;
+  int second = 0;
+  const int parsed = std::sscanf(text.c_str(), "%d-%d-%d%*[T ]%d:%d:%d", &year,
+                                 &month, &day, &hour, &minute, &second);
+  if (parsed < 5) {
+    return false;
+  }
+  if (year < 1970 || year > 2999 || month < 1 || month > 12 || day < 1 ||
+      day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+      second < 0 || second > 59) {
+    return false;
+  }
+  local.wYear = static_cast<WORD>(year);
+  local.wMonth = static_cast<WORD>(month);
+  local.wDay = static_cast<WORD>(day);
+  local.wHour = static_cast<WORD>(hour);
+  local.wMinute = static_cast<WORD>(minute);
+  local.wSecond = static_cast<WORD>(second);
+  local.wMilliseconds = 0;
+  SYSTEMTIME utc{};
+  if (!TzSpecificLocalTimeToSystemTime(nullptr, &local, &utc)) {
+    return false;
+  }
+  return SystemTimeToFileTime(&utc, &out) != FALSE;
+#else
+  (void)text;
+  (void)out;
+  return false;
+#endif
+}
+
+bool ReadFileTimes(const std::string& path, FILETIME& created,
+                   FILETIME& modified) {
+#ifdef _WIN32
+  HANDLE handle = CreateFileW(
+      Utf8ToPath(path).c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const BOOL ok = GetFileTime(handle, &created, nullptr, &modified);
+  CloseHandle(handle);
+  return ok != FALSE;
+#else
+  (void)path;
+  (void)created;
+  (void)modified;
+  return false;
+#endif
+}
+
+bool WriteFileTimes(const std::string& path, bool setCreated,
+                    const FILETIME& created, bool setModified,
+                    const FILETIME& modified) {
+#ifdef _WIN32
+  HANDLE handle = CreateFileW(
+      Utf8ToPath(path).c_str(), FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const BOOL ok = SetFileTime(handle, setCreated ? &created : nullptr, nullptr,
+                              setModified ? &modified : nullptr);
+  CloseHandle(handle);
+  return ok != FALSE;
+#else
+  (void)path;
+  (void)setCreated;
+  (void)created;
+  (void)setModified;
+  (void)modified;
+  return false;
+#endif
+}
+
+std::string CsvEscape(const std::string& value) {
+  std::string escaped = "\"";
+  for (const char character : value) {
+    if (character == '"') {
+      escaped += "\"\"";
+    } else {
+      escaped += character;
+    }
+  }
+  escaped += "\"";
+  return escaped;
+}
+
+std::string FileNameStem(const std::string& name) {
+  const FsPath path = Utf8ToPath(name);
+  const std::string stem = PathToUtf8(path.stem());
+  return stem.empty() ? name : stem;
+}
+
+std::string FormatPaddedNumber(int value, int padding) {
+  std::string digits = std::to_string(value);
+  if (padding > 0 && digits.size() < static_cast<std::size_t>(padding)) {
+    digits.insert(0, static_cast<std::size_t>(padding) - digits.size(), '0');
+  }
+  return digits;
+}
+
+std::string AlphaToken(int number) {
+  if (number <= 0) {
+    number = 1;
+  }
+  std::string result;
+  int value = number;
+  while (value > 0) {
+    const int remainder = (value - 1) % 26;
+    result.insert(result.begin(), static_cast<char>('a' + remainder));
+    value = (value - 1) / 26;
+  }
+  return result;
+}
+
+std::string RandomTokenLocal(int index, int length) {
+  if (length <= 0) {
+    length = 6;
+  }
+  if (length > 32) {
+    length = 32;
+  }
+  static const char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+  std::uint64_t state =
+      0x9e3779b97f4a7c15ULL ^ (static_cast<std::uint64_t>(index) + 1) *
+                                    0xbf58476d1ce4e5b9ULL;
+  std::string token;
+  for (int step = 0; step < length; ++step) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    token.push_back(kAlphabet[state % (sizeof(kAlphabet) - 1)]);
+  }
+  return token;
+}
+
+std::string CurrentTimeText(const std::string& format) {
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+#ifdef _MSC_VER
+  if (localtime_s(&local, &now) != 0) {
+    return {};
+  }
+#else
+  if (localtime_r(&now, &local) == nullptr) {
+    return {};
+  }
+#endif
+  const std::string pattern = format.empty() ? "yyyyMMddHHmmss" : format;
+  std::string output;
+  char buffer[16];
+  for (std::size_t index = 0; index < pattern.size();) {
+    if (pattern.compare(index, 4, "yyyy") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%04d", local.tm_year + 1900);
+      output += buffer;
+      index += 4;
+    } else if (pattern.compare(index, 2, "yy") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%02d", (local.tm_year + 1900) % 100);
+      output += buffer;
+      index += 2;
+    } else if (pattern.compare(index, 2, "MM") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%02d", local.tm_mon + 1);
+      output += buffer;
+      index += 2;
+    } else if (pattern.compare(index, 2, "dd") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%02d", local.tm_mday);
+      output += buffer;
+      index += 2;
+    } else if (pattern.compare(index, 2, "HH") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%02d", local.tm_hour);
+      output += buffer;
+      index += 2;
+    } else if (pattern.compare(index, 2, "mm") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%02d", local.tm_min);
+      output += buffer;
+      index += 2;
+    } else if (pattern.compare(index, 2, "ss") == 0) {
+      std::snprintf(buffer, sizeof(buffer), "%02d", local.tm_sec);
+      output += buffer;
+      index += 2;
+    } else {
+      output += pattern[index];
+      ++index;
+    }
+  }
+  return output;
 }
 
 }  // namespace
@@ -224,13 +460,40 @@ nlohmann::json LocalHub::ListDir(const std::string& path, int offset,
   });
 }
 
+nlohmann::json LocalHub::Stat(const std::string& path, int& http_status,
+                              std::string& code, std::string& message) {
+  if (path.empty()) {
+    return MakeError(http_status, 422, "path_empty", "path is required");
+  }
+  if (!IsAbsoluteUtf8(path)) {
+    return MakeError(http_status, 422, "path_not_absolute",
+                     "path must be absolute");
+  }
+  const FsPath target = Utf8ToPath(path);
+  const bool exists = PathExists(target);
+  const bool directory = exists && IsDirectory(target);
+  return MakeOk(nlohmann::json{
+      {"path", path},
+      {"name", PathToUtf8(target.filename())},
+      {"exists", exists},
+      {"is_directory", directory},
+      {"is_file", exists && !directory},
+  });
+}
+
 bool LocalHub::ParseRequest(const nlohmann::json& request,
                             std::vector<std::string>& paths, RuleSet& rules,
                             Filters& filters, std::string& raw_rules,
-                            std::string& code, std::string& message) const {
+                            std::string& code, std::string& message,
+                            bool& allow_directories,
+                            bool& allow_files,
+                            OutputOptions& output) const {
   paths.clear();
   filters = Filters{};
   raw_rules.clear();
+  allow_directories = false;
+  allow_files = true;
+  output = OutputOptions{};
   if (!request.is_object()) {
     code = "invalid_request";
     message = "request body must be a JSON object";
@@ -263,6 +526,25 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
   if (!ParseRuleSet(rulesJson, rules, code, message)) {
     return false;
   }
+  if (request.contains("kind") && !request["kind"].is_null()) {
+    if (!request["kind"].is_string()) {
+      code = "invalid_request";
+      message = "kind must be a string";
+      return false;
+    }
+    const std::string kind = request["kind"].get<std::string>();
+    if (kind == "directory") {
+      allow_directories = true;
+      allow_files = false;
+    } else if (kind == "mixed") {
+      allow_directories = true;
+      allow_files = true;
+    } else if (kind != "file") {
+      code = "invalid_request";
+      message = "kind must be file, directory or mixed";
+      return false;
+    }
+  }
   if (request.contains("filters") && !request["filters"].is_null()) {
     if (!request["filters"].is_object()) {
       code = "invalid_filters";
@@ -278,6 +560,49 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
       code = "invalid_filters";
       message = filtersMessage;
       return false;
+    }
+  }
+  if (request.contains("output") && !request["output"].is_null()) {
+    if (!request["output"].is_object()) {
+      code = "invalid_output";
+      message = "output must be an object";
+      return false;
+    }
+    const auto& outputJson = request["output"];
+    if (outputJson.contains("mode") && !outputJson["mode"].is_null()) {
+      if (!outputJson["mode"].is_string()) {
+        code = "invalid_output";
+        message = "output.mode must be a string";
+        return false;
+      }
+      output.mode = outputJson["mode"].get<std::string>();
+    }
+    if (output.mode != "inplace" && output.mode != "move" &&
+        output.mode != "copy") {
+      code = "invalid_output";
+      message = "output.mode must be inplace, move or copy";
+      return false;
+    }
+    if (outputJson.contains("dir") && !outputJson["dir"].is_null()) {
+      if (!outputJson["dir"].is_string()) {
+        code = "invalid_output";
+        message = "output.dir must be a string";
+        return false;
+      }
+      output.dir = outputJson["dir"].get<std::string>();
+    }
+    if (output.mode != "inplace") {
+      if (output.dir.empty() || !IsAbsoluteUtf8(output.dir)) {
+        code = "invalid_output";
+        message = "output.dir must be an absolute path";
+        return false;
+      }
+      if (!PathExists(Utf8ToPath(output.dir)) ||
+          !IsDirectory(Utf8ToPath(output.dir))) {
+        code = "output_dir_missing";
+        message = "output directory does not exist";
+        return false;
+      }
     }
   }
   raw_rules = rulesJson.dump();
@@ -368,6 +693,8 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
       {"state", job.state},
       {"can_undo", canUndo},
       {"source_dir", sourceDir},
+      {"output_mode", job.output_mode.empty() ? "inplace" : job.output_mode},
+      {"output_dir", job.output_dir},
       {"rules", std::move(rules)},
       {"items", std::move(items)},
       {"summary", {
@@ -389,10 +716,15 @@ nlohmann::json LocalHub::Preview(const nlohmann::json& request,
   RuleSet rules;
   Filters filters;
   std::string rawRules;
-  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message)) {
+  bool allowDirectories = false;
+  bool allowFiles = true;
+  OutputOptions output;
+  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message,
+                    allowDirectories, allowFiles, output)) {
     return MakeError(http_status, 422, code, message);
   }
-  const Plan plan = BuildPlan(paths, rules, filters);
+  const Plan plan =
+      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles);
   return MakeOk(PlanToJson(plan));
 }
 
@@ -403,14 +735,19 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   RuleSet rules;
   Filters filters;
   std::string rawRules;
-  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message)) {
+  bool allowDirectories = false;
+  bool allowFiles = true;
+  OutputOptions output;
+  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message,
+                    allowDirectories, allowFiles, output)) {
     return MakeError(http_status, 422, code, message);
   }
   if (paths.empty()) {
     return MakeError(http_status, 422, "no_items", "no paths were provided");
   }
   std::lock_guard<std::mutex> lock(job_mutex_);
-  const Plan plan = BuildPlan(paths, rules, filters);
+  const Plan plan =
+      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles);
   if (plan.summary.conflict > 0 || plan.summary.error > 0) {
     return MakeError(http_status, 409, "plan_blocked",
                      "preview contains conflicts or errors", PlanToJson(plan));
@@ -425,6 +762,8 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   job.created_at = UtcNowIso();
   job.state = "running";
   job.rules_json = rawRules;
+  job.output_mode = output.mode;
+  job.output_dir = output.mode == "inplace" ? std::string() : output.dir;
   job.item_count = static_cast<int>(plan.items.size());
   job.items.reserve(plan.items.size());
   for (const PlanItem& item : plan.items) {
@@ -486,12 +825,22 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
         failureCode = "target_exists";
         failureMessage = "target already exists";
       } else {
-        std::string renameCode;
-        std::string renameMessage;
-        if (!RenameNoReplace(sourcePath, targetPath, renameCode,
-                             renameMessage)) {
-          failureCode = renameCode;
-          failureMessage = renameMessage;
+        std::string operationCode;
+        std::string operationMessage;
+        bool operated = false;
+        if (output.mode == "copy") {
+          operated = CopyPathNoReplace(sourcePath, targetPath, operationCode,
+                                       operationMessage);
+        } else if (output.mode == "move") {
+          operated = MovePathNoReplace(sourcePath, targetPath, operationCode,
+                                       operationMessage);
+        } else {
+          operated = RenameNoReplace(sourcePath, targetPath, operationCode,
+                                     operationMessage);
+        }
+        if (!operated) {
+          failureCode = operationCode;
+          failureMessage = operationMessage;
         }
       }
     }
@@ -548,6 +897,8 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
   int failed = 0;
   std::string storeErrorCode;
   std::string storeErrorMessage;
+  const std::string undoMode =
+      job.output_mode.empty() ? "inplace" : job.output_mode;
   for (auto iterator = job.items.rbegin(); iterator != job.items.rend();
        ++iterator) {
     JobItemRecord& item = *iterator;
@@ -564,18 +915,34 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
       failureMessage = "renamed file no longer exists";
     } else {
       const auto currentIdentity = GetFileIdentity(targetPath);
-      if (!currentIdentity.has_value() ||
-          !SameIdentity(IdentityFrom(item), *currentIdentity)) {
+      const bool identityMatches =
+          currentIdentity.has_value() &&
+          (undoMode == "copy"
+               ? SameCopyIdentity(IdentityFrom(item), *currentIdentity)
+               : SameIdentity(IdentityFrom(item), *currentIdentity));
+      if (!identityMatches) {
         failureCode = "undo_target_changed";
         failureMessage = "renamed file changed after execution";
+      } else if (undoMode == "copy") {
+        std::string removeCode;
+        std::string removeMessage;
+        if (!RemovePath(targetPath, removeCode, removeMessage)) {
+          failureCode = removeCode;
+          failureMessage = removeMessage;
+        }
       } else if (PathExists(sourcePath)) {
         failureCode = "undo_source_exists";
         failureMessage = "original path is now occupied";
       } else {
         std::string renameCode;
         std::string renameMessage;
-        if (!RenameNoReplace(targetPath, sourcePath, renameCode,
-                             renameMessage)) {
+        const bool restored =
+            undoMode == "move"
+                ? MovePathNoReplace(targetPath, sourcePath, renameCode,
+                                    renameMessage)
+                : RenameNoReplace(targetPath, sourcePath, renameCode,
+                                  renameMessage);
+        if (!restored) {
           failureCode = renameCode;
           failureMessage = renameMessage;
         }
@@ -664,6 +1031,339 @@ nlohmann::json LocalHub::ClearSelection() {
   std::lock_guard<std::mutex> lock(selection_mutex_);
   selection_.clear();
   return MakeOk(nlohmann::json{{"count", 0}});
+}
+
+nlohmann::json LocalHub::TimeAttributes(const nlohmann::json& request,
+                                        int& http_status, std::string& code,
+                                        std::string& message) {
+  if (!request.is_object()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "request body must be a JSON object");
+  }
+  if (!request.contains("paths") || !request["paths"].is_array()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "paths must be an array");
+  }
+  const auto& pathArray = request["paths"];
+  if (pathArray.empty()) {
+    return MakeError(http_status, 422, "no_items", "no paths were provided");
+  }
+  if (pathArray.size() > 10000) {
+    return MakeError(http_status, 422, "invalid_request", "too many paths");
+  }
+  const bool preview = request.value("preview", false);
+  const bool setCreated = request.value("set_created", false);
+  const bool setModified = request.value("set_modified", false);
+  FILETIME createdTime{};
+  FILETIME modifiedTime{};
+  if (!preview) {
+    if (!setCreated && !setModified) {
+      return MakeError(http_status, 422, "no_attribute",
+                       "select at least one time attribute to change");
+    }
+    if (setCreated) {
+      if (!ParseLocalDateTime(request.value("created", std::string()),
+                              createdTime)) {
+        return MakeError(http_status, 422, "invalid_time",
+                         "created must be a local time like 2026-12-29T10:00");
+      }
+    }
+    if (setModified) {
+      if (!ParseLocalDateTime(request.value("modified", std::string()),
+                              modifiedTime)) {
+        return MakeError(http_status, 422, "invalid_time",
+                         "modified must be a local time like 2026-12-29T10:00");
+      }
+    }
+  }
+  nlohmann::json items = nlohmann::json::array();
+  nlohmann::json failed = nlohmann::json::array();
+  int updated = 0;
+  for (const auto& entry : pathArray) {
+    if (!entry.is_string()) {
+      return MakeError(http_status, 422, "invalid_request",
+                       "every path must be a string");
+    }
+    const std::string path = entry.get<std::string>();
+    if (!IsAbsoluteUtf8(path)) {
+      return MakeError(http_status, 422, "path_not_absolute",
+                       "paths must be absolute");
+    }
+    if (!PathExists(Utf8ToPath(path))) {
+      if (preview) {
+        items.push_back({{"path", path},
+                         {"name", PathToUtf8(Utf8ToPath(path).filename())},
+                         {"exists", false},
+                         {"error", "path does not exist"}});
+      } else {
+        failed.push_back({{"path", path}, {"message", "path does not exist"}});
+      }
+      continue;
+    }
+    FILETIME currentCreated{};
+    FILETIME currentModified{};
+    if (!ReadFileTimes(path, currentCreated, currentModified)) {
+      if (preview) {
+        items.push_back({{"path", path},
+                         {"name", PathToUtf8(Utf8ToPath(path).filename())},
+                         {"exists", true},
+                         {"error", "could not read time attributes"}});
+      } else {
+        failed.push_back(
+            {{"path", path}, {"message", "could not read time attributes"}});
+      }
+      continue;
+    }
+    if (preview) {
+      items.push_back({{"path", path},
+                       {"name", PathToUtf8(Utf8ToPath(path).filename())},
+                       {"is_directory", IsDirectory(Utf8ToPath(path))},
+                       {"exists", true},
+                       {"created", FormatLocalFileTime(currentCreated)},
+                       {"modified", FormatLocalFileTime(currentModified)}});
+      continue;
+    }
+    if (WriteFileTimes(path, setCreated, createdTime, setModified,
+                       modifiedTime)) {
+      ++updated;
+    } else {
+      failed.push_back(
+          {{"path", path}, {"message", "could not update time attributes"}});
+    }
+  }
+  if (preview) {
+    return MakeOk(nlohmann::json{{"items", std::move(items)},
+                                 {"count", items.size()}});
+  }
+  return MakeOk(nlohmann::json{{"updated", updated},
+                               {"failed", std::move(failed)}});
+}
+
+nlohmann::json LocalHub::Extract(const nlohmann::json& request,
+                                 int& http_status, std::string& code,
+                                 std::string& message) {
+  if (!request.is_object()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "request body must be a JSON object");
+  }
+  if (!request.contains("paths") || !request["paths"].is_array()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "paths must be an array");
+  }
+  const auto& pathArray = request["paths"];
+  if (pathArray.empty()) {
+    return MakeError(http_status, 422, "no_items", "no paths were provided");
+  }
+  if (pathArray.size() > 100000) {
+    return MakeError(http_status, 422, "invalid_request", "too many paths");
+  }
+  const bool includeExtension = request.value("include_extension", true);
+  const bool includePath = request.value("include_path", false);
+  const bool includeCreated = request.value("include_created", false);
+  const bool includeModified = request.value("include_modified", false);
+  const std::string kind = request.value("kind", std::string("file"));
+  const std::string outputDirText = request.value("output_dir", std::string());
+  if (outputDirText.empty() || !IsAbsoluteUtf8(outputDirText)) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "output_dir must be an absolute path");
+  }
+  const FsPath outputDir = Utf8ToPath(outputDirText);
+  if (!PathExists(outputDir) || !IsDirectory(outputDir)) {
+    return MakeError(http_status, 422, "output_dir_missing",
+                     "output directory does not exist");
+  }
+  std::string fileName = request.value("file_name", std::string("文件名提取"));
+  fileName = TrimWhitespace(fileName);
+  if (fileName.empty()) {
+    fileName = "文件名提取";
+  }
+  std::string invalidReason;
+  if (!ValidateFileNameUtf8(fileName + ".csv", invalidReason)) {
+    return MakeError(http_status, 422, "invalid_file_name", invalidReason);
+  }
+  std::vector<std::string> headers;
+  headers.push_back(includeExtension ? "名称" : "名称（不含扩展名）");
+  if (includePath) headers.push_back("路径");
+  if (includeCreated) headers.push_back("创建时间");
+  if (includeModified) headers.push_back("修改时间");
+
+  std::string csv = "\xEF\xBB\xBF";
+  for (std::size_t index = 0; index < headers.size(); ++index) {
+    if (index > 0) csv += ",";
+    csv += CsvEscape(headers[index]);
+  }
+  csv += "\r\n";
+  int rowCount = 0;
+  for (const auto& entry : pathArray) {
+    if (!entry.is_string()) {
+      return MakeError(http_status, 422, "invalid_request",
+                       "every path must be a string");
+    }
+    const std::string path = entry.get<std::string>();
+    if (!IsAbsoluteUtf8(path)) {
+      return MakeError(http_status, 422, "path_not_absolute",
+                       "paths must be absolute");
+    }
+    const FsPath fsPath = Utf8ToPath(path);
+    const std::string fullName = PathToUtf8(fsPath.filename());
+    if (fullName.empty()) {
+      continue;
+    }
+    std::string name = fullName;
+    if (!includeExtension && kind != "folder") {
+      name = FileNameStem(fullName);
+    }
+    std::vector<std::string> row;
+    row.push_back(name);
+    if (includePath) row.push_back(path);
+    if (includeCreated || includeModified) {
+      FILETIME createdTime{};
+      FILETIME modifiedTime{};
+      if (!ReadFileTimes(path, createdTime, modifiedTime)) {
+        if (includeCreated) row.push_back("");
+        if (includeModified) row.push_back("");
+      } else {
+        if (includeCreated) row.push_back(FormatLocalFileTime(createdTime));
+        if (includeModified) row.push_back(FormatLocalFileTime(modifiedTime));
+      }
+    }
+    for (std::size_t index = 0; index < row.size(); ++index) {
+      if (index > 0) csv += ",";
+      csv += CsvEscape(row[index]);
+    }
+    csv += "\r\n";
+    ++rowCount;
+  }
+  const FsPath outputFile = outputDir / Utf8ToPath(fileName + ".csv");
+  std::ofstream output(outputFile, std::ios::binary | std::ios::trunc);
+  if (!output) {
+    return MakeError(http_status, 500, "write_failed",
+                     "could not write the export file");
+  }
+  output.write(csv.data(), static_cast<std::streamsize>(csv.size()));
+  output.close();
+  if (!output) {
+    return MakeError(http_status, 500, "write_failed",
+                     "could not write the export file");
+  }
+  return MakeOk(nlohmann::json{
+      {"file", PathToUtf8(outputFile)},
+      {"count", rowCount},
+      {"columns", headers},
+  });
+}
+
+nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,
+                                     int& http_status, std::string& code,
+                                     std::string& message) {
+  if (!request.is_object()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "request body must be a JSON object");
+  }
+  const std::string parentText = request.value("parent", std::string());
+  if (parentText.empty() || !IsAbsoluteUtf8(parentText)) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "parent must be an absolute path");
+  }
+  const FsPath parent = Utf8ToPath(parentText);
+  if (!PathExists(parent) || !IsDirectory(parent)) {
+    return MakeError(http_status, 422, "parent_missing",
+                     "parent directory does not exist");
+  }
+  const std::string baseName = TrimWhitespace(request.value("name", std::string()));
+  const bool onlyNumber = request.value("only_number", false);
+  const bool dryRun = request.value("dry_run", false);
+  const int count = request.value("count", 1);
+  const int start = request.value("start", 1);
+  const int step = request.value("step", 1);
+  const int padding = request.value("padding", 1);
+  const std::string mode = request.value("mode", std::string("number"));
+  const std::string format =
+      request.value("format", std::string("yyyyMMddHHmmss"));
+  const std::string separator =
+      request.value("separator", std::string("-"));
+  const std::string position =
+      request.value("position", std::string("prefix"));
+  if (count < 1 || count > 1000) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "count must be between 1 and 1000");
+  }
+  if (start < 0 || start > 999999 || step < 1 || step > 10000 || padding < 0 ||
+      padding > 12 || separator.size() > 16) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "numbering options are out of range");
+  }
+  if (!onlyNumber && baseName.empty()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "name is required unless only_number is set");
+  }
+  if (position != "prefix" && position != "suffix") {
+    return MakeError(http_status, 422, "invalid_request",
+                     "position must be prefix or suffix");
+  }
+  if (mode != "number" && mode != "alpha" && mode != "random" &&
+      mode != "time") {
+    return MakeError(http_status, 422, "invalid_request",
+                     "mode must be number, alpha, random or time");
+  }
+  nlohmann::json names = nlohmann::json::array();
+  nlohmann::json created = nlohmann::json::array();
+  nlohmann::json existing = nlohmann::json::array();
+  std::vector<std::string> generated;
+  generated.reserve(static_cast<std::size_t>(count));
+  for (int index = 0; index < count; ++index) {
+    const int number = start + step * index;
+    std::string token;
+    if (mode == "alpha") {
+      token = AlphaToken(number);
+    } else if (mode == "random") {
+      token = RandomTokenLocal(index, padding > 0 ? padding : 6);
+    } else if (mode == "time") {
+      token = CurrentTimeText(format);
+    } else {
+      token = FormatPaddedNumber(number, padding);
+    }
+    std::string name;
+    if (onlyNumber) {
+      name = token;
+    } else if (position == "suffix") {
+      name = baseName + separator + token;
+    } else {
+      name = token + separator + baseName;
+    }
+    std::string reason;
+    if (!ValidateFileNameUtf8(name, reason)) {
+      return MakeError(http_status, 422, "invalid_target_name", reason);
+    }
+    generated.push_back(name);
+    names.push_back({{"name", name},
+                     {"exists", PathExists(parent / Utf8ToPath(name))}});
+  }
+  if (dryRun) {
+    return MakeOk(nlohmann::json{
+        {"parent", parentText},
+        {"names", std::move(names)},
+    });
+  }
+  for (const std::string& name : generated) {
+    const FsPath target = parent / Utf8ToPath(name);
+    if (PathExists(target)) {
+      existing.push_back(name);
+      continue;
+    }
+    std::error_code error;
+    if (std::filesystem::create_directory(target, error) && !error) {
+      created.push_back(name);
+    } else {
+      return MakeError(http_status, 500, "mkdir_failed",
+                       "could not create folder: " + name);
+    }
+  }
+  return MakeOk(nlohmann::json{
+      {"parent", parentText},
+      {"created", std::move(created)},
+      {"existing", std::move(existing)},
+  });
 }
 
 }  // namespace rh

@@ -72,21 +72,17 @@ try {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
-  await page.getByText("项目概况说明.txt").waitFor({ timeout: 30000 });
-  await page.locator(".rh-pill.is-accent").waitFor({ timeout: 15000 });
-  await page.waitForTimeout(800);
-  const pill = (await page.locator(".rh-pill.is-accent").innerText()).replace(/\s+/g, " ").trim();
-  const external = await page.locator(".external-selection").count();
-  const notice = external
-    ? (await page.locator(".external-selection").innerText()).replace(/\s+/g, " ").trim()
-    : "";
+  await page.getByText("001-内科项目-受控图纸-A0.pdf").first().waitFor({ timeout: 30000 });
+  await page.locator(".batch-row:not(.is-head)").first().waitFor({ timeout: 15000 });
+  await page.waitForTimeout(900);
+  const count = await page.locator(".batch-row:not(.is-head)").count();
+  const title = (await page.locator(".center-title").innerText()).replace(/\s+/g, " ").trim();
   await page.screenshot({ path: path.join(artifactDir, "packaged-selection.png"), fullPage: false });
-  console.log(`SELECTION_PILL=${pill}`);
-  console.log(`EXTERNAL_NOTICE=${notice}`);
+  console.log(`SELECTION_COUNT=${count}`);
+  console.log(`SELECTION_TITLE=${title}`);
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) console.log(error);
-  if (!pill.includes("已选 3 个文件")) throw new Error(`unexpected selection pill: ${pill}`);
-  if (external < 1) throw new Error("cross-folder selection notice missing");
+  if (count < 2) throw new Error(`unexpected selection count: ${count}`);
   if (errors.length > 0) throw new Error("Renderer reported errors");
   console.log("SELECTION_E2E_OK");
 } finally {

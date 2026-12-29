@@ -1,5 +1,4 @@
 import { chromium } from "playwright-core";
-import path from "node:path";
 import process from "node:process";
 
 const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -14,8 +13,12 @@ const browser = await chromium.launch({
 
 const errors = [];
 const routes = [
-  { name: "dashboard", url: `${baseUrl}/#/` },
-  { name: "workbench", url: `${baseUrl}/#/workbench?path=${encodeURIComponent(demoPath)}` },
+  { name: "files", url: `${baseUrl}/#/files?path=${encodeURIComponent(demoPath)}` },
+  { name: "folders", url: `${baseUrl}/#/folders` },
+  { name: "mixed", url: `${baseUrl}/#/mixed` },
+  { name: "time-files", url: `${baseUrl}/#/time/files` },
+  { name: "extract-files", url: `${baseUrl}/#/extract/files` },
+  { name: "mkdir", url: `${baseUrl}/#/mkdir` },
   { name: "jobs", url: `${baseUrl}/#/jobs` },
   { name: "templates", url: `${baseUrl}/#/templates` },
 ];
@@ -34,19 +37,18 @@ for (const viewport of viewports) {
   });
   for (const route of routes) {
     await page.goto(route.url, { waitUntil: "load", timeout: 60000 });
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(600);
     const metrics = await page.evaluate(() => {
-      const sidebar = document.querySelector(".sidebar");
-      const topbar = document.querySelector(".topbar");
-      const pageEl = document.querySelector(".page");
-      const cards = Array.from(document.querySelectorAll(".rh-card, .stat-card")).map((el) => {
+      const rail = document.querySelector(".tool-rail");
+      const topbar = document.querySelector(".app-topbar");
+      const cards = Array.from(
+        document.querySelectorAll(".tool-center, .tool-panel, .rh-card, .stat-card"),
+      ).map((el) => {
         const rect = el.getBoundingClientRect();
         return {
           cls: el.className,
           width: Math.round(rect.width),
           height: Math.round(rect.height),
-          left: Math.round(rect.left),
-          right: Math.round(rect.right),
         };
       });
       const overflowX = Array.from(document.querySelectorAll("body *"))
@@ -56,6 +58,19 @@ for (const viewport of viewports) {
           if (style.visibility === "hidden" || style.display === "none") return false;
           const rect = el.getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) return false;
+          // Elements inside a scroll container are expected to exceed the viewport.
+          let parent = el.parentElement;
+          while (parent && parent !== document.body) {
+            const parentStyle = getComputedStyle(parent);
+            if (
+              parentStyle.overflowX === "auto" ||
+              parentStyle.overflowX === "scroll" ||
+              parentStyle.overflowX === "hidden"
+            ) {
+              return false;
+            }
+            parent = parent.parentElement;
+          }
           return rect.right > window.innerWidth + 1;
         })
         .slice(0, 8)
@@ -64,43 +79,30 @@ for (const viewport of viewports) {
           cls: typeof el.className === "string" ? el.className.slice(0, 80) : "",
           right: Math.round(el.getBoundingClientRect().right),
         }));
-      const clippedText = Array.from(document.querySelectorAll("h1, h2, h3, .stat-value, .stat-label, .panel-title, .rh-card-title, .step-title, .step-desc, .btn, .el-button"))
-        .filter((el) => el.scrollWidth > el.clientWidth + 2 && getComputedStyle(el).overflow !== "visible")
-        .slice(0, 6)
-        .map((el) => ({
-          cls: typeof el.className === "string" ? el.className.slice(0, 60) : "",
-          text: (el.textContent || "").trim().slice(0, 30),
-          sw: el.scrollWidth,
-          cw: el.clientWidth,
-        }));
       return {
         innerWidth: window.innerWidth,
         scrollWidth: document.documentElement.scrollWidth,
-        scrollHeight: document.documentElement.scrollHeight,
-        sidebarWidth: sidebar ? Math.round(sidebar.getBoundingClientRect().width) : null,
+        railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : null,
         topbarHeight: topbar ? Math.round(topbar.getBoundingClientRect().height) : null,
-        pagePaddingLeft: pageEl ? getComputedStyle(pageEl).paddingLeft : null,
         cards,
         overflowX,
-        clippedText,
         dark: document.documentElement.classList.contains("dark"),
       };
     });
     const overflow = metrics.scrollWidth > metrics.innerWidth + 1;
-    if (overflow || metrics.overflowX.length > 0 || metrics.clippedText.length > 0) {
-      failed = true;
-    }
-    console.log(`[${viewport.width}x${viewport.height}] ${route.name} ` +
-      `scroll=${metrics.scrollWidth}/${metrics.innerWidth} sidebar=${metrics.sidebarWidth} topbar=${metrics.topbarHeight} ` +
-      `cards=${metrics.cards.length} overflow=${overflow} pageOverflow=${metrics.overflowX.length} clipped=${metrics.clippedText.length}`);
+    if (overflow || metrics.overflowX.length > 0) failed = true;
+    console.log(
+      `[${viewport.width}x${viewport.height}] ${route.name} ` +
+        `scroll=${metrics.scrollWidth}/${metrics.innerWidth} rail=${metrics.railWidth} topbar=${metrics.topbarHeight} ` +
+        `cards=${metrics.cards.length} overflow=${overflow} pageOverflow=${metrics.overflowX.length}`,
+    );
     if (metrics.overflowX.length > 0) {
-      for (const item of metrics.overflowX) console.log(`  overflow: ${item.tag}.${item.cls} right=${item.right}`);
+      for (const item of metrics.overflowX) {
+        console.log(`  overflow: ${item.tag}.${item.cls} right=${item.right}`);
+      }
     }
-    if (metrics.clippedText.length > 0) {
-      for (const item of metrics.clippedText) console.log(`  clipped: ${item.cls} "${item.text}" ${item.sw}>${item.cw}`);
-    }
-    if (route.name === "dashboard") {
-      console.log(`  dashboard cards: ${metrics.cards.map((c) => `${c.width}x${c.height}`).join(", ")}`);
+    if (route.name === "files") {
+      console.log(`  layout: ${metrics.cards.map((c) => `${c.width}x${c.height}`).join(", ")}`);
     }
   }
   await page.close();

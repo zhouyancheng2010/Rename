@@ -58,7 +58,8 @@ try {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
-  await page.getByText("磁盘空间").waitFor({ timeout: 30000 });
+  await page.locator(".tool-rail").waitFor({ timeout: 30000 });
+  await page.getByText("文件重命名").first().waitFor({ timeout: 30000 });
   const packaged = await app.evaluate(({ app: electronApp }) => ({
     isPackaged: electronApp.isPackaged,
     appPath: electronApp.getAppPath(),

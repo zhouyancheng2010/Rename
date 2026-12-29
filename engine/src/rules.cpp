@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <optional>
@@ -27,6 +28,7 @@ constexpr std::size_t kMaxPatternLength = 1024;
 constexpr std::size_t kMaxTextLength = 512;
 constexpr std::size_t kMaxTemplateLength = 512;
 constexpr std::size_t kMaxDateFormatLength = 64;
+constexpr std::size_t kMaxNameListLength = 4 * 1024 * 1024;
 constexpr int kMaxNumberStart = 999999;
 constexpr int kMaxNumberStep = 10000;
 constexpr int kMaxNumberPadding = 12;
@@ -361,6 +363,132 @@ bool GetModifiedLocalTime(const std::filesystem::path& source, std::tm& out) {
 #endif
 }
 
+std::vector<std::string> SplitLines(const std::string& text) {
+  std::vector<std::string> lines;
+  std::size_t start = 0;
+  for (std::size_t index = 0; index <= text.size(); ++index) {
+    if (index == text.size() || text[index] == '\n') {
+      std::string line = text.substr(start, index - start);
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      lines.push_back(std::move(line));
+      start = index + 1;
+    }
+  }
+  return lines;
+}
+
+std::string TrimSpaces(const std::string& value) {
+  std::size_t begin = 0;
+  std::size_t end = value.size();
+  while (begin < end && IsAsciiSpace(value[begin])) {
+    ++begin;
+  }
+  while (end > begin && IsAsciiSpace(value[end - 1])) {
+    --end;
+  }
+  return value.substr(begin, end - begin);
+}
+
+std::string AlphaNumber(int number) {
+  if (number <= 0) {
+    number = 1;
+  }
+  std::string result;
+  int value = number;
+  while (value > 0) {
+    const int remainder = (value - 1) % 26;
+    result.insert(result.begin(), static_cast<char>('a' + remainder));
+    value = (value - 1) / 26;
+  }
+  return result;
+}
+
+std::string RandomToken(std::size_t item_index, int length) {
+  if (length <= 0) {
+    length = 6;
+  }
+  if (length > 32) {
+    length = 32;
+  }
+  static const char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+  std::uint64_t state =
+      0x9e3779b97f4a7c15ULL ^ (static_cast<std::uint64_t>(item_index) + 1) *
+                                    0xbf58476d1ce4e5b9ULL;
+  std::string token;
+  token.reserve(static_cast<std::size_t>(length));
+  for (int index = 0; index < length; ++index) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    token.push_back(kAlphabet[state % (sizeof(kAlphabet) - 1)]);
+  }
+  return token;
+}
+
+std::string CurrentLocalTimeText(const std::string& format) {
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+#ifdef _MSC_VER
+  if (localtime_s(&local, &now) != 0) {
+    return {};
+  }
+#else
+  if (localtime_r(&now, &local) == nullptr) {
+    return {};
+  }
+#endif
+  return FormatDateTime(local, format.empty() ? "yyyyMMddHHmmss" : format);
+}
+
+std::string MapChinese(const std::string& text, bool toSimplified) {
+#ifdef _WIN32
+  if (text.empty()) {
+    return text;
+  }
+  const DWORD flags =
+      toSimplified ? LCMAP_SIMPLIFIED_CHINESE : LCMAP_TRADITIONAL_CHINESE;
+  const int wideLength =
+      MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                          nullptr, 0);
+  if (wideLength <= 0) {
+    return text;
+  }
+  std::wstring wide(static_cast<std::size_t>(wideLength), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                      wide.data(), wideLength);
+  std::wstring mapped(wide.size() * 2 + 8, L'\0');
+  const int mappedLength = LCMapStringEx(
+      LOCALE_NAME_INVARIANT, flags, wide.data(), wideLength, mapped.data(),
+      static_cast<int>(mapped.size()), nullptr, nullptr, 0);
+  if (mappedLength <= 0) {
+    return text;
+  }
+  const int utf8Length =
+      WideCharToMultiByte(CP_UTF8, 0, mapped.data(), mappedLength, nullptr, 0,
+                          nullptr, nullptr);
+  if (utf8Length <= 0) {
+    return text;
+  }
+  std::string result(static_cast<std::size_t>(utf8Length), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, mapped.data(), mappedLength, result.data(),
+                      utf8Length, nullptr, nullptr);
+  return result;
+#else
+  (void)toSimplified;
+  return text;
+#endif
+}
+
+std::string NormalizeExtension(const std::string& value) {
+  std::string extension = TrimSpaces(value);
+  while (!extension.empty() && extension.front() == '.') {
+    extension.erase(extension.begin());
+  }
+  return extension;
+}
+
 struct TemplateToken {
   bool variable = false;
   std::string literal;
@@ -576,8 +704,77 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
                              field_message);
       }
       if (ok) {
+        ok = ReadEnumField(item, "position", {"prefix", "suffix", "only"},
+                           "prefix", op.position, field_message);
+      }
+      if (ok) {
+        ok = ReadEnumField(item, "mode", {"number", "alpha", "random", "time"},
+                           "number", op.mode, field_message);
+      }
+      if (ok) {
+        op.format = "yyyyMMddHHmmss";
+        ok = ReadStringField(item, "format", op.format, false,
+                             kMaxDateFormatLength, field_message);
+      }
+    } else if (op.type == "name_list") {
+      ok = ReadStringField(item, "text", op.text, true, kMaxNameListLength,
+                           field_message);
+      if (ok) {
+        const std::vector<std::string> lines = SplitLines(op.text);
+        bool any = false;
+        for (const std::string& line : lines) {
+          const std::string trimmed = TrimSpaces(line);
+          if (trimmed.empty()) {
+            continue;
+          }
+          any = true;
+          std::string reason;
+          if (trimmed.size() > 512 ||
+              !ValidateFileNameUtf8(trimmed, reason)) {
+            ok = false;
+            field_message = "invalid imported name: " + trimmed;
+            break;
+          }
+        }
+        if (ok && !any) {
+          ok = false;
+          field_message = "name list must contain at least one name";
+        }
+      }
+    } else if (op.type == "delete_position") {
+      ok = ReadIntField(item, "start", 1, 10000, 1, op.start, field_message);
+      if (ok) {
+        ok = ReadIntField(item, "step", 1, 10000, 1, op.step, field_message);
+      }
+      if (ok) {
         ok = ReadEnumField(item, "position", {"prefix", "suffix"}, "prefix",
                            op.position, field_message);
+      }
+    } else if (op.type == "chinese_convert") {
+      ok = ReadEnumField(item, "mode", {"simplified", "traditional"},
+                         "simplified", op.mode, field_message);
+    } else if (op.type == "extension") {
+      ok = ReadEnumField(item, "mode", {"set", "replace"}, "set", op.mode,
+                         field_message);
+      if (ok) {
+        ok = ReadStringField(item, "text", op.text, true, 32, field_message);
+      }
+      if (ok) {
+        const std::string extension = NormalizeExtension(op.text);
+        if (extension.empty()) {
+          ok = false;
+          field_message = "new extension must not be empty";
+        } else {
+          for (const char character : extension) {
+            if (character == '\\' || character == '/' || character == ':' ||
+                character == '*' || character == '?' || character == '"' ||
+                character == '<' || character == '>' || character == '|') {
+              ok = false;
+              field_message = "new extension contains invalid characters";
+              break;
+            }
+          }
+        }
       }
     } else if (op.type == "date") {
       op.format = kDefaultDateFormat;
@@ -632,8 +829,10 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
     return outcome;
   }
   const std::string oldName = PathToUtf8(filename);
-  std::string stem = PathToUtf8(filename.stem());
-  std::string extension = PathToUtf8(filename.extension());
+  const bool isDirectory = IsDirectory(source);
+  // Folders are renamed as a whole name; they have no "extension" part.
+  std::string stem = isDirectory ? oldName : PathToUtf8(filename.stem());
+  std::string extension = isDirectory ? std::string() : PathToUtf8(filename.extension());
   for (const RuleOp& op : rules.ops) {
     if (op.type == "strip_prefix") {
       const std::string pattern =
@@ -697,11 +896,75 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       stem = TrimAscii(stem, op.mode.empty() ? "both" : op.mode);
     } else if (op.type == "numbering") {
       const int number = op.start + op.step * static_cast<int>(item_index);
-      const std::string digits = FormatNumber(number, op.padding);
-      if (op.position == "suffix") {
-        stem = stem + op.separator + digits;
+      std::string token;
+      if (op.mode == "alpha") {
+        token = AlphaNumber(number);
+      } else if (op.mode == "random") {
+        token = RandomToken(item_index, op.padding > 0 ? op.padding : 6);
+      } else if (op.mode == "time") {
+        token = CurrentLocalTimeText(op.format);
       } else {
-        stem = digits + op.separator + stem;
+        token = FormatNumber(number, op.padding);
+      }
+      if (op.position == "only") {
+        stem = token;
+      } else if (op.position == "suffix") {
+        stem = stem + op.separator + token;
+      } else {
+        stem = token + op.separator + stem;
+      }
+    } else if (op.type == "name_list") {
+      const std::vector<std::string> lines = SplitLines(op.text);
+      std::vector<std::string> names;
+      names.reserve(lines.size());
+      for (const std::string& line : lines) {
+        const std::string trimmed = TrimSpaces(line);
+        if (!trimmed.empty()) {
+          names.push_back(trimmed);
+        }
+      }
+      if (item_index >= names.size()) {
+        outcome.code = "name_list_exhausted";
+        outcome.message = "not enough names in the imported list";
+        return outcome;
+      }
+      const std::string imported = names[item_index];
+      const FsPath importedPath = Utf8ToPath(imported);
+      const std::string importedExtension = PathToUtf8(importedPath.extension());
+      if (!importedExtension.empty()) {
+        stem = PathToUtf8(importedPath.stem());
+        extension = importedExtension;
+      } else {
+        stem = imported;
+      }
+    } else if (op.type == "delete_position") {
+      const std::size_t length = static_cast<std::size_t>(op.step);
+      if (length > 0 && stem.size() > 0) {
+        if (op.position == "suffix") {
+          const std::size_t startFromEnd =
+              static_cast<std::size_t>(op.start);
+          if (stem.size() >= startFromEnd) {
+            const std::size_t end = stem.size() - startFromEnd + 1;
+            const std::size_t begin =
+                end > length ? end - length : 0;
+            stem.erase(begin, end - begin);
+          }
+        } else {
+          const std::size_t begin =
+              static_cast<std::size_t>(op.start) > 0
+                  ? static_cast<std::size_t>(op.start) - 1
+                  : 0;
+          if (begin < stem.size()) {
+            stem.erase(begin, std::min(length, stem.size() - begin));
+          }
+        }
+      }
+    } else if (op.type == "chinese_convert") {
+      stem = MapChinese(stem, op.mode != "traditional");
+    } else if (op.type == "extension") {
+      if (!isDirectory) {
+        const std::string normalized = NormalizeExtension(op.text);
+        extension = normalized.empty() ? std::string() : "." + normalized;
       }
     } else if (op.type == "date") {
       std::tm modified{};

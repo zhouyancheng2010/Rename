@@ -109,6 +109,30 @@ bool MatchesFilters(const std::string& name, const Filters& filters) {
   return true;
 }
 
+std::string NormalizePathKey(const FsPath& path) {
+  std::string key = LowerAscii(PathToUtf8(path.lexically_normal()));
+  while (key.size() > 3 && (key.back() == '\\' || key.back() == '/')) {
+    key.pop_back();
+  }
+  return key;
+}
+
+bool IsInsideDirectory(const FsPath& candidate, const FsPath& parent) {
+  const std::string candidateKey = NormalizePathKey(candidate);
+  const std::string parentKey = NormalizePathKey(parent);
+  if (candidateKey == parentKey) {
+    return true;
+  }
+  if (candidateKey.size() <= parentKey.size()) {
+    return false;
+  }
+  if (candidateKey.compare(0, parentKey.size(), parentKey) != 0) {
+    return false;
+  }
+  const char separator = candidateKey[parentKey.size()];
+  return separator == '\\' || separator == '/';
+}
+
 }  // namespace
 
 const char* PlanStateName(PlanState state) {
@@ -128,9 +152,16 @@ const char* PlanStateName(PlanState state) {
 }
 
 Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
-               const Filters& filters) {
+               const Filters& filters, bool allow_directories,
+               const OutputOptions& output, bool allow_files) {
   Plan plan;
   plan.items.reserve(sources.size());
+  const bool toDirectory = output.mode == "move" || output.mode == "copy";
+  const FsPath outputDir = toDirectory ? Utf8ToPath(output.dir) : FsPath{};
+  const bool outputDirValid =
+      !toDirectory ||
+      (!output.dir.empty() && IsAbsoluteUtf8(output.dir) &&
+       PathExists(outputDir) && IsDirectory(outputDir));
   for (std::size_t index = 0; index < sources.size(); ++index) {
     PlanItem item;
     item.index = index;
@@ -157,17 +188,40 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       plan.items.push_back(std::move(item));
       continue;
     }
-    if (IsDirectory(sourcePath)) {
+    const bool isDirectory = IsDirectory(sourcePath);
+    if (isDirectory && !allow_directories) {
       item.state = PlanState::Error;
       item.code = "unsupported_directory";
       item.message = "directory rename is not supported in M0";
       plan.items.push_back(std::move(item));
       continue;
     }
-    if (!IsRegularFile(sourcePath)) {
+    if (!isDirectory && !IsRegularFile(sourcePath)) {
       item.state = PlanState::Error;
       item.code = "unsupported_source";
       item.message = "source is not a regular file";
+      plan.items.push_back(std::move(item));
+      continue;
+    }
+    if (!allow_files && !isDirectory) {
+      item.state = PlanState::Error;
+      item.code = "unsupported_source";
+      item.message = "source is not a folder";
+      plan.items.push_back(std::move(item));
+      continue;
+    }
+    if (!outputDirValid) {
+      item.state = PlanState::Error;
+      item.code = "output_dir_invalid";
+      item.message = "output directory does not exist";
+      plan.items.push_back(std::move(item));
+      continue;
+    }
+    if (isDirectory && toDirectory &&
+        IsInsideDirectory(outputDir, sourcePath)) {
+      item.state = PlanState::Error;
+      item.code = "output_inside_source";
+      item.message = "output directory cannot be inside the folder itself";
       plan.items.push_back(std::move(item));
       continue;
     }
@@ -201,16 +255,18 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       continue;
     }
     item.new_name = outcome.new_name;
-    if (!outcome.changed) {
+    const FsPath targetParent =
+        toDirectory ? outputDir : sourcePath.parent_path();
+    const FsPath targetPath = targetParent / Utf8ToPath(item.new_name);
+    if (!outcome.changed &&
+        NormalizePathKey(targetPath) == NormalizePathKey(sourcePath)) {
       item.state = PlanState::Unchanged;
       item.target = item.source;
       plan.items.push_back(std::move(item));
       continue;
     }
-    const FsPath targetPath = sourcePath.parent_path() / Utf8ToPath(item.new_name);
     item.target = PathToUtf8(targetPath);
-    if (!PathExists(targetPath.parent_path()) ||
-        !IsDirectory(targetPath.parent_path())) {
+    if (!PathExists(targetParent) || !IsDirectory(targetParent)) {
       item.state = PlanState::Error;
       item.code = "target_parent_missing";
       item.message = "target parent directory does not exist";

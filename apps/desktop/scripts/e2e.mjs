@@ -103,14 +103,14 @@ try {
     }
   });
 
-  await page.getByText("磁盘空间").waitFor({ timeout: 30000 });
+  await page.locator(".tool-rail").waitFor({ timeout: 30000 });
+  await page.getByText("文件重命名").first().waitFor({ timeout: 30000 });
   const dashboardScreenshot = path.join(artifactDir, `electron-dashboard-${mode}.png`);
   await page.screenshot({ path: dashboardScreenshot, fullPage: false });
-  await page.goto(`${targetUrl}/#/workbench?path=${encodeURIComponent(demoPath)}`, {
+  await page.goto(`${targetUrl}/#/files?path=${encodeURIComponent(demoPath)}`, {
     waitUntil: "networkidle",
   });
-  await page.getByText("选择文件").first().waitFor({ timeout: 30000 });
-  await page.getByText("项目概况说明.txt").waitFor({ timeout: 30000 });
+  await page.getByText("001-内科项目-受控图纸-A0.pdf").first().waitFor({ timeout: 30000 });
   const title = await page.title();
   const pageUrl = page.url();
   const isDesktop = await page.evaluate(
@@ -118,14 +118,14 @@ try {
   );
   const defaultDark = (await page.locator("html.dark").count()) > 0;
   const lightSidebar = await page
-    .locator(".sidebar")
-    .evaluate((element) => getComputedStyle(element).backgroundImage);
+    .locator(".tool-rail")
+    .evaluate((element) => getComputedStyle(element).backgroundColor);
 
   await page.locator(".theme-toggle").click();
   await page.locator("html.dark").waitFor({ timeout: 5000 });
   const darkSidebar = await page
-    .locator(".sidebar")
-    .evaluate((element) => getComputedStyle(element).backgroundImage);
+    .locator(".tool-rail")
+    .evaluate((element) => getComputedStyle(element).backgroundColor);
   await page.locator(".theme-toggle").click();
   await page.locator("html.dark").waitFor({ state: "detached", timeout: 5000 });
 

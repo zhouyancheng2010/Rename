@@ -269,8 +269,8 @@ async function openWithSelection(paths) {
   }
   const forwarded = await pushSelectionToHub(paths);
   const target = forwarded
-    ? `${hubUrl}/#/workbench?selection=1&t=${Date.now()}`
-    : `${hubUrl}/#/workbench`;
+    ? `${hubUrl}/#/files?selection=1&t=${Date.now()}`
+    : `${hubUrl}/#/files`;
   await mainWindow.loadURL(target);
   showMainWindow();
   log(`workbench loaded after Explorer selection: ${paths.length} path(s)`);
@@ -518,6 +518,12 @@ async function onReady() {
     ]);
     if (typeof target !== "string" || !allowed.has(path.resolve(target))) {
       return "路径未授权";
+    }
+    return shell.openPath(target);
+  });
+  ipcMain.handle("renamehub:open-folder", async (_event, target) => {
+    if (typeof target !== "string" || !path.isAbsolute(target)) {
+      return "路径无效";
     }
     return shell.openPath(target);
   });

@@ -50,7 +50,16 @@ struct Filters {
   std::vector<std::string> exclude;
 };
 
+// Where the renamed items should end up. "inplace" keeps the existing
+// rename-in-place behaviour; "move" renames and moves into dir; "copy"
+// leaves the source untouched and writes the renamed copy into dir.
+struct OutputOptions {
+  std::string mode = "inplace";
+  std::string dir;
+};
+
 Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
-               const Filters& filters = {});
+               const Filters& filters = {}, bool allow_directories = false,
+               const OutputOptions& output = {}, bool allow_files = true);
 
 }  // namespace rh

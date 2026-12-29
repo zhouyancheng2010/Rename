@@ -1,13 +1,24 @@
 import { chromium } from "playwright-core";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
 const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const baseUrl = (process.argv[2] || "http://127.0.0.1:18420").replace(/\/+$/, "");
-const demoPath = process.argv[3] || "D:\\ProgramData\\RenameHub\\demo";
-const outputDir = process.argv[4] || "artifacts/ui";
+const outputDir = process.argv[3] || "artifacts/ui";
 await mkdir(outputDir, { recursive: true });
+
+const sandbox = await mkdtemp(path.join(os.tmpdir(), "renamehub-ui-rules-"));
+const srcDir = path.join(sandbox, "src");
+const copyDir = path.join(sandbox, "copy");
+const moveDir = path.join(sandbox, "move");
+await mkdir(srcDir, { recursive: true });
+await mkdir(copyDir, { recursive: true });
+await mkdir(moveDir, { recursive: true });
+for (const name of ["001-合同A.txt", "002-合同B.txt", "003-合同C.txt"]) {
+  await writeFile(path.join(srcDir, name), `content ${name}`, "utf8");
+}
 
 const browser = await chromium.launch({
   executablePath: edgePath,
@@ -21,125 +32,166 @@ page.on("console", (message) => {
   if (message.type() === "error") errors.push(`console: ${message.text()}`);
 });
 
-async function backToMethods() {
-  await page.getByRole("button", { name: /上一步：修改改名方式/ }).click();
-  await page.waitForTimeout(400);
-}
-
-async function chooseMethod(label) {
-  if ((await page.locator(".method-option").count()) === 0) {
-    await page.getByRole("button", { name: "更换方式" }).click();
-    await page.waitForTimeout(300);
-  }
-  const option = page.locator(".method-option").filter({ hasText: label }).first();
-  if (!(await option.isVisible().catch(() => false))) {
-    await page.locator(".method-more").click();
-    await page.waitForTimeout(300);
-  }
-  await option.waitFor({ state: "visible", timeout: 10000 });
-  await option.click();
-  await page.waitForTimeout(400);
-}
-
-async function nextToPreview() {
-  await page.getByRole("button", { name: /下一步：预览结果/ }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 30000 });
-  await page.waitForTimeout(300);
-}
-
-async function previewFirst() {
-  return (await page.locator(".preview-table .el-table__row").first().innerText()).replace(/\s+/g, " ");
-}
-
-try {
-  await page.goto(`${baseUrl}/#/workbench?path=${encodeURIComponent(demoPath)}`, {
+async function openFiles(dir) {
+  await page.goto(`${baseUrl}/#/files?path=${encodeURIComponent(dir)}`, {
     waitUntil: "load",
     timeout: 60000,
   });
-  await page.getByText("项目概况说明.txt").waitFor({ timeout: 30000 });
-  await page.getByRole("button", { name: "全选文件" }).click();
-  await page.getByRole("button", { name: /下一步：选择改名方式/ }).click();
+  await page.locator(".batch-row:not(.is-head)").first().waitFor({ timeout: 30000 });
+  await page.waitForTimeout(500);
+}
+
+async function openPreview() {
+  await page.getByRole("button", { name: /开始命名/ }).click();
+  await page.locator(".preview-modal").waitFor({ timeout: 20000 });
   await page.waitForTimeout(400);
+}
 
-  await chooseMethod("去掉开头编号");
-  await nextToPreview();
-  const defaultFirst = await previewFirst();
-  console.log(`DEFAULT_PREVIEW_FIRST=${defaultFirst}`);
-  if (!defaultFirst.includes("内科项目-受控图纸-A0.pdf")) {
-    throw new Error("strip prefix preview did not apply");
-  }
+async function closePreview() {
+  await page.locator(".preview-modal .modal-close").click();
+  await page.locator(".preview-modal").waitFor({ state: "hidden", timeout: 10000 });
+}
 
-  await backToMethods();
-  await chooseMethod("查找替换");
-  const fieldInputs = page.locator(".rule-card .field-row .el-input__inner");
-  await fieldInputs.nth(0).fill("项目");
-  await fieldInputs.nth(1).fill("工程");
-  await nextToPreview();
-  const replaceFirst = await previewFirst();
-  console.log(`REPLACE_PREVIEW_FIRST=${replaceFirst}`);
-  if (!replaceFirst.includes("工程")) {
-    throw new Error("find_replace preview did not apply");
-  }
-  await page.screenshot({
-    path: path.resolve(outputDir, "workbench-find-replace.png"),
-    fullPage: false,
-  });
+async function previewFirstRow() {
+  await openPreview();
+  const row = (await page.locator(".preview-row:not(.is-head)").first().innerText())
+    .replace(/\s+/g, " ")
+    .trim();
+  await closePreview();
+  return row;
+}
 
-  await backToMethods();
-  await chooseMethod("批量编号");
-  await page.locator(".number-grid").first().waitFor({ timeout: 10000 });
-  await nextToPreview();
-  const numberFirst = await previewFirst();
-  console.log(`NUMBER_PREVIEW_FIRST=${numberFirst}`);
-  if (!numberFirst.includes("001-")) {
-    throw new Error("numbering preview did not apply");
-  }
-  await page.screenshot({
-    path: path.resolve(outputDir, "workbench-numbering.png"),
-    fullPage: false,
-  });
-
-  await backToMethods();
-  await chooseMethod("自定义模板");
-  const templateInput = page.locator(".rule-card textarea");
-  await templateInput.waitFor({ timeout: 10000 });
-  await templateInput.fill("{name}-{index:2}{ext}");
-  await nextToPreview();
-  const templateFirst = await previewFirst();
-  console.log(`TEMPLATE_PREVIEW_FIRST=${templateFirst}`);
-  if (!templateFirst.includes("-01.pdf")) {
-    throw new Error("template preview did not apply");
-  }
-
-  await backToMethods();
-  await chooseMethod("加日期");
-  await page.locator(".date-grid").first().waitFor({ timeout: 10000 });
-  await nextToPreview();
-  const dateFirst = await previewFirst();
-  console.log(`DATE_PREVIEW_FIRST=${dateFirst}`);
-  if (!/\d{8}-/.test(dateFirst)) {
-    throw new Error("date preview did not apply");
-  }
-
-  await backToMethods();
-  await chooseMethod("去掉开头编号");
-  await page.locator(".advanced-box summary").click();
+async function chooseTab(label) {
+  await page.locator(".panel-tab").filter({ hasText: label }).click();
   await page.waitForTimeout(300);
-  const filterInputs = page.locator(".advanced-box .filter-row .el-input__inner");
-  await filterInputs.nth(0).fill("*.pdf");
-  await filterInputs.nth(1).fill("~$*");
-  await nextToPreview();
-  const skippedCount = (
-    await page.locator(".preview-tile.is-skipped .tile-value").innerText()
-  ).trim();
-  console.log(`FILTER_SKIPPED=${skippedCount}`);
-  if (skippedCount !== "3") {
-    throw new Error(`filter skipped count expected 3, got ${skippedCount}`);
+}
+
+async function chooseSaveMode(label) {
+  await page.locator(".save-mode-row .el-select").click();
+  await page.waitForTimeout(350);
+  await page.locator(".el-select-dropdown__item").filter({ hasText: label }).click();
+  await page.waitForTimeout(350);
+}
+
+try {
+  await openFiles(srcDir);
+
+  // 自定义 + 编号（覆盖原文件）
+  await page.locator("#customName").fill("报告");
+  await page.locator(".p-check").filter({ hasText: "编号设置" }).locator(".el-checkbox").click();
+  await page.waitForTimeout(400);
+  await page.locator(".panel-section .el-input-number").nth(1).locator("input").fill("3");
+  await page.waitForTimeout(300);
+  const custom = await previewFirstRow();
+  console.log(`CUSTOM_NUMBER=${custom}`);
+  if (!custom.includes("001-报告.txt")) throw new Error("custom + numbering preview did not apply");
+
+  // 插入
+  await chooseTab("插入");
+  await page.locator("#insertText").fill("前缀-");
+  const insert = await previewFirstRow();
+  console.log(`INSERT=${insert}`);
+  if (!insert.includes("前缀-001-合同A.txt")) throw new Error("insert preview did not apply");
+
+  // 替换
+  await chooseTab("替换");
+  await page.locator("#findText").fill("合同");
+  await page.locator("#replaceText").fill("协议");
+  const replace = await previewFirstRow();
+  console.log(`REPLACE=${replace}`);
+  if (!replace.includes("协议")) throw new Error("replace preview did not apply");
+
+  // 替换 + 分隔符对调
+  await page.locator("#findText").fill("");
+  await page.locator("#replaceText").fill("");
+  await page.locator(".p-check").filter({ hasText: "根据分隔符对调内容" }).locator(".el-checkbox").click();
+  await page.waitForTimeout(300);
+  const swap = await previewFirstRow();
+  console.log(`SWAP=${swap}`);
+  if (!swap.includes("合同A-001.txt")) throw new Error("delimiter swap preview did not apply");
+  await page.locator(".p-check").filter({ hasText: "根据分隔符对调内容" }).locator(".el-checkbox").click();
+
+  // 删除（指定内容）
+  await chooseTab("删除");
+  await page.locator("#deleteContent").fill("合同");
+  const removeContent = await previewFirstRow();
+  console.log(`DELETE_CONTENT=${removeContent}`);
+  if (!removeContent.includes("001-A.txt")) throw new Error("delete content preview did not apply");
+
+  // 删除（指定位置）
+  await page.locator('input[type="radio"][value="position"]').click();
+  await page.waitForTimeout(300);
+  const removePosition = await previewFirstRow();
+  console.log(`DELETE_POSITION=${removePosition}`);
+  if (!removePosition.includes("01-合同A.txt")) throw new Error("delete position preview did not apply");
+
+  // 导入名称表
+  await chooseTab("导入");
+  await page.locator("#importNames").fill("甲.pdf\n乙.pdf\n丙.pdf\n丁.pdf");
+  const imported = await previewFirstRow();
+  console.log(`IMPORT=${imported}`);
+  if (!imported.includes("甲.pdf")) throw new Error("import names preview did not apply");
+
+  // 另存至
+  await chooseTab("插入");
+  await page.locator("#insertText").fill("新-");
+  await chooseSaveMode("另存至");
+  await page.locator(".save-dir-row input").fill(copyDir);
+  await openPreview();
+  const copyTitle = await page.locator(".preview-modal h2").innerText();
+  console.log(`COPY_TITLE=${copyTitle}`);
+  await page.screenshot({ path: path.resolve(outputDir, "jz-preview-copy.png") });
+  await page.locator(".preview-modal .modal-foot .el-button--primary").click();
+  await page.waitForTimeout(2000);
+  const copyResult = (await page.locator(".result-banner").innerText()).replace(/\s+/g, " ").trim();
+  console.log(`COPY_RESULT=${copyResult}`);
+  const copied = await readdir(copyDir);
+  const sourceAfterCopy = await readdir(srcDir);
+  console.log(`COPY_FILES=${copied.join(",")}`);
+  if (copied.length !== 3 || sourceAfterCopy.length !== 3) {
+    throw new Error("copy mode did not keep source and write copies");
   }
-  await page.screenshot({
-    path: path.resolve(outputDir, "workbench-date-filter.png"),
-    fullPage: false,
-  });
+  await page.getByRole("button", { name: "撤销本次" }).click();
+  await page.waitForTimeout(400);
+  const copyUndoMsg = (await page.locator(".el-message-box__message").innerText()).replace(/\s+/g, " ").trim();
+  console.log(`COPY_UNDO_MSG=${copyUndoMsg}`);
+  await page.locator(".el-message-box__btns .el-button--primary").click();
+  await page.waitForTimeout(1800);
+  const afterCopyUndo = await readdir(copyDir);
+  if (afterCopyUndo.length !== 0) throw new Error("copy undo did not remove copies");
+  console.log("COPY_UNDO_OK=yes");
+
+  // 移动至
+  await page.reload({ waitUntil: "load" });
+  await page.locator(".batch-row:not(.is-head)").first().waitFor({ timeout: 30000 });
+  await page.waitForTimeout(500);
+  await chooseTab("插入");
+  await page.locator("#insertText").fill("移-");
+  await chooseSaveMode("移动至");
+  await page.locator(".save-dir-row input").fill(moveDir);
+  await openPreview();
+  const moveTitle = await page.locator(".preview-modal h2").innerText();
+  console.log(`MOVE_TITLE=${moveTitle}`);
+  await page.locator(".preview-modal .modal-foot .el-button--primary").click();
+  await page.waitForTimeout(2000);
+  const moved = await readdir(moveDir);
+  const sourceAfterMove = await readdir(srcDir);
+  console.log(`MOVE_FILES=${moved.join(",")}`);
+  if (moved.length !== 3 || sourceAfterMove.length !== 0) {
+    throw new Error("move mode did not move files");
+  }
+  // 撤销移动
+  await page.getByRole("button", { name: "撤销本次" }).click();
+  await page.waitForTimeout(400);
+  await page.locator(".el-message-box__btns .el-button--primary").click();
+  await page.waitForTimeout(2000);
+  const sourceAfterUndo = await readdir(srcDir);
+  const movedAfterUndo = await readdir(moveDir);
+  console.log(`MOVE_UNDO_FILES=${sourceAfterUndo.join(",")}`);
+  if (sourceAfterUndo.length !== 3 || movedAfterUndo.length !== 0) {
+    throw new Error("move undo did not restore files");
+  }
+  console.log("MOVE_UNDO_OK=yes");
 
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) console.log(error);
@@ -147,4 +199,5 @@ try {
   console.log("UI_RULES_PASS=yes");
 } finally {
   await browser.close();
+  await rm(sandbox, { recursive: true, force: true });
 }

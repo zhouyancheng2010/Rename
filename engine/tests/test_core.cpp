@@ -511,3 +511,202 @@ TEST_CASE("local hub applies filters and records skipped items") {
   CHECK(undone["data"]["state"] == "undone");
   CHECK(std::filesystem::exists(pdf));
 }
+
+TEST_CASE("new rule types cover name list, position delete, extension and chinese") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"name_list","text":"甲.pdf\n乙.pdf"}])"), rules,
+      code, message));
+  const NameOutcome first =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\001-a.txt"), rules, 0);
+  REQUIRE(first.ok);
+  CHECK(first.new_name == "甲.pdf");
+  const NameOutcome second =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\002-b.txt"), rules, 1);
+  REQUIRE(second.ok);
+  CHECK(second.new_name == "乙.pdf");
+  const NameOutcome exhausted =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\003-c.txt"), rules, 2);
+  CHECK_FALSE(exhausted.ok);
+  CHECK(exhausted.code == "name_list_exhausted");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"delete_position","start":1,"step":4}])"), rules,
+      code, message));
+  const NameOutcome deleted =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\001-report.pdf"), rules);
+  REQUIRE(deleted.ok);
+  CHECK(deleted.new_name == "report.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"extension","mode":"set","text":"pdf"}])"), rules,
+      code, message));
+  const NameOutcome extension =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\report.txt"), rules);
+  REQUIRE(extension.ok);
+  CHECK(extension.new_name == "report.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"numbering","mode":"alpha","position":"only"}])"),
+      rules, code, message));
+  const NameOutcome alpha =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\report.pdf"), rules, 1);
+  REQUIRE(alpha.ok);
+  CHECK(alpha.new_name == "b.pdf");
+
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"chinese_convert","mode":"simplified"}])"),
+      rules, code, message));
+  const NameOutcome converted =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\001-報告.pdf"), rules);
+  REQUIRE(converted.ok);
+  CHECK(converted.new_name == "001-报告.pdf");
+}
+
+TEST_CASE("mixed batches rename files and folders to the same base name") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"mixed";
+  std::filesystem::create_directories(folder / L"001-报告");
+  const auto file = WriteFile(folder, L"001-报告.pdf");
+  const auto dir = folder / L"001-报告";
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = {PathToUtf8(dir), PathToUtf8(file)};
+  request["kind"] = "mixed";
+  request["rules"] = json::parse(R"([{"type":"strip_prefix"}])");
+
+  int status = 200;
+  const json preview = hub.Preview(request, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(preview["data"]["summary"]["ready"] == 2);
+  CHECK(preview["data"]["items"][0]["new_name"] == "报告");
+  CHECK(preview["data"]["items"][1]["new_name"] == "报告.pdf");
+
+  const json applied = hub.Apply(request, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(applied["data"]["state"] == "succeeded");
+  CHECK(std::filesystem::is_directory(folder / L"报告"));
+  CHECK(std::filesystem::exists(folder / L"报告.pdf"));
+
+  const std::string jobId = applied["data"]["id"].get<std::string>();
+  const json undone = hub.Undo(jobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::is_directory(folder / L"001-报告"));
+  CHECK(std::filesystem::exists(folder / L"001-报告.pdf"));
+}
+
+TEST_CASE("output modes copy and move into another directory and undo") {
+  TempDirectory temp;
+  const std::filesystem::path source = temp.path / L"source";
+  const std::filesystem::path copyTarget = temp.path / L"copies";
+  const std::filesystem::path moveTarget = temp.path / L"moved";
+  std::filesystem::create_directories(source);
+  std::filesystem::create_directories(copyTarget);
+  std::filesystem::create_directories(moveTarget);
+  const auto file = WriteFile(source, L"001-report.txt");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json copyRequest;
+  copyRequest["paths"] = {PathToUtf8(file)};
+  copyRequest["rules"] = json::parse(R"([{"type":"add_prefix","text":"new-"}])");
+  copyRequest["output"] = {
+      {"mode", "copy"}, {"dir", PathToUtf8(copyTarget)}};
+  int status = 200;
+  const json copied = hub.Apply(copyRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(copied["data"]["state"] == "succeeded");
+  CHECK(copied["data"]["output_mode"] == "copy");
+  CHECK(std::filesystem::exists(source / L"001-report.txt"));
+  CHECK(std::filesystem::exists(copyTarget / L"new-001-report.txt"));
+
+  const json copyUndone = hub.Undo(copied["data"]["id"].get<std::string>(),
+                                   status, code, message);
+  REQUIRE(status == 200);
+  CHECK(copyUndone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(source / L"001-report.txt"));
+  CHECK_FALSE(std::filesystem::exists(copyTarget / L"new-001-report.txt"));
+
+  json moveRequest;
+  moveRequest["paths"] = {PathToUtf8(file)};
+  moveRequest["rules"] = json::parse(R"([{"type":"add_prefix","text":"moved-"}])");
+  moveRequest["output"] = {
+      {"mode", "move"}, {"dir", PathToUtf8(moveTarget)}};
+  const json moved = hub.Apply(moveRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(moved["data"]["state"] == "succeeded");
+  CHECK_FALSE(std::filesystem::exists(source / L"001-report.txt"));
+  CHECK(std::filesystem::exists(moveTarget / L"moved-001-report.txt"));
+
+  const json moveUndone = hub.Undo(moved["data"]["id"].get<std::string>(),
+                                   status, code, message);
+  REQUIRE(status == 200);
+  CHECK(moveUndone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(source / L"001-report.txt"));
+  CHECK_FALSE(std::filesystem::exists(moveTarget / L"moved-001-report.txt"));
+}
+
+TEST_CASE("time attributes, extraction and folder creation") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"tools";
+  std::filesystem::create_directories(folder);
+  const auto file = WriteFile(folder, L"report.txt", "hello");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  int status = 200;
+  json timeRequest;
+  timeRequest["paths"] = {PathToUtf8(file)};
+  timeRequest["preview"] = true;
+  const json timePreview = hub.TimeAttributes(timeRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(timePreview["data"]["items"][0]["exists"] == true);
+
+  timeRequest["preview"] = false;
+  timeRequest["set_modified"] = true;
+  timeRequest["modified"] = "2026-01-02T03:04:05";
+  const json timeApplied = hub.TimeAttributes(timeRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(timeApplied["data"]["updated"] == 1);
+
+  json extractRequest;
+  extractRequest["paths"] = {PathToUtf8(file)};
+  extractRequest["include_extension"] = true;
+  extractRequest["include_path"] = true;
+  extractRequest["include_modified"] = true;
+  extractRequest["output_dir"] = PathToUtf8(folder);
+  extractRequest["file_name"] = "清单";
+  const json extracted = hub.Extract(extractRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(extracted["data"]["count"] == 1);
+  CHECK(std::filesystem::exists(folder / L"清单.csv"));
+
+  json mkdirRequest;
+  mkdirRequest["parent"] = PathToUtf8(folder);
+  mkdirRequest["name"] = "项目";
+  mkdirRequest["count"] = 3;
+  mkdirRequest["padding"] = 2;
+  mkdirRequest["start"] = 1;
+  mkdirRequest["step"] = 1;
+  mkdirRequest["separator"] = "-";
+  mkdirRequest["position"] = "prefix";
+  const json made = hub.MakeFolders(mkdirRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(made["data"]["created"].size() == 3);
+  CHECK(std::filesystem::is_directory(folder / L"01-项目"));
+  CHECK(std::filesystem::is_directory(folder / L"03-项目"));
+}

@@ -26,6 +26,8 @@ struct JobRecord {
   std::string created_at;
   std::string state;
   std::string rules_json;
+  std::string output_mode = "inplace";
+  std::string output_dir;
   int item_count = 0;
   std::vector<JobItemRecord> items;
 };

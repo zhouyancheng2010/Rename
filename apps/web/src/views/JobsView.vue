@@ -230,7 +230,7 @@ async function copyText(value: string, label: string) {
 }
 
 function goWorkbench() {
-  void router.push({ name: "workbench" });
+  void router.push({ name: "files" });
 }
 
 onMounted(async () => {

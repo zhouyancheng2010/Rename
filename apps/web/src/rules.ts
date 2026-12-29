@@ -15,7 +15,7 @@ export interface RuleItem {
   step: number;
   padding: number;
   separator: string;
-  position: "prefix" | "suffix";
+  position: "prefix" | "suffix" | "only";
   format: string;
 }
 
@@ -138,6 +138,10 @@ export const RULE_LABELS: Record<RuleType, string> = {
   date: "加日期",
   template: "自定义模板",
   parent_name: "按文件夹名重命名",
+  name_list: "导入名称表",
+  delete_position: "按位置删除",
+  chinese_convert: "简繁体转换",
+  extension: "修改扩展名",
 };
 
 export function ruleTypeLabel(type: RuleType): string {
@@ -274,7 +278,22 @@ export function ruleToApi(rule: RuleItem): ApiRule {
         padding: rule.padding,
         separator: rule.separator,
         position: rule.position,
+        mode: rule.mode || "number",
+        format: rule.format || "yyyyMMddHHmmss",
       };
+    case "name_list":
+      return { type: rule.type, text: rule.text };
+    case "delete_position":
+      return {
+        type: rule.type,
+        start: rule.start,
+        step: rule.step,
+        position: rule.position === "suffix" ? "suffix" : "prefix",
+      };
+    case "chinese_convert":
+      return { type: rule.type, mode: rule.mode || "simplified" };
+    case "extension":
+      return { type: rule.type, mode: rule.mode || "set", text: rule.text };
     case "date":
       return {
         type: rule.type,
@@ -341,6 +360,14 @@ export function validateRule(rule: RuleItem): string | null {
         return "请输入模板内容";
       }
       return validateTemplateText(rule.text);
+    case "name_list":
+      return rule.text.trim() ? null : "请导入或输入名称列表";
+    case "delete_position":
+      if (rule.start < 1) return "起始位置必须大于等于 1";
+      if (rule.step < 1) return "删除字符数必须大于等于 1";
+      return null;
+    case "extension":
+      return rule.text.trim() ? null : "请输入新扩展名";
     default:
       return null;
   }

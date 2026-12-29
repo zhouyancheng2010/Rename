@@ -5,7 +5,7 @@
   const expiresKey = "renamehub.session.expires";
   const rememberKey = "renamehub.remembered-name";
   const apiBase = "/api/v1";
-  const localWorkbenchUrl = "http://127.0.0.1:18420/#/workbench";
+  const localWorkbenchUrl = "http://127.0.0.1:18420/#/files";
   const views = ["overview", "sessions", "audit", "users", "system"];
 
   const viewMeta = {

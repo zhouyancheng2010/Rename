@@ -34,6 +34,11 @@ bool SameIdentity(const FileIdentity& left, const FileIdentity& right);
 
 bool RenameNoReplace(const FsPath& source, const FsPath& target,
                      std::string& code, std::string& message);
+bool CopyPathNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message);
+bool MovePathNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message);
+bool RemovePath(const FsPath& path, std::string& code, std::string& message);
 bool ValidateFileNameUtf8(const std::string& name, std::string& reason);
 std::string GenerateRandomHex(std::size_t bytes);
 std::string UtcNowIso();

@@ -46,45 +46,61 @@ async function checkOverflow(label) {
 }
 
 try {
-  // 1. Dashboard
-  await page.goto(`${baseUrl}/#/`, { waitUntil: "load", timeout: 60000 });
-  await page.getByText("磁盘空间").waitFor({ timeout: 20000 });
-  await page.waitForTimeout(600);
-  await checkOverflow("dashboard");
-  console.log(`DASHBOARD_SCREENSHOT=${await screenshot("dashboard-light.png")}`);
-
-  // 2. Workbench
-  const workbenchUrl = `${baseUrl}/#/workbench?path=${encodeURIComponent(demoPath)}`;
-  await page.goto(workbenchUrl, { waitUntil: "load", timeout: 60000 });
-  await page.getByText("项目概况说明.txt").waitFor({ timeout: 20000 });
+  // 1. File rename workbench (empty state + tabs)
+  await page.goto(`${baseUrl}/#/files`, { waitUntil: "load", timeout: 60000 });
+  await page.locator(".tool-rail").waitFor({ timeout: 20000 });
+  await page.getByText("点击添加 / 拖拽文件到此区域").waitFor({ timeout: 20000 });
   if (await page.locator("html.dark").count()) {
     throw new Error("default theme must be light");
   }
-  const lightSidebar = await page
-    .locator(".sidebar")
-    .evaluate((element) => getComputedStyle(element).backgroundImage);
-  await page.getByRole("button", { name: "全选文件" }).click();
-  await page.getByRole("button", { name: /下一步：选择改名方式/ }).click();
-  await page.locator(".method-option").filter({ hasText: "去掉开头编号" }).first().click();
-  await page.getByRole("button", { name: /下一步：预览结果/ }).click();
-  await page.getByRole("button", { name: /执行 \d+ 项改名/ }).waitFor({ timeout: 20000 });
-  await page.waitForTimeout(300);
-  await checkOverflow("workbench");
-  console.log(`WORKBENCH_SCREENSHOT=${await screenshot("workbench-preview-light.png")}`);
+  await checkOverflow("files-empty");
+  console.log(`FILES_EMPTY_SCREENSHOT=${await screenshot("jz-files-empty.png")}`);
 
+  // 2. Load demo directory files
+  await page.goto(`${baseUrl}/#/files?path=${encodeURIComponent(demoPath)}`, { waitUntil: "load", timeout: 60000 });
+  await page.getByText("001-内科项目-受控图纸-A0.pdf").first().waitFor({ timeout: 20000 });
+  await page.waitForTimeout(500);
+  const rows = await page.locator(".batch-row:not(.is-head)").count();
+  if (rows === 0) throw new Error("demo files were not added to the list");
+  await checkOverflow("files-loaded");
+  console.log(`FILES_ROWS=${rows}`);
+  console.log(`FILES_SCREENSHOT=${await screenshot("jz-files-loaded.png")}`);
+
+  // 3. Preview modal
+  await page.locator(".panel-tab").filter({ hasText: "插入" }).click();
+  await page.locator("#insertText").fill("前缀-");
+  await page.getByRole("button", { name: /开始命名/ }).click();
+  await page.locator(".preview-modal").waitFor({ timeout: 20000 });
+  await page.getByText("预览文件改名").waitFor({ timeout: 10000 });
+  await page.waitForTimeout(400);
+  await checkOverflow("preview-modal");
+  console.log(`PREVIEW_SCREENSHOT=${await screenshot("jz-preview.png")}`);
+  await page.locator(".preview-modal .modal-close").click();
+  await page.locator(".preview-modal").waitFor({ state: "hidden", timeout: 10000 });
+
+  // 4. Dark theme on the workbench
   await page.locator(".theme-toggle").click();
   await page.locator("html.dark").waitFor({ timeout: 5000 });
-  const darkSidebar = await page
-    .locator(".sidebar")
-    .evaluate((element) => getComputedStyle(element).backgroundImage);
-  await page.waitForTimeout(300);
-  console.log(`WORKBENCH_DARK_SCREENSHOT=${await screenshot("workbench-preview-dark.png")}`);
+  await page.waitForTimeout(400);
+  console.log(`DARK_SCREENSHOT=${await screenshot("jz-files-dark.png")}`);
   await page.locator(".theme-toggle").click();
   await page.locator("html.dark").waitFor({ state: "detached", timeout: 5000 });
-  console.log(`LIGHT_SIDEBAR=${lightSidebar}`);
-  console.log(`DARK_SIDEBAR=${darkSidebar}`);
 
-  // 3. Jobs
+  // 5. Other tools
+  for (const [route, shot, waitText] of [
+    ["/folders", "jz-folders.png", "点击添加 / 拖拽文件夹到此区域"],
+    ["/time/files", "jz-time-files.png", "点击添加 / 拖拽文件到此区域"],
+    ["/extract/files", "jz-extract-files.png", "点击添加 / 拖拽文件到此区域"],
+    ["/mkdir", "jz-mkdir.png", "还没有预览"],
+  ]) {
+    await page.goto(`${baseUrl}/#${route}`, { waitUntil: "load", timeout: 60000 });
+    await page.getByText(waitText).first().waitFor({ timeout: 20000 });
+    await page.waitForTimeout(500);
+    await checkOverflow(route);
+    console.log(`${route} SCREENSHOT=${await screenshot(shot)}`);
+  }
+
+  // 6. Jobs and templates
   await page.goto(`${baseUrl}/#/jobs`, { waitUntil: "load", timeout: 60000 });
   await page.getByText("任务列表").waitFor({ timeout: 20000 });
   await page.waitForTimeout(600);
@@ -102,10 +118,9 @@ try {
     await page.locator(".job-drawer").waitFor({ state: "hidden", timeout: 10000 });
   }
 
-  // 4. Templates
   await page.goto(`${baseUrl}/#/templates`, { waitUntil: "load", timeout: 60000 });
-  await page.getByText("规则模板").first().waitFor({ timeout: 20000 });
-  await page.waitForTimeout(400);
+  await page.getByText("使用此模板").first().waitFor({ timeout: 20000 });
+  await page.waitForTimeout(500);
   await checkOverflow("templates");
   console.log(`TEMPLATES_SCREENSHOT=${await screenshot("templates-light.png")}`);
 
@@ -116,6 +131,7 @@ try {
   if (errors.length > 0) {
     throw new Error("Renderer reported errors.");
   }
+  console.log("UI_SMOKE_OK");
 } finally {
   await browser.close();
 }

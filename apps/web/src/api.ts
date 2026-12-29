@@ -63,7 +63,11 @@ export type RuleType =
   | "numbering"
   | "date"
   | "template"
-  | "parent_name";
+  | "parent_name"
+  | "name_list"
+  | "delete_position"
+  | "chinese_convert"
+  | "extension";
 
 export interface ApiRule {
   type: RuleType;
@@ -79,9 +83,11 @@ export interface ApiRule {
   step?: number;
   padding?: number;
   separator?: string;
-  position?: "prefix" | "suffix";
+  position?: "prefix" | "suffix" | "only";
   format?: string;
 }
+
+export type TargetKind = "file" | "directory" | "mixed";
 
 export interface Filters {
   include?: string[];
@@ -129,6 +135,8 @@ export interface Job {
   state: string;
   can_undo: boolean;
   source_dir?: string;
+  output_mode?: "inplace" | "move" | "copy";
+  output_dir?: string;
   rules: ApiRule[];
   items: JobItem[];
   summary: Record<string, number>;
@@ -198,10 +206,46 @@ export function getHomeDirectory(): Promise<{ path: string }> {
   return request<{ path: string }>("/fs/home");
 }
 
-function requestBody(paths: string[], rules: ApiRule[], filters?: Filters) {
-  const body: { paths: string[]; rules: ApiRule[]; filters?: Filters } = { paths, rules };
+export interface PathStat {
+  path: string;
+  name: string;
+  exists: boolean;
+  is_directory: boolean;
+  is_file: boolean;
+}
+
+export function statPath(path: string): Promise<PathStat> {
+  const query = new URLSearchParams({ path });
+  return request<PathStat>(`/fs/stat?${query.toString()}`);
+}
+
+export interface OutputOptions {
+  mode: "inplace" | "move" | "copy";
+  dir?: string;
+}
+
+function requestBody(
+  paths: string[],
+  rules: ApiRule[],
+  filters?: Filters,
+  kind?: TargetKind,
+  output?: OutputOptions,
+) {
+  const body: {
+    paths: string[];
+    rules: ApiRule[];
+    filters?: Filters;
+    kind?: TargetKind;
+    output?: OutputOptions;
+  } = { paths, rules };
   if (filters && ((filters.include?.length ?? 0) > 0 || (filters.exclude?.length ?? 0) > 0)) {
     body.filters = filters;
+  }
+  if (kind) {
+    body.kind = kind;
+  }
+  if (output && output.mode !== "inplace") {
+    body.output = output;
   }
   return JSON.stringify(body);
 }
@@ -210,17 +254,25 @@ export function previewChanges(
   paths: string[],
   rules: ApiRule[],
   filters?: Filters,
+  kind?: TargetKind,
+  output?: OutputOptions,
 ): Promise<PlanResult> {
   return request<PlanResult>("/preview", {
     method: "POST",
-    body: requestBody(paths, rules, filters),
+    body: requestBody(paths, rules, filters, kind, output),
   });
 }
 
-export function applyChanges(paths: string[], rules: ApiRule[], filters?: Filters): Promise<Job> {
+export function applyChanges(
+  paths: string[],
+  rules: ApiRule[],
+  filters?: Filters,
+  kind?: TargetKind,
+  output?: OutputOptions,
+): Promise<Job> {
   return request<Job>("/jobs", {
     method: "POST",
-    body: requestBody(paths, rules, filters),
+    body: requestBody(paths, rules, filters, kind, output),
   });
 }
 
@@ -253,4 +305,106 @@ export function clearSelection(): Promise<{ count: number }> {
     method: "POST",
     body: "{}",
   });
+}
+
+export interface TimeAttributeItem {
+  path: string;
+  name: string;
+  exists: boolean;
+  is_directory?: boolean;
+  created?: string;
+  modified?: string;
+  error?: string;
+}
+
+export interface TimeAttributeRequest {
+  paths: string[];
+  preview?: boolean;
+  set_created?: boolean;
+  set_modified?: boolean;
+  created?: string;
+  modified?: string;
+}
+
+export function timeAttributes(requestBody: TimeAttributeRequest): Promise<
+  | { items: TimeAttributeItem[]; count: number }
+  | { updated: number; failed: { path: string; message: string }[] }
+> {
+  return request("/attributes/time", {
+    method: "POST",
+    body: JSON.stringify(requestBody),
+  });
+}
+
+export interface ExtractRequest {
+  paths: string[];
+  include_extension: boolean;
+  include_path: boolean;
+  include_created: boolean;
+  include_modified: boolean;
+  kind?: "file" | "folder";
+  output_dir: string;
+  file_name: string;
+  format?: string;
+}
+
+export interface ExtractResult {
+  file: string;
+  count: number;
+  columns: string[];
+}
+
+export function extractNames(body: ExtractRequest): Promise<ExtractResult> {
+  return request<ExtractResult>("/extract", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export interface MakeFoldersRequest {
+  parent: string;
+  name: string;
+  count: number;
+  start?: number;
+  step?: number;
+  padding?: number;
+  separator?: string;
+  position?: "prefix" | "suffix";
+  only_number?: boolean;
+  mode?: "number" | "alpha" | "random" | "time";
+  format?: string;
+  dry_run?: boolean;
+}
+
+export interface MakeFoldersResult {
+  parent: string;
+  names?: { name: string; exists: boolean }[];
+  created?: string[];
+  existing?: string[];
+}
+
+export function makeFolders(body: MakeFoldersRequest): Promise<MakeFoldersResult> {
+  return request<MakeFoldersResult>("/fs/mkdir", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+declare global {
+  interface Window {
+    renamehubDesktop?: {
+      isDesktop?: boolean;
+      openPath?: (target: string) => Promise<string>;
+      getPathForFile?: (file: File) => string;
+      openFolder?: (target: string) => Promise<string>;
+    };
+  }
+}
+
+export function getDesktopPath(file: File): string {
+  try {
+    return window.renamehubDesktop?.getPathForFile?.(file) ?? "";
+  } catch {
+    return "";
+  }
 }
