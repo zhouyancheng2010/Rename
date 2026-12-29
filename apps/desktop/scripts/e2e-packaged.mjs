@@ -66,6 +66,11 @@ try {
     userData: electronApp.getPath("userData"),
   }));
   const isDesktop = await page.evaluate(() => window.renamehubDesktop?.isDesktop === true);
+  const pickerBridge = await page.evaluate(
+    () =>
+      typeof window.renamehubDesktop?.pickFiles === "function" &&
+      typeof window.renamehubDesktop?.pickFolders === "function",
+  );
   const screenshot = path.join(artifactDir, "packaged-dashboard.png");
   await page.screenshot({ path: screenshot, fullPage: false });
   console.log(`EXE=${stageExe}`);
@@ -73,12 +78,14 @@ try {
   console.log(`APP_PATH=${packaged.appPath}`);
   console.log(`USER_DATA=${packaged.userData}`);
   console.log(`DESKTOP_BRIDGE=${isDesktop}`);
+  console.log(`NATIVE_PICKER_BRIDGE=${pickerBridge}`);
   console.log(`HUB_${port}=${await health(hubUrl)}`);
   console.log(`SCREENSHOT=${screenshot}`);
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) console.log(error);
   if (!packaged.isPackaged) throw new Error("Packaged app did not report app.isPackaged=true");
   if (!isDesktop) throw new Error("Preload bridge was not exposed");
+  if (!pickerBridge) throw new Error("Native file/folder picker bridge was not exposed");
   if (!(await health(hubUrl))) throw new Error("Bundled Local Hub did not start");
   if (errors.length > 0) throw new Error("Renderer reported errors");
 } finally {

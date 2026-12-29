@@ -397,6 +397,8 @@ declare global {
       openPath?: (target: string) => Promise<string>;
       getPathForFile?: (file: File) => string;
       openFolder?: (target: string) => Promise<string>;
+      pickFiles?: () => Promise<string[]>;
+      pickFolders?: () => Promise<string[]>;
     };
   }
 }

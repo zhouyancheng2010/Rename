@@ -90,10 +90,10 @@ watch(
   <div class="app-shell">
     <header class="app-topbar">
       <div class="app-brand">
-        <img class="app-emblem" src="/assets/pku-emblem.png" alt="北京大学校徽" width="30" height="30" />
+        <img class="app-emblem" src="/assets/pku-emblem.png" alt="RenameHub 标识" width="30" height="30" />
         <div class="app-brand-copy">
           <strong>RenameHub 批量重命名</strong>
-          <span>北京大学 · 文件命名治理平台</span>
+          <span>文件命名治理平台</span>
         </div>
       </div>
       <div class="app-topbar-right">

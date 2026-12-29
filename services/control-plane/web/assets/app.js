@@ -315,7 +315,7 @@
     stopTimers();
     el.consoleView.hidden = true;
     el.loginView.hidden = false;
-    document.title = "RenameHub 控制台 · 北京大学";
+    document.title = "RenameHub 控制台";
     setLoginError(message || "");
     if (el.name.value) {
       el.password.focus();

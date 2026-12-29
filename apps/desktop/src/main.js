@@ -3,6 +3,7 @@
 const {
   app,
   BrowserWindow,
+  dialog,
   Menu,
   Tray,
   ipcMain,
@@ -526,6 +527,31 @@ async function onReady() {
       return "路径无效";
     }
     return shell.openPath(target);
+  });
+  // Native Windows Explorer dialogs for picking files and folders. The
+  // renderer receives absolute paths, which the local Hub needs for planning
+  // and execution.
+  ipcMain.handle("renamehub:pick-files", async () => {
+    const options = {
+      title: "选择要添加的文件",
+      buttonLabel: "添加",
+      properties: ["openFile", "multiSelections", "dontAddToRecent"],
+    };
+    const result = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, options)
+      : await dialog.showOpenDialog(options);
+    return result.canceled ? [] : result.filePaths;
+  });
+  ipcMain.handle("renamehub:pick-folders", async () => {
+    const options = {
+      title: "选择要添加的文件夹",
+      buttonLabel: "添加",
+      properties: ["openDirectory", "multiSelections", "dontAddToRecent"],
+    };
+    const result = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, options)
+      : await dialog.showOpenDialog(options);
+    return result.canceled ? [] : result.filePaths;
   });
 
   try {

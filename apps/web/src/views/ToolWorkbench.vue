@@ -279,6 +279,42 @@ async function openBrowser(
   initialPath?: string,
   dirTarget: "mkdir" | "save" | "extract" = "mkdir",
 ) {
+  // Desktop builds use the real Windows Explorer dialog and receive absolute
+  // paths. Plain browsers cannot read absolute paths, so they fall back to
+  // the in-app browser below.
+  const bridge = window.renamehubDesktop;
+  if (bridge?.pickFiles || bridge?.pickFolders) {
+    try {
+      if (modeValue === "dir-pick") {
+        const picked = (await bridge.pickFolders?.()) ?? [];
+        if (picked.length > 0) {
+          const target = picked[0];
+          if (dirTarget === "save") {
+            rename.saveDir = target;
+          } else if (dirTarget === "extract") {
+            extract.outputDir = target;
+          } else {
+            mkdir.parent = target;
+            await refreshMkdirPreview();
+          }
+        }
+        return;
+      }
+      if (modeValue === "file") {
+        const picked = (await bridge.pickFiles?.()) ?? [];
+        if (picked.length > 0) await addPaths(picked, "file");
+        return;
+      }
+      const picked = (await bridge.pickFolders?.()) ?? [];
+      if (picked.length > 0) {
+        await addPaths(picked, modeValue === "folder-files" ? "folder-files" : "folder");
+      }
+      return;
+    } catch (error) {
+      ElMessage.error(errorText(error));
+      return;
+    }
+  }
   browser.mode = modeValue;
   browser.dirTarget = dirTarget;
   browser.title =
