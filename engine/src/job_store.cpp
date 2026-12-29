@@ -422,8 +422,10 @@ bool JobStore::ListJobs(int limit, std::vector<JobSummary>& jobs,
   sqlite3* db = static_cast<sqlite3*>(db_);
   Statement statement;
   if (!Prepare(db,
-               "SELECT id, created_at, state, item_count FROM jobs "
-               "ORDER BY created_at DESC, id DESC LIMIT ?;",
+               "SELECT j.id, j.created_at, j.state, j.item_count, "
+               "COALESCE((SELECT i.source FROM job_items i "
+               "WHERE i.job_id = j.id ORDER BY i.idx LIMIT 1), '') "
+               "FROM jobs j ORDER BY j.created_at DESC, j.id DESC LIMIT ?;",
                statement, code, message)) {
     return false;
   }
@@ -447,6 +449,7 @@ bool JobStore::ListJobs(int limit, std::vector<JobSummary>& jobs,
     summary.created_at = ColumnText(statement.handle, 1);
     summary.state = ColumnText(statement.handle, 2);
     summary.item_count = sqlite3_column_int(statement.handle, 3);
+    summary.first_source = ColumnText(statement.handle, 4);
     jobs.push_back(std::move(summary));
   }
   return true;

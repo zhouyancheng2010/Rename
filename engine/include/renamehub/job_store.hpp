@@ -35,6 +35,7 @@ struct JobSummary {
   std::string created_at;
   std::string state;
   int item_count = 0;
+  std::string first_source;
 };
 
 class JobStore {

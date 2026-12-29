@@ -128,6 +128,7 @@ export interface Job {
   created_at: string;
   state: string;
   can_undo: boolean;
+  source_dir?: string;
   rules: ApiRule[];
   items: JobItem[];
   summary: Record<string, number>;
@@ -138,6 +139,7 @@ export interface JobSummary {
   created_at: string;
   state: string;
   item_count: number;
+  source_dir?: string;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -190,6 +192,10 @@ export function listDirectory(path: string, offset = 0, limit = 200): Promise<Di
     limit: String(limit),
   });
   return request<DirectoryPage>(`/fs/list?${query.toString()}`);
+}
+
+export function getHomeDirectory(): Promise<{ path: string }> {
+  return request<{ path: string }>("/fs/home");
 }
 
 function requestBody(paths: string[], rules: ApiRule[], filters?: Filters) {

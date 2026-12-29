@@ -26,6 +26,8 @@ type fakeSession struct {
 	expiresAt time.Time
 	createdAt time.Time
 	lastSeen  time.Time
+	ip        string
+	userAgent string
 }
 
 func (s *fakeStore) Ping(context.Context) error {
@@ -40,10 +42,46 @@ func (s *fakeStore) FindUserByName(_ context.Context, name string) (store.User, 
 	return user, nil
 }
 
-func (s *fakeStore) CreateSession(_ context.Context, userID, tokenHash string, expiresAt time.Time) error {
+func (s *fakeStore) CreateSession(_ context.Context, userID, tokenHash string, expiresAt time.Time, ip, userAgent string) error {
 	now := time.Now()
-	s.sessions[tokenHash] = fakeSession{userID: userID, expiresAt: expiresAt, createdAt: now, lastSeen: now}
+	s.sessions[tokenHash] = fakeSession{userID: userID, expiresAt: expiresAt, createdAt: now, lastSeen: now, ip: ip, userAgent: userAgent}
 	return nil
+}
+
+func (s *fakeStore) FindUserByID(_ context.Context, userID string) (store.User, error) {
+	for _, user := range s.users {
+		if user.ID == userID {
+			return user, nil
+		}
+	}
+	return store.User{}, store.ErrUserNotFound
+}
+
+func (s *fakeStore) CreateUser(_ context.Context, name, displayName, role, passwordHash string) (store.User, error) {
+	if _, exists := s.users[name]; exists {
+		return store.User{}, errors.New("user exists")
+	}
+	user := store.User{
+		ID:           "user-" + name,
+		Name:         name,
+		DisplayName:  displayName,
+		Role:         role,
+		PasswordHash: passwordHash,
+		CreatedAt:    time.Now(),
+	}
+	s.users[name] = user
+	return user, nil
+}
+
+func (s *fakeStore) UpdateUserPassword(_ context.Context, userID, passwordHash string) error {
+	for name, user := range s.users {
+		if user.ID == userID {
+			user.PasswordHash = passwordHash
+			s.users[name] = user
+			return nil
+		}
+	}
+	return store.ErrUserNotFound
 }
 
 func (s *fakeStore) FindSessionUser(_ context.Context, tokenHash string) (store.User, error) {
@@ -92,6 +130,8 @@ func (s *fakeStore) ListSessions(context.Context) ([]store.SessionInfo, error) {
 			CreatedAt: session.createdAt,
 			ExpiresAt: session.expiresAt,
 			LastSeenAt: session.lastSeen,
+			IP:        session.ip,
+			UserAgent: session.userAgent,
 		}
 		for _, user := range s.users {
 			if user.ID == session.userID {
@@ -334,5 +374,72 @@ func TestConsoleListsUsersSessionsAndAudit(t *testing.T) {
 	response = performRequest(server, http.MethodGet, "/api/v1/sessions", "", "")
 	if response.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", response.Code)
+	}
+}
+
+func TestAdminCanCreateUserAndResetPassword(t *testing.T) {
+	server, _ := newTestServer(t)
+	login := performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"admin","pass":"test-password"}`, "")
+	token := decodeResponse(t, login)["data"].(map[string]any)["token"].(string)
+
+	response := performRequest(server, http.MethodPost, "/api/v1/users",
+		`{"name":"ops","display_name":"运维账号","role":"admin","password":"ops-password-1"}`, token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("create user status: %d; body=%s", response.Code, response.Body.String())
+	}
+	created := decodeResponse(t, response)["data"].(map[string]any)
+	if created["name"] != "ops" || created["display_name"] != "运维账号" {
+		t.Fatalf("unexpected created user: %v", created)
+	}
+
+	response = performRequest(server, http.MethodPost, "/api/v1/users",
+		`{"name":"ops","password":"another-password"}`, token)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate user, got %d", response.Code)
+	}
+	response = performRequest(server, http.MethodPost, "/api/v1/users",
+		`{"name":"bad name!","password":"another-password"}`, token)
+	if response.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for invalid name, got %d", response.Code)
+	}
+	response = performRequest(server, http.MethodPost, "/api/v1/users",
+		`{"name":"shortpw","password":"123"}`, token)
+	if response.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for weak password, got %d", response.Code)
+	}
+
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"ops","pass":"ops-password-1"}`, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("new user could not log in: %d", response.Code)
+	}
+
+	response = performRequest(server, http.MethodGet, "/api/v1/users", "", token)
+	users := decodeResponse(t, response)["data"].(map[string]any)["users"].([]any)
+	var opsID string
+	for _, item := range users {
+		entry := item.(map[string]any)
+		if entry["name"] == "ops" {
+			opsID = entry["id"].(string)
+		}
+	}
+	if opsID == "" {
+		t.Fatal("created user missing from list")
+	}
+	response = performRequest(server, http.MethodPost, "/api/v1/users/"+opsID+"/password",
+		`{"password":"reset-password-2"}`, token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("reset password status: %d; body=%s", response.Code, response.Body.String())
+	}
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"ops","pass":"ops-password-1"}`, "")
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("old password should be rejected, got %d", response.Code)
+	}
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"ops","pass":"reset-password-2"}`, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("new password should work, got %d", response.Code)
 	}
 }

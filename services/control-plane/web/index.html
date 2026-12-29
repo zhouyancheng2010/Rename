@@ -19,8 +19,8 @@
           <div class="brand brand-on-photo">
             <img class="brand-emblem" src="/assets/pku-emblem-white.png" alt="北京大学校徽" width="40" height="40" />
             <div class="brand-copy">
-              <strong>北京大学</strong>
-              <span>文件命名治理平台</span>
+              <strong>RenameHub</strong>
+              <span>北京大学 · 文件命名治理平台</span>
             </div>
           </div>
           <div class="login-top-right">
@@ -28,7 +28,6 @@
               <span class="health-dot"></span>
               <span id="loginHealthText">正在连接</span>
             </span>
-            <span class="build-chip" id="loginBuild">—</span>
           </div>
         </header>
 
@@ -36,7 +35,7 @@
           <div class="login-card">
             <img class="login-emblem" src="/assets/pku-emblem-red.png" alt="北京大学校徽" width="56" height="56" />
             <h1>登录控制台</h1>
-            <p class="login-sub">RenameHub 文件命名治理平台</p>
+            <p class="login-sub">北京大学文件命名治理平台</p>
 
             <div class="alert" id="loginError" role="alert" hidden>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -103,7 +102,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <path d="M12 3 4.5 6v5.2c0 4.4 3.1 8.5 7.5 9.8 4.4-1.3 7.5-5.4 7.5-9.8V6L12 3Z" />
               </svg>
-              仅限授权人员使用
+              仅限 RenameHub 管理员使用
             </p>
           </div>
         </div>
@@ -120,13 +119,13 @@
           <div class="brand brand-in-sidebar">
             <img class="brand-emblem" src="/assets/pku-emblem-red.png" alt="北京大学校徽" width="36" height="36" />
             <div class="brand-copy">
-              <strong>北京大学</strong>
-              <span>文件命名治理平台</span>
+              <strong>RenameHub</strong>
+              <span>北京大学 · 文件命名治理平台</span>
             </div>
           </div>
 
           <nav class="cp-nav" aria-label="控制台导航">
-            <button type="button" class="cp-nav-item" data-view="overview" title="概览">
+            <a class="cp-nav-item" href="#/overview" data-view="overview" title="概览">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <rect x="4" y="4" width="7" height="7" rx="1.5" />
                 <rect x="13" y="4" width="7" height="7" rx="1.5" />
@@ -134,37 +133,37 @@
                 <rect x="13" y="13" width="7" height="7" rx="1.5" />
               </svg>
               <span>概览</span>
-            </button>
-            <button type="button" class="cp-nav-item" data-view="sessions" title="会话管理">
+            </a>
+            <a class="cp-nav-item" href="#/sessions" data-view="sessions" title="会话管理">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <circle cx="9" cy="8" r="3.2" />
                 <path d="M3.5 19c.7-2.8 3-4.5 5.5-4.5s4.8 1.7 5.5 4.5" />
                 <path d="M16 7.5a3 3 0 0 1 0 5.8M17.5 14.7c1.7.5 2.9 1.9 3.4 3.8" />
               </svg>
-              <span>会话管理</span>
+              <span>会话</span>
               <span class="nav-count" id="navSessionCount" hidden>0</span>
-            </button>
-            <button type="button" class="cp-nav-item" data-view="audit" title="审计日志">
+            </a>
+            <a class="cp-nav-item" href="#/audit" data-view="audit" title="审计日志">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <path d="M6 4h9l4 4v12H6z" />
                 <path d="M15 4v4h4M9 12h7M9 15.5h7M9 8.5h2" />
               </svg>
-              <span>审计日志</span>
-            </button>
-            <button type="button" class="cp-nav-item" data-view="users" title="用户">
+              <span>审计</span>
+            </a>
+            <a class="cp-nav-item" href="#/users" data-view="users" title="用户">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <circle cx="12" cy="8" r="3.4" />
                 <path d="M5 19.5c.8-3.1 3.5-5 7-5s6.2 1.9 7 5" />
               </svg>
               <span>用户</span>
-            </button>
-            <button type="button" class="cp-nav-item" data-view="system" title="系统信息">
+            </a>
+            <a class="cp-nav-item" href="#/system" data-view="system" title="系统信息">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <circle cx="12" cy="12" r="3.2" />
                 <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
               </svg>
-              <span>系统信息</span>
-            </button>
+              <span>系统</span>
+            </a>
           </nav>
 
           <div class="cp-sidebar-spacer"></div>
@@ -188,14 +187,13 @@
           <header class="cp-header">
             <div class="cp-header-title">
               <h1 id="pageTitle">概览</h1>
-              <p id="pageSubtitle">控制面运行状态与最近活动</p>
+              <p id="pageSubtitle">控制台运行状态与最近活动</p>
             </div>
             <div class="cp-header-right">
               <span class="health-pill" id="consoleHealth" data-state="checking">
                 <span class="health-dot"></span>
                 <span id="consoleHealthText">正在连接</span>
               </span>
-              <span class="build-chip" id="consoleBuild">—</span>
               <a class="btn btn-primary btn-sm" id="openWorkbench" href="http://127.0.0.1:18420/#/workbench" target="_blank" rel="noopener">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M5 12h13M13 6l6 6-6 6" />
@@ -206,11 +204,20 @@
           </header>
 
           <main class="cp-page">
+            <div class="page-error" id="pageError" role="alert" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7.5v5.5M12 16.4v.2" />
+              </svg>
+              <span id="pageErrorText"></span>
+              <button type="button" class="btn btn-sm" id="pageErrorRetry">重试</button>
+            </div>
+
             <!-- Overview -->
             <section class="cp-view" id="view-overview">
               <div class="kpi-grid">
                 <article class="kpi">
-                  <span class="kpi-label">控制面状态</span>
+                  <span class="kpi-label">服务状态</span>
                   <div class="kpi-value"><span class="status-dot" id="kpiHealthDot"></span><span id="kpiHealth">在线</span></div>
                   <span class="kpi-sub" id="kpiUptime">—</span>
                 </article>
@@ -234,7 +241,7 @@
               <div class="grid-2">
                 <section class="card">
                   <div class="card-head">
-                    <h2>最近登录</h2>
+                    <h2>最近活动</h2>
                     <button type="button" class="link-btn" data-goto="audit">查看全部</button>
                   </div>
                   <div class="table-wrap">
@@ -251,9 +258,9 @@
                   </div>
                   <dl class="kv">
                     <div><dt>产品版本</dt><dd id="infoVersion">—</dd></div>
-                    <div><dt>构建号</dt><dd class="mono" id="infoBuild">—</dd></div>
                     <div><dt>运行时长</dt><dd id="infoUptime">—</dd></div>
                     <div><dt>当前会话到期</dt><dd id="infoExpires">—</dd></div>
+                    <div><dt>会话有效期</dt><dd id="infoTtl">—</dd></div>
                   </dl>
                 </section>
               </div>
@@ -279,7 +286,18 @@
               <section class="card">
                 <div class="table-wrap">
                   <table class="table">
-                    <thead><tr><th>用户</th><th>角色</th><th>登录时间</th><th>最后活动</th><th>到期时间</th><th>状态</th><th class="col-action">操作</th></tr></thead>
+                    <thead>
+                      <tr>
+                        <th>用户</th>
+                        <th class="col-role">角色</th>
+                        <th class="col-login">登录时间</th>
+                        <th class="col-last">最后活动</th>
+                        <th class="col-expires">到期时间</th>
+                        <th class="col-source">来源</th>
+                        <th>状态</th>
+                        <th class="col-action">操作</th>
+                      </tr>
+                    </thead>
                     <tbody id="sessionsBody"></tbody>
                   </table>
                 </div>
@@ -289,11 +307,26 @@
             <!-- Audit -->
             <section class="cp-view" id="view-audit" hidden>
               <div class="view-toolbar">
-                <span class="toolbar-note" id="auditSummary">—</span>
-                <button type="button" class="btn btn-sm" id="refreshAudit">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
-                  刷新
-                </button>
+                <div class="toolbar-left">
+                  <input id="auditSearch" class="text-input" type="search" placeholder="搜索账号、事件或 IP" aria-label="搜索审计日志" />
+                  <select id="auditEventFilter" class="select-input" aria-label="按事件筛选">
+                    <option value="">全部事件</option>
+                    <option value="login_success">登录成功</option>
+                    <option value="login_failed">登录失败</option>
+                    <option value="logout">退出登录</option>
+                    <option value="session_revoked">终止会话</option>
+                    <option value="user_created">创建账号</option>
+                    <option value="password_reset">重置口令</option>
+                  </select>
+                </div>
+                <div class="toolbar-right">
+                  <span class="toolbar-note" id="auditSummary">—</span>
+                  <button type="button" class="btn btn-sm" id="auditExport">导出 CSV</button>
+                  <button type="button" class="btn btn-sm" id="refreshAudit">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+                    刷新
+                  </button>
+                </div>
               </div>
               <section class="card">
                 <div class="table-wrap">
@@ -309,11 +342,18 @@
             <section class="cp-view" id="view-users" hidden>
               <div class="view-toolbar">
                 <span class="toolbar-note" id="usersSummary">—</span>
+                <div class="toolbar-right">
+                  <button type="button" class="btn btn-sm" id="refreshUsers">刷新</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="createUser">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                    新建账号
+                  </button>
+                </div>
               </div>
               <section class="card">
                 <div class="table-wrap">
                   <table class="table">
-                    <thead><tr><th>账号</th><th>显示名称</th><th>角色</th><th>创建时间</th><th>活跃会话</th></tr></thead>
+                    <thead><tr><th>账号</th><th>显示名称</th><th>角色</th><th class="col-login">创建时间</th><th>活跃会话</th><th class="col-action">操作</th></tr></thead>
                     <tbody id="usersBody"></tbody>
                   </table>
                 </div>
@@ -326,7 +366,7 @@
                 <section class="card">
                   <div class="card-head"><h2>运行信息</h2></div>
                   <dl class="kv">
-                    <div><dt>产品</dt><dd>RenameHub 控制面</dd></div>
+                    <div><dt>产品</dt><dd>RenameHub 控制台</dd></div>
                     <div><dt>版本</dt><dd id="sysVersion">—</dd></div>
                     <div><dt>构建号</dt><dd class="mono" id="sysBuild">—</dd></div>
                     <div><dt>运行时长</dt><dd id="sysUptime">—</dd></div>
@@ -337,14 +377,40 @@
                 <section class="card">
                   <div class="card-head"><h2>说明</h2></div>
                   <ul class="note-list">
-                    <li>控制面提供管理员登录、会话管理、登录审计与运行状态查看。</li>
-                    <li>文件重命名由 Windows 电脑上的 RenameHub 本机 Hub 执行，文件内容不出本机。</li>
-                    <li>生产环境建议通过反向代理启用 HTTPS，并限制管理端口的访问来源。</li>
+                    <li>控制台提供管理员登录、会话管理、登录审计与运行状态查看。</li>
+                    <li>文件重命名由 Windows 电脑上的 RenameHub 本机工作台执行，文件内容不出本机。</li>
+                    <li>管理员的关键操作会记录在审计日志中，便于追溯。</li>
                   </ul>
                 </section>
               </div>
             </section>
           </main>
+        </div>
+      </div>
+
+      <!-- Modal -->
+      <div class="modal-backdrop" id="modal" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+          <div class="modal-head">
+            <h2 id="modalTitle">—</h2>
+            <button type="button" class="icon-btn" id="modalClose" aria-label="关闭" title="关闭">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M6 6l12 12M18 6 6 18" />
+              </svg>
+            </button>
+          </div>
+          <div class="modal-body" id="modalBody"></div>
+          <div class="modal-error alert" id="modalError" role="alert" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 7.5v5.5M12 16.4v.2" />
+            </svg>
+            <span id="modalErrorText"></span>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" id="modalCancel">取消</button>
+            <button type="button" class="btn btn-primary" id="modalConfirm">确定</button>
+          </div>
         </div>
       </div>
     </div>

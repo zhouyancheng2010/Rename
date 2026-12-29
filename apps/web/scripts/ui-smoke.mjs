@@ -56,7 +56,6 @@ try {
   // 2. Workbench
   const workbenchUrl = `${baseUrl}/#/workbench?path=${encodeURIComponent(demoPath)}`;
   await page.goto(workbenchUrl, { waitUntil: "load", timeout: 60000 });
-  await page.getByText("选择文件").first().waitFor({ timeout: 20000 });
   await page.getByText("项目概况说明.txt").waitFor({ timeout: 20000 });
   if (await page.locator("html.dark").count()) {
     throw new Error("default theme must be light");

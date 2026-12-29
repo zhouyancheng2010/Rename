@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-const props = defineProps<{
-  oldName: string;
-  newName: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    oldName: string;
+    newName: string;
+    variant?: "new" | "old";
+  }>(),
+  { variant: "new" },
+);
 
 interface Segment {
   text: string;
@@ -61,15 +65,22 @@ function diffChars(before: string, after: string): Op[] {
   return ops;
 }
 
+// "new" renders only the new name (added characters highlighted); "old" renders
+// only the old name (removed characters struck through). Each column therefore
+// contains exactly the filename it claims to show.
 const segments = computed<Segment[]>(() => {
   const before = props.oldName ?? "";
   const after = props.newName ?? "";
   if (!after || before === after) {
-    return [{ text: before || after, kind: "same" }];
+    return [{ text: props.variant === "old" ? before || after : after || before, kind: "same" }];
   }
   const ops = diffChars(before, after);
+  const skip = props.variant === "old" ? "added" : "removed";
   const result: Segment[] = [];
   for (const op of ops) {
+    if (op.kind === skip) {
+      continue;
+    }
     const last = result[result.length - 1];
     if (last && last.kind === op.kind) {
       last.text += op.char;
@@ -77,7 +88,7 @@ const segments = computed<Segment[]>(() => {
       result.push({ text: op.char, kind: op.kind });
     }
   }
-  return result;
+  return result.length > 0 ? result : [{ text: props.variant === "old" ? before : after, kind: "same" }];
 });
 </script>
 

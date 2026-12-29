@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useRouter } from "vue-router";
+import { ElMessageBox } from "element-plus";
 import {
   ArrowRight,
   CircleCheck,
@@ -16,7 +17,29 @@ import { RULE_PRESETS, type RulePreset } from "../presets";
 
 const router = useRouter();
 
-function usePreset(preset: RulePreset) {
+function hasWorkbenchDraft(): boolean {
+  try {
+    const raw = sessionStorage.getItem("renamehub.workbench.draft");
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { rules?: unknown[] };
+    return Array.isArray(parsed.rules) && parsed.rules.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function usePreset(preset: RulePreset) {
+  if (hasWorkbenchDraft()) {
+    try {
+      await ElMessageBox.confirm(
+        `工作台当前有未完成的规则配置，套用模板“${preset.name}”会替换它们，是否继续？`,
+        "套用模板",
+        { confirmButtonText: "套用模板", cancelButtonText: "取消", type: "warning" },
+      );
+    } catch {
+      return;
+    }
+  }
   void router.push({ name: "workbench", query: { preset: preset.id } });
 }
 
@@ -27,11 +50,8 @@ function openBlank() {
 
 <template>
   <div class="templates-page">
-    <div class="page-head">
-      <div>
-        <h2>场景模板</h2>
-        <p>套用后进入工作台，由你确认文件与预览结果</p>
-      </div>
+    <div class="templates-toolbar">
+      <span class="templates-toolbar-note">套用后进入工作台，由你确认文件与预览结果</span>
       <div class="page-head-actions">
         <el-button :icon="MagicStick" @click="openBlank">打开空白工作台</el-button>
       </div>
@@ -67,6 +87,8 @@ function openBlank() {
             <span class="example-label">改名示例</span>
             <span class="example-file">
               <el-icon><Document /></el-icon>
+              <NameDiff :old-name="preset.example.before" :new-name="preset.example.after" variant="old" />
+              <span class="example-arrow">→</span>
               <NameDiff :old-name="preset.example.before" :new-name="preset.example.after" />
             </span>
           </div>
@@ -127,6 +149,18 @@ function openBlank() {
   gap: 14px;
 }
 
+.templates-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.templates-toolbar-note {
+  color: var(--rh-muted);
+  font-size: 12.5px;
+}
+
 .notice-card {
   display: flex;
   align-items: flex-start;
@@ -166,8 +200,8 @@ function openBlank() {
 
 .template-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 14px;
 }
 
 .template-card {
@@ -241,13 +275,13 @@ function openBlank() {
 .template-icon {
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  color: var(--template-ink);
-  font-size: 19px;
-  background: var(--template-soft);
-  border: 1px solid var(--template-border);
-  border-radius: 11px;
+  width: 34px;
+  height: 34px;
+  color: var(--rh-muted);
+  font-size: 17px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border);
+  border-radius: 8px;
 }
 
 .template-scene {
@@ -319,7 +353,8 @@ function openBlank() {
 
 .example-file {
   display: flex;
-  align-items: flex-start;
+  align-items: baseline;
+  flex-wrap: wrap;
   gap: 7px;
   color: var(--rh-muted);
   font-size: 12px;
@@ -329,7 +364,12 @@ function openBlank() {
 .example-file .el-icon {
   margin-top: 2px;
   flex-shrink: 0;
-  color: var(--template-ink);
+  color: var(--rh-muted);
+}
+
+.example-arrow {
+  color: var(--rh-faint);
+  font-size: 12px;
 }
 
 .template-rules {

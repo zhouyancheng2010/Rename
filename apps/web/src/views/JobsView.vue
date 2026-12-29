@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import {
   ArrowRight,
   CircleCheck,
@@ -16,7 +16,15 @@ import {
 import { getJob, listJobs, undoJob, type Job, type JobSummary } from "../api";
 import NameDiff from "../components/NameDiff.vue";
 import RuleSummary from "../components/RuleSummary.vue";
-import { errorText, formatDate, shortenId, stateLabel, stateType } from "../utils";
+import {
+  describeCode,
+  errorText,
+  formatDate,
+  getParentPath,
+  shortenId,
+  stateLabel,
+  stateType,
+} from "../utils";
 
 type FilterKey = "all" | "success" | "partial" | "failed" | "undone";
 
@@ -55,6 +63,29 @@ const counts = computed(() => {
   return result;
 });
 
+const detailStats = computed(() => {
+  const job = detail.value;
+  if (!job) return [];
+  const summary = job.summary || {};
+  const entries = [
+    { key: "done", label: "成功改名", value: summary.done ?? 0 },
+    { key: "unchanged", label: "未变化", value: summary.unchanged ?? 0 },
+    { key: "failed", label: "失败", value: summary.failed ?? 0 },
+    { key: "undone", label: "已撤销", value: summary.undone ?? 0 },
+    { key: "undo_failed", label: "撤销失败", value: summary.undo_failed ?? 0 },
+    { key: "skipped", label: "已过滤", value: summary.skipped ?? 0 },
+  ].filter((entry) => entry.value > 0);
+  return entries.length > 0 ? entries : [{ key: "total", label: "文件总数", value: job.items.length }];
+});
+
+const detailSourceDir = computed(() => {
+  const job = detail.value;
+  if (!job) return "";
+  if (job.source_dir) return job.source_dir;
+  const first = job.items?.[0]?.source || "";
+  return first ? getParentPath(first) || "" : "";
+});
+
 const filteredJobs = computed(() => {
   const term = keyword.value.trim().toLowerCase();
   return jobs.value.filter((job) => {
@@ -64,7 +95,10 @@ const filteredJobs = computed(() => {
       return false;
     }
     if (filter.value === "failed" && job.state !== "failed") return false;
-    if (term && !job.id.toLowerCase().includes(term)) return false;
+    if (term) {
+      const haystack = `${job.id} ${job.source_dir || ""}`.toLowerCase();
+      if (!haystack.includes(term)) return false;
+    }
     return true;
   });
 });
@@ -160,6 +194,15 @@ async function undoCurrent() {
   if (!detail.value || !detail.value.can_undo) {
     return;
   }
+  try {
+    await ElMessageBox.confirm(
+      `将把该任务的 ${detail.value.items.filter((item) => item.status === "done").length} 个文件恢复为原名；若原路径已被占用则无法恢复。是否继续？`,
+      "确认撤销",
+      { confirmButtonText: "撤销改名", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
   undoing.value = true;
   try {
     const job = await undoJob(detail.value.id);
@@ -174,6 +217,15 @@ async function undoCurrent() {
     ElMessage.error(errorText(error));
   } finally {
     undoing.value = false;
+  }
+}
+
+async function copyText(value: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    ElMessage.success(`${label}已复制`);
+  } catch {
+    ElMessage.warning("复制失败，请手动选择文本复制");
   }
 }
 
@@ -195,11 +247,11 @@ onMounted(async () => {
     <div class="stat-grid">
       <div class="stat-card is-blue">
         <div class="stat-top">
-          <span class="stat-label">任务总数</span>
+          <span class="stat-label">任务记录</span>
           <span class="stat-icon"><el-icon><Tickets /></el-icon></span>
         </div>
         <div class="stat-value">{{ counts.total }}<small>条</small></div>
-        <div class="stat-foot">最近 100 条本机执行记录</div>
+        <div class="stat-foot">本机最近执行记录</div>
       </div>
       <div class="stat-card is-green">
         <div class="stat-top">
@@ -241,7 +293,7 @@ onMounted(async () => {
           <el-input
             v-model="keyword"
             class="jobs-search"
-            placeholder="搜索任务编号"
+            placeholder="搜索任务编号或目录"
             clearable
             :prefix-icon="Search"
           />
@@ -288,9 +340,12 @@ onMounted(async () => {
           height="446"
           @row-click="openDetail"
         >
-          <el-table-column label="任务编号" width="190">
+          <el-table-column label="任务" width="230">
             <template #default="{ row }">
-              <span class="mono job-id">{{ shortenId(row.id) }}</span>
+              <div class="job-id-cell">
+                <span class="mono job-id">{{ shortenId(row.id) }}</span>
+                <span class="job-dir" :title="row.source_dir || ''">{{ row.source_dir || "—" }}</span>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="状态" width="136">
@@ -348,13 +403,20 @@ onMounted(async () => {
         <div>
           <div class="rh-eyebrow">任务详情</div>
           <div class="drawer-title">
-            <span class="mono">{{ activeJobId }}</span>
+            <span>任务详情</span>
+            <span class="mono drawer-short-id">{{ shortenId(activeJobId) }}</span>
             <span v-if="detail" class="status-tag" :class="`is-${stateType(detail.state)}`">
               {{ stateLabel(detail.state) }}
             </span>
           </div>
           <p v-if="detail" class="drawer-sub">
             创建于 {{ formatDate(detail.created_at) }} · 共 {{ detail.items.length }} 个文件
+            <span class="drawer-full-id mono" :title="activeJobId"> · {{ activeJobId }}</span>
+          </p>
+          <p v-if="detailSourceDir" class="drawer-path">
+            <span class="drawer-path-label">源目录</span>
+            <span class="drawer-path-value" :title="detailSourceDir">{{ detailSourceDir }}</span>
+            <button type="button" class="btn-link" @click="copyText(detailSourceDir, '源目录')">复制</button>
           </p>
         </div>
         <button type="button" class="icon-button" aria-label="关闭" @click="drawerOpen = false">
@@ -373,29 +435,9 @@ onMounted(async () => {
 
       <template v-else-if="detail">
         <div class="detail-stats">
-          <div class="detail-stat">
-            <span class="detail-stat-value">{{ detail.summary.done ?? 0 }}</span>
-            <span class="detail-stat-label">成功改名</span>
-          </div>
-          <div class="detail-stat">
-            <span class="detail-stat-value">{{ detail.summary.unchanged ?? 0 }}</span>
-            <span class="detail-stat-label">未变化</span>
-          </div>
-          <div class="detail-stat">
-            <span class="detail-stat-value">{{ detail.summary.failed ?? 0 }}</span>
-            <span class="detail-stat-label">失败</span>
-          </div>
-          <div class="detail-stat">
-            <span class="detail-stat-value">{{ detail.summary.undone ?? 0 }}</span>
-            <span class="detail-stat-label">已撤销</span>
-          </div>
-          <div class="detail-stat">
-            <span class="detail-stat-value">{{ detail.summary.undo_failed ?? 0 }}</span>
-            <span class="detail-stat-label">撤销失败</span>
-          </div>
-          <div class="detail-stat">
-            <span class="detail-stat-value">{{ detail.summary.skipped ?? 0 }}</span>
-            <span class="detail-stat-label">已过滤</span>
+          <div v-for="stat in detailStats" :key="stat.key" class="detail-stat" :class="`is-${stat.key}`">
+            <span class="detail-stat-value">{{ stat.value }}</span>
+            <span class="detail-stat-label">{{ stat.label }}</span>
           </div>
         </div>
 
@@ -414,7 +456,11 @@ onMounted(async () => {
           <div class="section-label">逐项结果</div>
           <div class="table-shell">
             <el-table :data="detail.items" row-key="index" class="rh-table detail-table" max-height="330">
-              <el-table-column label="原文件名" prop="old_name" min-width="150" show-overflow-tooltip />
+              <el-table-column label="原文件名" min-width="150">
+                <template #default="{ row }">
+                  <NameDiff :old-name="row.old_name" :new-name="row.new_name" variant="old" />
+                </template>
+              </el-table-column>
               <el-table-column label="新文件名" min-width="180">
                 <template #default="{ row }">
                   <NameDiff :old-name="row.old_name" :new-name="row.new_name" />
@@ -429,7 +475,7 @@ onMounted(async () => {
               </el-table-column>
               <el-table-column label="说明" min-width="120">
                 <template #default="{ row }">
-                  <span v-if="row.code" class="muted detail-code">{{ row.code }}</span>
+                  <span v-if="row.code" class="muted detail-code" :title="row.code">{{ describeCode(row.code, row.message) }}</span>
                   <span v-else class="faint">—</span>
                 </template>
               </el-table-column>
@@ -557,6 +603,22 @@ onMounted(async () => {
   font-weight: 550;
 }
 
+.job-id-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.job-dir {
+  display: block;
+  overflow: hidden;
+  color: var(--rh-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .file-count {
   color: var(--rh-ink-2);
   font-weight: 600;
@@ -593,10 +655,66 @@ onMounted(async () => {
   word-break: break-all;
 }
 
+.drawer-short-id {
+  color: var(--rh-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.drawer-full-id {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
 .drawer-sub {
   margin: 5px 0 0;
   color: var(--rh-muted);
   font-size: 11.5px;
+}
+
+.drawer-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  color: var(--rh-muted);
+  font-size: 12px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 6px;
+}
+
+.drawer-path-label {
+  flex-shrink: 0;
+  color: var(--rh-faint);
+}
+
+.drawer-path-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--rh-ink-2);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawer-path .btn-link {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 6px;
+  color: var(--rh-accent);
+  font-size: 11.5px;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+}
+
+.drawer-path .btn-link:hover {
+  background: var(--rh-accent-soft);
 }
 
 .drawer-loading {
@@ -612,7 +730,7 @@ onMounted(async () => {
 
 .detail-stats {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
   gap: 8px;
   margin-bottom: 18px;
 }
@@ -625,7 +743,7 @@ onMounted(async () => {
   text-align: center;
   background: var(--rh-surface-2);
   border: 1px solid var(--rh-border-soft);
-  border-radius: 10px;
+  border-radius: 8px;
 }
 
 .detail-stat-value {

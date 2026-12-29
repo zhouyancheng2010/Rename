@@ -113,6 +113,9 @@ function addRuleFromSidebar(type: RuleType) {
 }
 
 function driveLabel(drive: DriveInfo) {
+  if (drive.letter.toUpperCase() === "C") {
+    return "系统盘";
+  }
   return drive.label || (drive.type === "fixed" ? "本地磁盘" : "磁盘");
 }
 
@@ -209,7 +212,7 @@ watch(
             type="button"
             class="sidebar-drive"
             :class="{ 'is-active': activeDrive === drive.root }"
-            :title="`在重命名工作台中打开 ${drive.root}`"
+            :title="`${drive.letter}: ${driveLabel(drive)} · 可用 ${formatBytes(drive.free_bytes)} · 在重命名工作台中打开`"
             @click="openDrive(drive.root)"
           >
             <span class="sidebar-drive-letter">{{ drive.letter }}:</span>
@@ -224,14 +227,11 @@ watch(
       <div class="engine-card">
         <div class="engine-head">
           <span class="engine-dot" :class="{ 'is-offline': healthState === 'offline' }"></span>
-          <span class="engine-name">本机引擎</span>
+          <span class="engine-name">本机服务</span>
           <span class="engine-state">{{ healthState === "online" ? "运行中" : healthState === "offline" ? "未连接" : "检测中" }}</span>
         </div>
         <div class="engine-meta">
-          <span>127.0.0.1:18420</span>
-          <span><b>{{ versionLabel }}</b></span>
-        </div>
-        <div class="engine-meta">
+          <span>版本 <b>{{ versionLabel }}</b></span>
           <span>文件内容不出本机</span>
         </div>
       </div>

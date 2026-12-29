@@ -358,11 +358,16 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   if (!parsed.is_discarded()) {
     rules = parsed;
   }
+  std::string sourceDir;
+  if (!job.items.empty()) {
+    sourceDir = PathToUtf8(Utf8ToPath(job.items.front().source).parent_path());
+  }
   return nlohmann::json{
       {"id", job.id},
       {"created_at", job.created_at},
       {"state", job.state},
       {"can_undo", canUndo},
+      {"source_dir", sourceDir},
       {"rules", std::move(rules)},
       {"items", std::move(items)},
       {"summary", {
@@ -618,11 +623,16 @@ nlohmann::json LocalHub::Jobs(int limit, int& http_status, std::string& code,
   }
   nlohmann::json jobs = nlohmann::json::array();
   for (const JobSummary& summary : summaries) {
+    std::string sourceDir;
+    if (!summary.first_source.empty()) {
+      sourceDir = PathToUtf8(Utf8ToPath(summary.first_source).parent_path());
+    }
     jobs.push_back({
         {"id", summary.id},
         {"created_at", summary.created_at},
         {"state", summary.state},
         {"item_count", summary.item_count},
+        {"source_dir", sourceDir},
     });
   }
   return MakeOk(nlohmann::json{{"jobs", std::move(jobs)}});

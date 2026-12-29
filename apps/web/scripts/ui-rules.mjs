@@ -27,6 +27,10 @@ async function chooseRuleType(label) {
   await option.waitFor({ state: "visible", timeout: 10000 });
   await option.click();
   await page.waitForTimeout(300);
+  if (await page.locator(".el-message-box").isVisible().catch(() => false)) {
+    await page.locator(".el-message-box__btns .el-button--primary").click();
+  }
+  await page.waitForTimeout(300);
 }
 
 try {

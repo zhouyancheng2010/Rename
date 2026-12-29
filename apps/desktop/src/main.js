@@ -452,7 +452,7 @@ function createWindow() {
     minHeight: 720,
     show: false,
     title: APP_NAME,
-    backgroundColor: "#f3f6fb",
+    backgroundColor: "#f5f6f8",
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),

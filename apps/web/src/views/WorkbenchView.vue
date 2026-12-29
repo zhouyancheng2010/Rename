@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
@@ -22,6 +22,7 @@ import {
   applyChanges,
   clearSelection as clearPendingSelection,
   getDrives,
+  getHomeDirectory,
   getSelection,
   listDirectory,
   previewChanges,
@@ -79,6 +80,8 @@ const filterText = ref("");
 const loadingDir = ref(false);
 const loadingMore = ref(false);
 const previewCardRef = ref<HTMLElement | null>(null);
+const viewportHeight = ref(typeof window !== "undefined" ? window.innerHeight : 900);
+const fileTableHeight = computed(() => (viewportHeight.value <= 820 ? 300 : 432));
 const selectedPaths = ref<string[]>([]);
 const externalPaths = ref<string[]>([]);
 const rules = ref<RuleItem[]>([createRule("strip_prefix")]);
@@ -95,7 +98,35 @@ function toggleTypePicker(ruleId: string) {
   typePickerFor.value = typePickerFor.value === ruleId ? "" : ruleId;
 }
 
-function changeRuleType(rule: RuleItem, type: RuleType) {
+function ruleError(rule: RuleItem): string {
+  return validateRule(rule) || "";
+}
+
+function ruleHasCustomParams(rule: RuleItem): boolean {
+  const defaults = createRule(rule.type);
+  const keys: Array<keyof RuleItem> = [
+    "pattern", "replacement", "search", "replace", "match", "caseSensitive",
+    "mode", "text", "start", "step", "padding", "separator", "position", "format",
+  ];
+  return keys.some((key) => JSON.stringify(rule[key]) !== JSON.stringify(defaults[key]));
+}
+
+async function changeRuleType(rule: RuleItem, type: RuleType) {
+  if (rule.type === type) {
+    typePickerFor.value = "";
+    return;
+  }
+  if (ruleHasCustomParams(rule)) {
+    try {
+      await ElMessageBox.confirm(
+        "更换规则类型会重置这条规则已经填写的参数，是否继续？",
+        "更换规则类型",
+        { confirmButtonText: "更换类型", cancelButtonText: "取消", type: "warning" },
+      );
+    } catch {
+      return;
+    }
+  }
   if (rule.type !== type) {
     rule.type = type;
     const defaults = createRule(type);
@@ -114,6 +145,22 @@ const TEMPLATE_HINTS = [
   { token: "{date:yyyy-MM-dd}", desc: "自定义日期格式" },
   { token: "{size}", desc: "文件字节数" },
 ];
+
+function insertTemplateToken(rule: RuleItem, token: string) {
+  const active = document.activeElement as HTMLTextAreaElement | null;
+  if (active && active.tagName === "TEXTAREA" && active.dataset.ruleId === rule.id) {
+    const start = active.selectionStart ?? rule.text.length;
+    const end = active.selectionEnd ?? start;
+    rule.text = rule.text.slice(0, start) + token + rule.text.slice(end);
+    void nextTick(() => {
+      active.focus();
+      const position = start + token.length;
+      active.setSelectionRange(position, position);
+    });
+    return;
+  }
+  rule.text += token;
+}
 
 function splitPatterns(value: string): string[] {
   return value
@@ -161,6 +208,10 @@ const visibleFiles = computed(() => filteredEntries.value.filter((entry) => !ent
 const effectiveSelectedPaths = computed(() =>
   Array.from(new Set([...selectedPaths.value, ...externalPaths.value])),
 );
+const hiddenSelectedCount = computed(() => {
+  const visible = new Set(visibleFiles.value.map((entry) => entry.path));
+  return selectedPaths.value.filter((path) => !visible.has(path)).length;
+});
 const selectedBytes = computed(() =>
   entries.value
     .filter((entry) => effectiveSelectedPaths.value.includes(entry.path))
@@ -212,7 +263,19 @@ const crumbs = computed<Crumb[]>(() => {
   return result;
 });
 
-const previewItems = computed(() => previewResult.value?.items ?? []);
+const previewItems = computed(() => {
+  const items = previewResult.value?.items ?? [];
+  const priority: Record<string, number> = { conflict: 0, error: 1, ready: 2, unchanged: 3, skipped: 4 };
+  return [...items].sort((left, right) => {
+    const diff = (priority[left.status] ?? 9) - (priority[right.status] ?? 9);
+    return diff !== 0 ? diff : left.index - right.index;
+  });
+});
+
+const previewTableHeight = computed(() => {
+  const rows = previewItems.value.length;
+  return Math.min(420, Math.max(180, rows * 44 + 52));
+});
 
 function invalidatePreview() {
   previewSequence += 1;
@@ -245,7 +308,12 @@ function isSelectable(row: DirectoryEntry): boolean {
   return !row.is_directory;
 }
 
+let selectionSyncSuppressed = false;
+
 function handleSelectionChange(rows: DirectoryEntry[]) {
+  if (selectionSyncSuppressed) {
+    return;
+  }
   selectedPaths.value = rows.filter((row) => !row.is_directory).map((row) => row.path);
 }
 
@@ -282,9 +350,19 @@ function clearExternalSelection() {
 }
 
 function handleFilterChange() {
-  tableRef.value?.clearSelection();
-  selectedPaths.value = [];
   invalidatePreview();
+  selectionSyncSuppressed = true;
+  void nextTick(() => {
+    tableRef.value?.clearSelection();
+    for (const entry of visibleFiles.value) {
+      if (selectedPaths.value.includes(entry.path)) {
+        tableRef.value?.toggleRowSelection(entry, true);
+      }
+    }
+    void nextTick(() => {
+      selectionSyncSuppressed = false;
+    });
+  });
 }
 
 async function loadMore() {
@@ -369,6 +447,14 @@ function removeRule(index: number) {
   rules.value.splice(index, 1);
 }
 
+function addRule(type: RuleType) {
+  if (!allRuleOptions.value.some((option) => option.value === type)) {
+    return;
+  }
+  rules.value.push(createRule(type));
+  typePickerFor.value = "";
+}
+
 function moveRule(index: number, delta: number) {
   const target = index + delta;
   if (target < 0 || target >= rules.value.length) {
@@ -380,7 +466,16 @@ function moveRule(index: number, delta: number) {
   rules.value = copy;
 }
 
-function applyPreset(preset: RulePreset) {
+async function applyPreset(preset: RulePreset) {
+  try {
+    await ElMessageBox.confirm(
+      `套用模板“${preset.name}”会替换当前 ${rules.value.length} 条规则，是否继续？`,
+      "套用模板",
+      { confirmButtonText: "套用模板", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
   rules.value = rulesFromPreset(preset.rules);
   typePickerFor.value = "";
   ElMessage.success(`已应用模板：${preset.name}`);
@@ -418,7 +513,7 @@ async function previewChangesClicked() {
           ElMessage.info("当前选择在规则下不会产生名称变化");
         }
         await nextTick();
-        previewCardRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        previewCardRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (error) {
     if (sequence === previewSequence) {
       ElMessage.error(errorText(error));
@@ -476,6 +571,15 @@ async function undoLast() {
   if (!lastJob.value) {
     return;
   }
+  try {
+    await ElMessageBox.confirm(
+      "撤销会把本次已改名的文件恢复为原名；若原路径已被占用则无法恢复。是否继续？",
+      "确认撤销",
+      { confirmButtonText: "撤销改名", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
   undoing.value = true;
   try {
     const job = await undoJob(lastJob.value.id);
@@ -505,24 +609,72 @@ function goJobs() {
   }
 }
 
+const DRAFT_KEY = "renamehub.workbench.draft";
+
+interface WorkbenchDraft {
+  rules?: RuleItem[];
+  filterInclude?: string;
+  filterExclude?: string;
+  path?: string;
+  selectedPaths?: string[];
+  externalPaths?: string[];
+}
+
+function readDraft(): WorkbenchDraft | null {
+  try {
+    const raw = sessionStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as WorkbenchDraft) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveDraft() {
+  try {
+    sessionStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        rules: rules.value,
+        filterInclude: filterInclude.value,
+        filterExclude: filterExclude.value,
+        path: currentPath.value,
+        selectedPaths: selectedPaths.value,
+        externalPaths: externalPaths.value,
+      } satisfies WorkbenchDraft),
+    );
+  } catch {
+    // Session storage may be unavailable; drafts are a convenience only.
+  }
+}
+
 watch(
   rules,
   () => {
     invalidatePreview();
+    saveDraft();
   },
   { deep: true },
 );
 
 watch(selectedPaths, () => {
   invalidatePreview();
+  saveDraft();
 });
 
 watch(externalPaths, () => {
   invalidatePreview();
+  saveDraft();
 });
 
 watch([filterInclude, filterExclude], () => {
   invalidatePreview();
+  saveDraft();
+});
+
+watch(currentPath, () => {
+  saveDraft();
 });
 
 async function applyPendingSelection(): Promise<boolean> {
@@ -566,6 +718,15 @@ watch(
 );
 
 watch(
+  () => route.query.path,
+  async (value) => {
+    if (typeof value === "string" && value && value !== currentPath.value) {
+      await openDirectory(value);
+    }
+  },
+);
+
+watch(
   pendingRuleType,
   (type) => {
     if (!type) {
@@ -586,38 +747,109 @@ watch(
       return;
     }
     pendingPath.value = null;
+    if (effectiveSelectedPaths.value.length > 0 || previewResult.value) {
+      try {
+        await ElMessageBox.confirm(
+          "切换目录会清空当前选择与预览结果，是否继续？",
+          "切换目录",
+          { confirmButtonText: "切换目录", cancelButtonText: "取消", type: "warning" },
+        );
+      } catch {
+        return;
+      }
+    }
     await openDirectory(path);
   },
   { immediate: true },
 );
 
 onMounted(async () => {
+  window.addEventListener("resize", onViewportResize);
   try {
     drives.value = await getDrives();
+    const draft = readDraft();
     const presetId = typeof route.query.preset === "string" ? route.query.preset : "";
     const preset = presetId ? findPreset(presetId) : undefined;
     if (preset) {
       rules.value = rulesFromPreset(preset.rules);
       ElMessage.success(`已应用模板：${preset.name}`);
+    } else if (
+      draft &&
+      Array.isArray(draft.rules) &&
+      draft.rules.length > 0 &&
+      route.query.selection !== "1" &&
+      !route.query.path
+    ) {
+      rules.value = draft.rules;
+      filterInclude.value = draft.filterInclude || "";
+      filterExclude.value = draft.filterExclude || "";
     }
     let handledSelection = false;
     if (route.query.selection === "1") {
       handledSelection = await applyPendingSelection();
     }
     const queryPath = typeof route.query.path === "string" ? route.query.path : "";
-    if (queryPath) {
-      await openDirectory(queryPath);
+    const restorePath = queryPath || (!handledSelection ? draft?.path || "" : "");
+    if (restorePath) {
+      await openDirectory(restorePath);
     } else if (!handledSelection && !currentPath.value) {
-      const initialPath = drives.value[0]?.root || "";
+      let initialPath = "";
+      try {
+        const home = await getHomeDirectory();
+        initialPath = home.path || "";
+      } catch {
+        initialPath = "";
+      }
+      if (!initialPath) {
+        initialPath =
+          drives.value.find((drive) => drive.letter.toUpperCase() !== "C")?.root ||
+          drives.value[0]?.root ||
+          "";
+      }
       if (!initialPath) {
         ElMessage.warning("没有发现可用磁盘");
       } else {
         await openDirectory(initialPath);
       }
     }
+    if (
+      restorePath &&
+      draft &&
+      !queryPath &&
+      route.query.selection !== "1" &&
+      Array.isArray(draft.selectedPaths) &&
+      draft.selectedPaths.length > 0
+    ) {
+      await nextTick();
+      const wanted = new Set(draft.selectedPaths);
+      for (const entry of entries.value) {
+        if (!entry.is_directory && wanted.has(entry.path)) {
+          tableRef.value?.toggleRowSelection(entry, true);
+          selectedPaths.value = [...selectedPaths.value, entry.path];
+        }
+      }
+      if (Array.isArray(draft.externalPaths)) {
+        externalPaths.value = draft.externalPaths;
+      }
+    }
+    if (preset) {
+      // Drop ?preset= from the URL so a refresh does not overwrite later edits.
+      void router.replace({
+        name: "workbench",
+        query: queryPath ? { path: queryPath } : {},
+      });
+    }
   } catch (error) {
     ElMessage.error(errorText(error));
   }
+});
+
+function onViewportResize() {
+  viewportHeight.value = window.innerHeight;
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", onViewportResize);
 });
 </script>
 
@@ -726,12 +958,12 @@ onMounted(async () => {
             v-loading="loadingDir"
             :data="filteredEntries"
             row-key="path"
-            height="432"
+                :height="fileTableHeight"
             class="rh-table file-table"
             @selection-change="handleSelectionChange"
           >
-            <el-table-column type="selection" width="46" :selectable="isSelectable" />
-            <el-table-column label="名称" min-width="250">
+                <el-table-column type="selection" width="42" :selectable="isSelectable" />
+                <el-table-column label="名称" min-width="200">
               <template #default="{ row }">
                 <button
                   type="button"
@@ -744,17 +976,17 @@ onMounted(async () => {
                 </button>
               </template>
             </el-table-column>
-            <el-table-column label="类型" width="76">
+                <el-table-column label="类型" width="64">
               <template #default="{ row }">
                 <span class="cell-muted">{{ row.is_directory ? "文件夹" : "文件" }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="大小" width="88" align="right">
+                <el-table-column label="大小" width="76" align="right">
               <template #default="{ row }">
                 <span class="cell-muted cell-num">{{ row.is_directory ? "—" : formatBytes(row.size) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="修改时间" width="138">
+                <el-table-column label="修改时间" width="124">
               <template #default="{ row }">
                 <span class="cell-muted cell-num">{{ formatFileTime(row.modified_filetime) }}</span>
               </template>
@@ -777,6 +1009,7 @@ onMounted(async () => {
           <span>
             {{ filterText ? `筛选出 ${filteredEntries.length} 项` : `当前目录 ${entries.length} 项` }}
             <template v-if="effectiveSelectedPaths.length > 0"> · 已选 {{ effectiveSelectedPaths.length }} 个文件</template>
+            <template v-if="hiddenSelectedCount > 0">（其中 {{ hiddenSelectedCount }} 项被筛选隐藏）</template>
           </span>
           <div class="list-footer-actions">
             <el-button v-if="effectiveSelectedPaths.length > 0" text type="primary" @click="clearSelection">
@@ -807,7 +1040,7 @@ onMounted(async () => {
         </div>
 
           <div class="rule-list">
-            <div v-for="(rule, index) in rules" :key="rule.id" class="rule-card">
+            <div v-for="(rule, index) in rules" :key="rule.id" class="rule-card" :class="{ 'is-invalid': Boolean(ruleError(rule)) }">
               <div class="rule-rail">
                 <span class="rule-index">{{ index + 1 }}</span>
                 <span v-if="index < rules.length - 1" class="rule-connector"></span>
@@ -862,18 +1095,24 @@ onMounted(async () => {
                 </div>
 
                 <div v-if="typePickerFor === rule.id" class="type-picker">
-                  <button
-                    v-for="option in allRuleOptions"
-                    :key="option.value"
-                    type="button"
-                    class="type-option"
-                    :class="{ 'is-current': option.value === rule.type }"
-                    :title="option.hint"
-                    @click="changeRuleType(rule, option.value)"
-                  >
-                    <span class="type-option-label">{{ option.label }}</span>
-                    <span class="type-option-hint">{{ option.hint }}</span>
-                  </button>
+                  <div class="type-picker-note">更换类型会重置该规则的参数</div>
+                  <div v-for="group in RULE_TYPE_GROUPS" :key="group.label" class="type-group">
+                    <div class="type-group-label">{{ group.label }}</div>
+                    <div class="type-group-grid">
+                      <button
+                        v-for="option in group.options"
+                        :key="option.value"
+                        type="button"
+                        class="type-option"
+                        :class="{ 'is-current': option.value === rule.type }"
+                        :title="option.hint"
+                        @click="changeRuleType(rule, option.value)"
+                      >
+                        <span class="type-option-label">{{ option.label }}</span>
+                        <span class="type-option-hint">{{ option.hint }}</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <template v-if="rule.type === 'strip_prefix' || rule.type === 'strip_suffix'">
@@ -881,7 +1120,7 @@ onMounted(async () => {
                     v-model="rule.pattern"
                     class="pattern-input mono"
                     spellcheck="false"
-                    :placeholder="rule.type === 'strip_prefix' ? '正则，例如 ^[0-9]+[-_ ]+' : '正则，例如 [-_ ]v[0-9]+$'"
+                    :placeholder="rule.type === 'strip_prefix' ? '例如 ^[0-9]+[-_ ]+' : '例如 [-_ ]v[0-9]+$'"
                     @keyup.enter="previewChangesClicked"
                   >
                     <template #prefix><span class="pattern-prefix">正则</span></template>
@@ -892,7 +1131,7 @@ onMounted(async () => {
                   <div class="field-row">
                     <el-input
                       v-model="rule.search"
-                      placeholder="查找内容"
+                      placeholder="输入查找内容"
                       clearable
                       @keyup.enter="previewChangesClicked"
                     >
@@ -900,7 +1139,7 @@ onMounted(async () => {
                     </el-input>
                     <el-input
                       v-model="rule.replace"
-                      placeholder="替换为（可留空）"
+                      placeholder="输入替换内容（可留空）"
                       clearable
                       @keyup.enter="previewChangesClicked"
                     >
@@ -921,7 +1160,7 @@ onMounted(async () => {
                     v-model="rule.pattern"
                     class="pattern-input mono"
                     spellcheck="false"
-                    placeholder="正则，例如 ^([0-9]+)-(.+)$"
+                    placeholder="例如 ^([0-9]+)-(.+)$"
                     @keyup.enter="previewChangesClicked"
                   >
                     <template #prefix><span class="pattern-prefix">正则</span></template>
@@ -930,7 +1169,7 @@ onMounted(async () => {
                     v-model="rule.replacement"
                     class="pattern-input mono field-gap"
                     spellcheck="false"
-                    placeholder="替换模板，例如 $2-$1"
+                    placeholder="例如 $2-$1"
                     @keyup.enter="previewChangesClicked"
                   >
                     <template #prefix><span class="pattern-prefix">替换</span></template>
@@ -1024,6 +1263,7 @@ onMounted(async () => {
                     class="pattern-input mono"
                     spellcheck="false"
                     placeholder="例如 {name}-{date:yyyyMMdd}{ext}"
+                    :data-rule-id="rule.id"
                   />
                   <div class="template-vars">
                     <button
@@ -1032,7 +1272,8 @@ onMounted(async () => {
                       type="button"
                       class="template-var"
                       :title="item.desc"
-                      @click="rule.text = rule.text + item.token"
+                      @mousedown.prevent
+                      @click="insertTemplateToken(rule, item.token)"
                     >
                       {{ item.token }}
                     </button>
@@ -1046,6 +1287,7 @@ onMounted(async () => {
                 <p v-if="rule.type !== 'parent_name'" class="rule-hint">
                   {{ ruleTypeHint(rule.type) }}
                 </p>
+                <p v-if="ruleError(rule)" class="rule-error" role="alert">{{ ruleError(rule) }}</p>
               </div>
             </div>
           </div>
@@ -1058,20 +1300,40 @@ onMounted(async () => {
             <div class="filter-row">
               <el-input
                 v-model="filterInclude"
-                placeholder="包含，例如 *.pdf;*.docx"
+                placeholder="例如 *.pdf;*.docx"
                 clearable
               >
                 <template #prefix><span class="pattern-prefix">包含</span></template>
               </el-input>
               <el-input
                 v-model="filterExclude"
-                placeholder="排除，例如 ~$*;*.tmp"
+                placeholder="例如 ~$*;*.tmp"
                 clearable
               >
                 <template #prefix><span class="pattern-prefix">排除</span></template>
               </el-input>
             </div>
           </div>
+
+          <section class="rules-palette-inline" aria-label="添加规则">
+            <div class="section-label">
+              <span>添加规则</span>
+              <span class="section-hint">点击规则类型即可添加</span>
+            </div>
+            <div class="palette-grid">
+              <button
+                v-for="option in allRuleOptions"
+                :key="option.value"
+                type="button"
+                class="palette-option"
+                :title="option.hint"
+                @click="addRule(option.value)"
+              >
+                <span class="palette-label">{{ option.label }}</span>
+                <span class="palette-hint">{{ option.hint }}</span>
+              </button>
+            </div>
+          </section>
 
           <section class="preset-box" aria-label="套用规则模板">
             <div class="section-label">
@@ -1098,13 +1360,33 @@ onMounted(async () => {
       <div class="rh-card-head">
         <div>
           <h3 class="rh-card-title">预览结果</h3>
-          <p class="rh-card-sub">核对每个新名称；存在冲突或错误时不会执行</p>
+          <p class="rh-card-sub">核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销</p>
         </div>
-            <span v-if="previewResult" class="rh-pill" :class="blockerCount > 0 ? 'is-warning' : 'is-success'">
-              {{ blockerCount > 0 ? `${blockerCount} 项需处理` : `${previewResult.summary.ready} 项可执行` }}
-            </span>
-            <span v-else class="rh-pill">等待预览</span>
-          </div>
+        <div class="preview-head-actions">
+          <span v-if="previewResult" class="rh-pill" :class="blockerCount > 0 ? 'is-warning' : 'is-success'">
+            {{ blockerCount > 0 ? `${blockerCount} 项需处理` : `${previewResult.summary.ready} 项可执行` }}
+          </span>
+          <span v-else class="rh-pill">等待预览</span>
+          <el-button
+            v-if="previewResult"
+            :icon="Refresh"
+            :loading="previewLoading"
+            :disabled="effectiveSelectedPaths.length === 0"
+            @click="previewChangesClicked"
+          >
+            重新预览
+          </el-button>
+          <el-button
+            v-if="previewResult"
+            type="primary"
+            :loading="applying"
+            :disabled="!canExecute"
+            @click="executeChanges"
+          >
+            {{ executeLabel }}
+          </el-button>
+        </div>
+      </div>
 
           <div v-if="lastJob" class="job-result" :class="`is-${lastJob.state}`">
             <span class="job-result-icon">
@@ -1179,14 +1461,26 @@ onMounted(async () => {
               <el-table
                 :data="previewItems"
                 row-key="index"
-                height="300"
+                :height="previewTableHeight"
                 class="rh-table preview-table"
                 :row-class-name="previewRowClass"
               >
-                <el-table-column label="原文件名" prop="old_name" min-width="126" show-overflow-tooltip />
+                <el-table-column label="原文件名" min-width="150">
+                  <template #default="{ row }">
+                    <NameDiff :old-name="row.old_name" :new-name="row.new_name" variant="old" />
+                  </template>
+                </el-table-column>
                 <el-table-column label="新文件名（变更高亮）" min-width="170">
                   <template #default="{ row }">
                     <NameDiff :old-name="row.old_name" :new-name="row.new_name" />
+                  </template>
+                </el-table-column>
+                <el-table-column label="说明" min-width="170">
+                  <template #default="{ row }">
+                    <span v-if="row.code" class="status-reason" :title="row.message">
+                      {{ describeCode(row.code, row.message) }}
+                    </span>
+                    <span v-else class="cell-muted">—</span>
                   </template>
                 </el-table-column>
                 <el-table-column label="状态" width="92">
@@ -1205,25 +1499,6 @@ onMounted(async () => {
               </el-table>
             </div>
 
-            <div class="preview-actions">
-              <span class="execute-hint">
-                <el-icon><CircleCheck /></el-icon>
-                {{
-                  canExecute
-                    ? "核对无误后执行；执行完成后可在上方撤销本次任务。"
-                    : "当前没有可执行的项目，请调整规则或选择。"
-                }}
-              </span>
-              <el-button
-                type="primary"
-                size="large"
-                :loading="applying"
-                :disabled="!canExecute"
-                @click="executeChanges"
-              >
-                {{ executeLabel }}
-              </el-button>
-            </div>
           </template>
 
           <div v-else class="empty-state preview-empty">
@@ -1543,14 +1818,38 @@ onMounted(async () => {
 }
 
 .type-picker {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 8px;
   margin-bottom: 10px;
   background: var(--rh-surface);
   border: 1px solid var(--rh-border);
   border-radius: 8px;
+}
+
+.type-picker-note {
+  color: var(--rh-muted);
+  font-size: 11px;
+}
+
+.type-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.type-group-label {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.type-group-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
 }
 
 .type-option {
@@ -1784,6 +2083,36 @@ onMounted(async () => {
   line-height: 1.55;
 }
 
+.rule-error {
+  margin: 6px 2px 0;
+  color: var(--rh-danger-ink);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.rule-card.is-invalid {
+  border-color: var(--rh-danger-border);
+  background: var(--rh-danger-soft);
+}
+
+.status-reason {
+  display: block;
+  overflow: hidden;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .rule-note {
   display: flex;
   align-items: flex-start;
@@ -1820,6 +2149,50 @@ onMounted(async () => {
   font-size: 10.5px;
 }
 
+.rules-palette-inline {
+  display: none;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rh-border-soft);
+}
+
+.palette-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.palette-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  text-align: left;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 6px;
+}
+
+.palette-option:hover {
+  background: var(--rh-accent-soft);
+  border-color: var(--rh-accent-border);
+}
+
+.palette-label {
+  color: var(--rh-ink-2);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.palette-hint {
+  overflow: hidden;
+  color: var(--rh-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .preset-box {
   margin-top: 14px;
   padding-top: 12px;
@@ -1851,6 +2224,7 @@ onMounted(async () => {
 
 .preview-card {
   min-height: 300px;
+  scroll-margin-top: 80px;
 }
 
 .job-result {
@@ -2052,9 +2426,40 @@ onMounted(async () => {
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 900px) {
   .drive-select {
     display: inline-flex;
+  }
+
+  .rules-palette-inline {
+    display: block;
+  }
+
+  .path-row {
+    flex-wrap: wrap;
+  }
+
+  .path-input {
+    flex: 1 1 180px;
+  }
+}
+
+@media (max-width: 560px) {
+  .drive-select {
+    width: 100%;
+  }
+
+  .file-head-pills {
+    width: 100%;
+  }
+
+  .rh-card-head {
+    flex-wrap: wrap;
+  }
+
+  .preview-head-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
 }
 </style>

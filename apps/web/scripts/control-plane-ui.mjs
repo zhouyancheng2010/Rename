@@ -101,6 +101,7 @@ try {
   const revokeButton = page.locator("#sessionsBody [data-revoke]").first();
   await revokeButton.waitFor({ timeout: 10000 });
   await revokeButton.click();
+  await page.locator("#sessionsBody [data-revoke-confirm]").first().click();
   await page.waitForTimeout(1200);
   const sessionRowsAfter = await page.locator("#sessionsBody tr").count();
   console.log(`SESSION_ROWS_BEFORE=${sessionRowsBefore}`);

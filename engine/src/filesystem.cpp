@@ -422,7 +422,9 @@ std::optional<DirectoryPage> ListDirectoryPage(
   bool finished = false;
   while (!finished) {
     const std::wstring name(data.cFileName);
-    if (name != L"." && name != L"..") {
+    const bool hidden = (data.dwFileAttributes &
+                         (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
+    if (name != L"." && name != L".." && !hidden) {
       if (seen >= offset) {
         if (static_cast<int>(page.entries.size()) >= limit) {
           page.has_more = true;

@@ -37,6 +37,8 @@ type SessionInfo struct {
 	UserName    string
 	DisplayName string
 	Role        string
+	IP          string
+	UserAgent   string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	LastSeenAt  time.Time
@@ -117,6 +119,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON sessions(expires_at)`,
+		`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ip TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS login_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_name TEXT NOT NULL,
@@ -191,13 +195,13 @@ func (s *Store) FindUserByName(ctx context.Context, name string) (User, error) {
 	return user, nil
 }
 
-// CreateSession stores a hashed session token.
-func (s *Store) CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error {
+// CreateSession stores a hashed session token together with its origin.
+func (s *Store) CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time, ip, userAgent string) error {
 	_, err := s.pool.Exec(
 		ctx,
-		`INSERT INTO sessions(token_hash, user_id, expires_at)
-		 VALUES($1, $2, $3)`,
-		tokenHash, userID, expiresAt,
+		`INSERT INTO sessions(token_hash, user_id, expires_at, ip, user_agent)
+		 VALUES($1, $2, $3, $4, $5)`,
+		tokenHash, userID, expiresAt, ip, userAgent,
 	)
 	if err != nil {
 		return fmt.Errorf("create session: %w", err)
@@ -267,7 +271,8 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 // ListSessions returns unexpired sessions ordered by most recent activity.
 func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT s.token_hash, u.name, u.display_name, u.role, s.created_at, s.expires_at, s.last_seen_at
+		`SELECT s.token_hash, u.name, u.display_name, u.role, s.ip, s.user_agent,
+		        s.created_at, s.expires_at, s.last_seen_at
 		 FROM sessions s
 		 JOIN users u ON u.id = s.user_id
 		 WHERE s.expires_at > now()
@@ -280,7 +285,8 @@ func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 	for rows.Next() {
 		var session SessionInfo
 		if err := rows.Scan(&session.TokenHash, &session.UserName, &session.DisplayName,
-			&session.Role, &session.CreatedAt, &session.ExpiresAt, &session.LastSeenAt); err != nil {
+			&session.Role, &session.IP, &session.UserAgent,
+			&session.CreatedAt, &session.ExpiresAt, &session.LastSeenAt); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}
 		session.PublicID = auth.SessionPublicID(session.TokenHash)
@@ -290,6 +296,37 @@ func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 		return nil, fmt.Errorf("iterate sessions: %w", err)
 	}
 	return sessions, nil
+}
+
+// UpdateUserPassword replaces an account password hash.
+func (s *Store) UpdateUserPassword(ctx context.Context, userID, passwordHash string) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE users SET password_hash = $2 WHERE id = $1`, userID, passwordHash)
+	if err != nil {
+		return fmt.Errorf("update user password: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrUserNotFound
+	}
+	return nil
+}
+
+// FindUserByID looks up an account by its opaque id.
+func (s *Store) FindUserByID(ctx context.Context, userID string) (User, error) {
+	var user User
+	err := s.pool.QueryRow(
+		ctx,
+		`SELECT id, name, display_name, role, password_hash, created_at
+		 FROM users WHERE id = $1`,
+		userID,
+	).Scan(&user.ID, &user.Name, &user.DisplayName, &user.Role, &user.PasswordHash, &user.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrUserNotFound
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("find user by id: %w", err)
+	}
+	return user, nil
 }
 
 // RecordLoginEvent appends one audit trail entry. Failures are reported so the

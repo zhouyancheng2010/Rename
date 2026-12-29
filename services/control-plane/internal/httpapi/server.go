@@ -23,7 +23,10 @@ import (
 type Store interface {
 	Ping(ctx context.Context) error
 	FindUserByName(ctx context.Context, name string) (store.User, error)
-	CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error
+	FindUserByID(ctx context.Context, userID string) (store.User, error)
+	CreateUser(ctx context.Context, name, displayName, role, passwordHash string) (store.User, error)
+	UpdateUserPassword(ctx context.Context, userID, passwordHash string) error
+	CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time, ip, userAgent string) error
 	FindSessionUser(ctx context.Context, tokenHash string) (store.User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	TouchSession(ctx context.Context, tokenHash string) error
@@ -62,6 +65,8 @@ func New(backend Store, cfg Config) *Server {
 	mux.HandleFunc("GET /api/v1/auth/me", server.handleMe)
 	mux.HandleFunc("POST /api/v1/auth/logout", server.handleLogout)
 	mux.HandleFunc("GET /api/v1/users", server.handleUsers)
+	mux.HandleFunc("POST /api/v1/users", server.handleCreateUser)
+	mux.HandleFunc("POST /api/v1/users/{id}/password", server.handleResetPassword)
 	mux.HandleFunc("GET /api/v1/sessions", server.handleSessions)
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", server.handleRevokeSession)
 	mux.HandleFunc("GET /api/v1/audit", server.handleAudit)
@@ -151,6 +156,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"build_id":  s.cfg.BuildID,
 		"db":        "ok",
 		"uptime_s":  int64(time.Since(s.startedAt).Seconds()),
+		"session_ttl_hours": int64(s.cfg.SessionTTL.Hours()),
 	})
 }
 
@@ -201,7 +207,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expiresAt := time.Now().UTC().Add(s.cfg.SessionTTL)
-	if err := s.store.CreateSession(r.Context(), user.ID, tokenHash, expiresAt); err != nil {
+	if err := s.store.CreateSession(r.Context(), user.ID, tokenHash, expiresAt, clientIP(r), r.UserAgent()); err != nil {
 		slog.Error("session creation failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
 			"could not create session")
@@ -329,6 +335,145 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"users": payload})
 }
 
+type createUserRequest struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Password    string `json:"password"`
+}
+
+func validUserName(name string) bool {
+	if len(name) < 2 || len(name) > 32 {
+		return false
+	}
+	for _, character := range name {
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= 'A' && character <= 'Z',
+			character >= '0' && character <= '9',
+			character == '.', character == '_', character == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	actor, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var request createUserRequest
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json",
+			"request body must be valid JSON")
+		return
+	}
+	request.Name = strings.TrimSpace(request.Name)
+	request.DisplayName = strings.TrimSpace(request.DisplayName)
+	request.Role = strings.TrimSpace(request.Role)
+	if !validUserName(request.Name) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_name",
+			"account name must be 2-32 characters of letters, digits, dot, underscore or hyphen")
+		return
+	}
+	if request.DisplayName == "" {
+		request.DisplayName = request.Name
+	}
+	if len([]rune(request.DisplayName)) > 40 {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_display_name",
+			"display name must be at most 40 characters")
+		return
+	}
+	if request.Role == "" {
+		request.Role = "admin"
+	}
+	if request.Role != "admin" {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_role",
+			"only the admin role is supported in this version")
+		return
+	}
+	if _, err := s.store.FindUserByName(r.Context(), request.Name); err == nil {
+		writeError(w, http.StatusConflict, "user_exists",
+			"an account with this name already exists")
+		return
+	} else if !errors.Is(err, store.ErrUserNotFound) {
+		slog.Error("user lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not create user")
+		return
+	}
+	hash, err := auth.HashPassword(request.Password)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "weak_password",
+			"password must be 8-72 characters")
+		return
+	}
+	user, err := s.store.CreateUser(r.Context(), request.Name, request.DisplayName, request.Role, hash)
+	if err != nil {
+		slog.Error("user creation failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not create user")
+		return
+	}
+	s.recordAudit(r.Context(), actor.Name, "user_created", clientIP(r))
+	writeOK(w, map[string]any{
+		"id":           user.ID,
+		"name":         user.Name,
+		"display_name": user.DisplayName,
+		"role":         user.Role,
+		"created_at":   user.CreatedAt.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	actor, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	userID := path.Base(r.PathValue("id"))
+	if userID == "" || userID == "." || userID == "/" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "user id is required")
+		return
+	}
+	target, err := s.store.FindUserByID(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "user not found")
+			return
+		}
+		slog.Error("user lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not reset password")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var request struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json",
+			"request body must be valid JSON")
+		return
+	}
+	hash, err := auth.HashPassword(request.Password)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "weak_password",
+			"password must be 8-72 characters")
+		return
+	}
+	if err := s.store.UpdateUserPassword(r.Context(), target.ID, hash); err != nil {
+		slog.Error("password reset failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not reset password")
+		return
+	}
+	s.recordAudit(r.Context(), actor.Name, "password_reset", clientIP(r))
+	writeOK(w, map[string]any{"reset": true, "user": target.Name})
+}
+
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	_, tokenHash, ok := s.authenticate(w, r)
 	if !ok {
@@ -343,17 +488,28 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	currentID := auth.SessionPublicID(tokenHash)
 	payload := make([]map[string]any, 0, len(sessions))
+	current := make(map[string]any)
 	for _, session := range sessions {
-		payload = append(payload, map[string]any{
+		entry := map[string]any{
 			"id":           session.PublicID,
 			"user_name":    session.UserName,
 			"display_name": session.DisplayName,
 			"role":         session.Role,
+			"ip":           session.IP,
+			"user_agent":   session.UserAgent,
 			"created_at":   session.CreatedAt.Format(time.RFC3339),
 			"expires_at":   session.ExpiresAt.Format(time.RFC3339),
 			"last_seen_at": session.LastSeenAt.Format(time.RFC3339),
 			"current":      session.PublicID == currentID,
-		})
+		}
+		if session.PublicID == currentID {
+			current = entry
+		} else {
+			payload = append(payload, entry)
+		}
+	}
+	if len(current) > 0 {
+		payload = append([]map[string]any{current}, payload...)
 	}
 	writeOK(w, map[string]any{"sessions": payload})
 }

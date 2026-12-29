@@ -8,9 +8,7 @@ import {
   Clock,
   Files,
   FolderOpened,
-  Lock,
   MagicStick,
-  Monitor,
   Refresh,
   Warning,
 } from "@element-plus/icons-vue";
@@ -65,6 +63,10 @@ const drivesView = computed(() =>
       ...drive,
       used,
       percent,
+      displayLabel:
+        drive.letter.toUpperCase() === "C"
+          ? "系统盘"
+          : drive.label || typeLabel,
       level: percent >= 90 ? "danger" : percent >= 78 ? "warning" : "normal",
       typeLabel:
         drive.type === "fixed"
@@ -132,11 +134,11 @@ onMounted(loadAll);
     <div class="stat-grid">
       <div class="stat-card is-blue">
         <div class="stat-top">
-          <span class="stat-label">累计任务</span>
+          <span class="stat-label">任务记录</span>
           <span class="stat-icon"><el-icon><Files /></el-icon></span>
         </div>
         <div class="stat-value">{{ stats.total }}<small>次</small></div>
-        <div class="stat-foot">最近 100 条本机任务记录</div>
+        <div class="stat-foot">本机最近执行记录</div>
       </div>
       <div class="stat-card is-green">
         <div class="stat-top">
@@ -156,7 +158,7 @@ onMounted(loadAll);
       </div>
       <div class="stat-card is-violet">
         <div class="stat-top">
-          <span class="stat-label">接入磁盘</span>
+          <span class="stat-label">本机磁盘</span>
           <span class="stat-icon"><el-icon><FolderOpened /></el-icon></span>
         </div>
         <div class="stat-value">{{ drives.length }}<small>个</small></div>
@@ -171,7 +173,7 @@ onMounted(loadAll);
         <div class="rh-card-head">
           <div>
             <h3 class="rh-card-title">最近任务</h3>
-            <p class="rh-card-sub">仅展示最近 100 条本机任务中的前 6 条，点击查看逐项结果</p>
+            <p class="rh-card-sub">点击任意任务查看逐项结果</p>
           </div>
           <el-button text type="primary" @click="router.push('/jobs')">
             全部任务
@@ -234,7 +236,7 @@ onMounted(loadAll);
             <div v-for="drive in drivesView" :key="drive.root" class="drive-row">
               <div class="drive-head">
                 <span class="drive-letter">{{ drive.letter }}:</span>
-                <span class="drive-label">{{ drive.label || drive.typeLabel }}</span>
+                <span class="drive-label">{{ drive.displayLabel }}</span>
                 <span class="drive-free">可用 {{ formatBytes(drive.free_bytes) }}</span>
               </div>
               <div class="usage-bar" :class="`is-${drive.level}`">
@@ -248,36 +250,6 @@ onMounted(loadAll);
           </div>
         </section>
 
-        <section class="rh-card safety-card">
-          <div class="rh-card-head is-tight">
-            <div>
-              <h3 class="rh-card-title">执行保护</h3>
-            </div>
-          </div>
-          <ul class="safety-list">
-            <li>
-              <span class="safety-icon"><el-icon><Lock /></el-icon></span>
-              <div>
-                <strong>默认不覆盖、不删除</strong>
-                <p>目标名称已存在时直接拦截，不会替换已有文件。</p>
-              </div>
-            </li>
-            <li>
-              <span class="safety-icon"><el-icon><Monitor /></el-icon></span>
-              <div>
-                <strong>本机执行，内容不出本机</strong>
-                <p>改名由本机 C++ 引擎完成，文件内容不会上传。</p>
-              </div>
-            </li>
-            <li>
-              <span class="safety-icon"><el-icon><Refresh /></el-icon></span>
-              <div>
-                <strong>逐项记录，可校验撤销</strong>
-                <p>撤销前校验文件身份与占用情况，不匹配时拒绝覆盖。</p>
-              </div>
-            </li>
-          </ul>
-        </section>
       </div>
     </div>
 
@@ -286,24 +258,20 @@ onMounted(loadAll);
         <span class="strip-label">执行引擎</span>
         <span class="strip-value">
           <span class="strip-dot" :class="{ 'is-offline': !health }"></span>
-          C++20 Local Hub {{ health ? `v${health.version}` : "" }}
+          本机服务{{ health ? ` · v${health.version}` : "" }}
         </span>
       </div>
       <div class="engine-strip-item">
-        <span class="strip-label">构建提交</span>
-        <span class="strip-value mono">{{ health?.git_commit || "—" }}</span>
-      </div>
-      <div class="engine-strip-item">
-        <span class="strip-label">本地存储</span>
-        <span class="strip-value">{{ health?.db === "ok" ? "SQLite 正常" : "未连接" }}</span>
+        <span class="strip-label">数据存储</span>
+        <span class="strip-value">{{ health?.db === "ok" ? "本机 SQLite" : "未连接" }}</span>
       </div>
       <div class="engine-strip-item">
         <span class="strip-label">运行时长</span>
         <span class="strip-value">{{ uptimeLabel }}</span>
       </div>
       <div class="engine-strip-item">
-        <span class="strip-label">监听地址</span>
-        <span class="strip-value mono">127.0.0.1:18420</span>
+        <span class="strip-label">访问范围</span>
+        <span class="strip-value">仅本机</span>
       </div>
     </section>
   </div>
@@ -501,7 +469,7 @@ onMounted(loadAll);
 
 .engine-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
   padding: 15px 22px;
 }

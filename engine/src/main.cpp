@@ -277,6 +277,18 @@ int main() {
     SendJson(response, 200, hub.Drives());
   });
 
+  server.Get("/api/v1/fs/home", [&](const httplib::Request& request,
+                                    httplib::Response& response) {
+    if (!requireAuth(request, response)) {
+      return;
+    }
+    std::string home = rh::GetEnvUtf8("USERPROFILE");
+    if (home.empty()) {
+      home = rh::GetDefaultDataDirectory();
+    }
+    SendJson(response, 200, json{{"ok", true}, {"data", {{"path", home}}}});
+  });
+
   server.Get("/api/v1/fs/list", [&](const httplib::Request& request,
                                     httplib::Response& response) {
     if (!requireAuth(request, response)) {
