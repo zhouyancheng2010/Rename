@@ -36,3 +36,19 @@ if(BUILD_TESTING)
   target_include_directories(rh_core_tests SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
   add_test(NAME rh_core_tests COMMAND rh_core_tests)
 endif()
+
+if(WIN32)
+  add_executable(rh-service service/rh_service.cpp)
+  target_link_libraries(rh-service PRIVATE rh_core advapi32 wtsapi32 winhttp userenv shell32)
+
+  add_library(RenameHubShellExt SHARED
+    shell/RenameHubShellExt.cpp
+    shell/RenameHubShellExt.def)
+  target_link_libraries(RenameHubShellExt PRIVATE ole32 shell32 shlwapi advapi32)
+  set_target_properties(RenameHubShellExt PROPERTIES
+    OUTPUT_NAME "RenameHubShellExt"
+    PREFIX "")
+
+  add_executable(rh_shell_ext_test tests/shell_ext_test.cpp)
+  target_link_libraries(rh_shell_ext_test PRIVATE ole32 shell32 shlwapi)
+endif()
