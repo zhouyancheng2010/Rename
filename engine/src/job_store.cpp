@@ -164,10 +164,6 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
       !ExecLocked(
           "CREATE INDEX IF NOT EXISTS idx_job_items_job_status "
           "ON job_items(job_id, status);",
-          code, message) ||
-      !ExecLocked(
-          "CREATE INDEX IF NOT EXISTS idx_jobs_state_priority "
-          "ON jobs(state, priority);",
           code, message)) {
     return false;
   }
@@ -201,6 +197,10 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
     ExecLocked(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency "
         "ON jobs(idempotency_key) WHERE idempotency_key <> '';",
+        ignoredCode, ignoredMessage);
+    ExecLocked(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_state_priority "
+        "ON jobs(state, priority);",
         ignoredCode, ignoredMessage);
   }
   return true;

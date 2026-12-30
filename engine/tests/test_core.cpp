@@ -15,6 +15,10 @@
 #include "renamehub/planner.hpp"
 #include "renamehub/rules.hpp"
 
+#ifdef _WIN32
+#include <winsqlite/winsqlite3.h>
+#endif
+
 namespace {
 
 using json = nlohmann::json;
@@ -1724,4 +1728,62 @@ TEST_CASE("crash recovery marks unfinished items interrupted and keeps undo safe
   CHECK(retriedDone["data"]["summary"]["done"].get<int>() == 1);
   CHECK(std::filesystem::exists(secondTarget));
   CHECK_FALSE(std::filesystem::exists(second));
+}
+
+TEST_CASE("LocalHub upgrades a legacy jobs database without queue columns") {
+#ifdef _WIN32
+  TempDirectory temp;
+  const std::filesystem::path dataDir = temp.path / L"legacy-data";
+  std::filesystem::create_directories(dataDir);
+  const std::filesystem::path dbPath = dataDir / L"jobs.db";
+  sqlite3* db = nullptr;
+  REQUIRE(sqlite3_open16(dbPath.wstring().c_str(), &db) == SQLITE_OK);
+  const char* legacySchema =
+      "CREATE TABLE jobs ("
+      "id TEXT PRIMARY KEY,"
+      "created_at TEXT NOT NULL,"
+      "state TEXT NOT NULL,"
+      "rules_json TEXT NOT NULL,"
+      "item_count INTEGER NOT NULL"
+      ");"
+      "CREATE TABLE job_items ("
+      "job_id TEXT NOT NULL,"
+      "idx INTEGER NOT NULL,"
+      "source TEXT NOT NULL,"
+      "target TEXT NOT NULL,"
+      "status TEXT NOT NULL,"
+      "code TEXT NOT NULL DEFAULT '',"
+      "message TEXT NOT NULL DEFAULT '',"
+      "size INTEGER NOT NULL DEFAULT 0,"
+      "mtime INTEGER NOT NULL DEFAULT 0,"
+      "volume_serial INTEGER NOT NULL DEFAULT 0,"
+      "file_index INTEGER NOT NULL DEFAULT 0,"
+      "PRIMARY KEY(job_id, idx)"
+      ");";
+  REQUIRE(sqlite3_exec(db, legacySchema, nullptr, nullptr, nullptr) ==
+          SQLITE_OK);
+  sqlite3_close(db);
+
+  LocalHub hub(PathToUtf8(dataDir));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+  int status = 200;
+  const json listed = hub.Jobs(20, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(listed["ok"].get<bool>());
+  CHECK(listed["data"]["jobs"].is_array());
+
+  // The migrated database accepts a new queue job with priority metadata.
+  const std::filesystem::path source =
+      WriteFile(temp.path, L"legacy-1.txt", "legacy");
+  json request;
+  request["paths"] = json::array({PathToUtf8(source)});
+  request["rules"] = json::parse(R"([{"type":"add_prefix","text":"new-"}])");
+  request["priority"] = 5;
+  const json applied = hub.Apply(request, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(applied["ok"].get<bool>());
+  CHECK(applied["data"]["priority"].get<int>() == 5);
+#endif
 }

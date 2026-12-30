@@ -83,6 +83,18 @@ try {
 
   // Jobs page empty state in English (before any job exists).
   await page.goto(`${baseUrl}/#/jobs`, { waitUntil: "load", timeout: 60000 });
+  // Other UI suites may have created jobs before us; clear them so the empty
+  // state assertions below are deterministic.
+  await page.waitForTimeout(800);
+  const clearButton = page.getByRole("button", { name: /Clear history|清空记录/ }).first();
+  if ((await clearButton.count()) > 0) {
+    const clearDisabled = await clearButton.isDisabled().catch(() => true);
+    if (!clearDisabled) {
+      await clearButton.click();
+      await page.locator(".el-message-box__btns .el-button--primary").click();
+      await page.waitForTimeout(1200);
+    }
+  }
   await page.getByText("No job records yet").waitFor({ timeout: 20000 });
   const jobsHeading = await text(".subpage-head h1");
   const jobsEmpty = await text(".jobs-empty");
