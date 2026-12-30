@@ -31,6 +31,9 @@ class LocalHub {
                       bool include_files, bool include_directories, int limit,
                       int& http_status, std::string& code,
                       std::string& message);
+  nlohmann::json Collect(const nlohmann::json& request, bool apply,
+                         int& http_status, std::string& code,
+                         std::string& message);
   nlohmann::json Preview(const nlohmann::json& request, int& http_status,
                          std::string& code, std::string& message);
   nlohmann::json Apply(const nlohmann::json& request, int& http_status,

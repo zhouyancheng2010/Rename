@@ -109,6 +109,16 @@ bool MatchesFilters(const FsPath& source, const std::string& name,
       return false;
     }
   }
+  if (!filters.include_regex.empty() || !filters.exclude_regex.empty()) {
+    bool included = true;
+    std::string regexMessage;
+    if (!MatchesRegexFilters(name, filters.include_regex,
+                             filters.exclude_regex, included,
+                             regexMessage) ||
+        !included) {
+      return false;
+    }
+  }
   if (isDirectory) {
     return true;
   }

@@ -105,6 +105,15 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
+    path: "/settings",
+    name: "settings",
+    component: () => import("./views/SettingsView.vue"),
+    meta: {
+      title: "设置",
+      subtitle: "本机服务、界面语言、主题与数据目录",
+    },
+  },
+  {
     path: "/templates",
     redirect: "/files?templates=1",
   },

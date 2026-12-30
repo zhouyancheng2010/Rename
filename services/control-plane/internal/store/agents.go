@@ -1,0 +1,259 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"renamehub.local/control-plane/internal/auth"
+)
+
+const (
+	// AgentStatusPending means a registration code was issued but the agent has
+	// not exchanged it for a token yet.
+	AgentStatusPending = "pending"
+	// AgentStatusActive means the agent registered and holds a valid token.
+	AgentStatusActive = "active"
+	// AgentStatusRevoked means the agent was revoked by an administrator.
+	AgentStatusRevoked = "revoked"
+)
+
+var (
+	// ErrAgentNotFound is returned when an agent id or token is unknown.
+	ErrAgentNotFound = errors.New("agent not found")
+	// ErrAgentNameExists is returned when an agent name is already taken.
+	ErrAgentNameExists = errors.New("agent name already exists")
+	// ErrRegistrationCodeInvalid is returned when a registration code is
+	// unknown, expired, already used, or belongs to a revoked agent.
+	ErrRegistrationCodeInvalid = errors.New("registration code is invalid")
+)
+
+// Agent is the persisted agent model. Secret digests are intentionally not
+// part of this struct; only display prefixes leave the store.
+type Agent struct {
+	ID                        string
+	Name                      string
+	Description               string
+	Status                    string
+	RegistrationCodePrefix    string
+	RegistrationCodeExpiresAt time.Time
+	RegistrationCodeUsedAt    *time.Time
+	TokenPrefix               string
+	CreatedBy                 string
+	CreatedAt                 time.Time
+	RegisteredAt              *time.Time
+	LastSeenAt                *time.Time
+	RevokedAt                 *time.Time
+	RevokedBy                 string
+}
+
+const agentColumns = `id, name, description, status, registration_code_prefix,
+	registration_code_expires_at, registration_code_used_at, token_prefix,
+	created_by, created_at, registered_at, last_seen_at, revoked_at, revoked_by`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAgent(row rowScanner) (Agent, error) {
+	var agent Agent
+	err := row.Scan(
+		&agent.ID,
+		&agent.Name,
+		&agent.Description,
+		&agent.Status,
+		&agent.RegistrationCodePrefix,
+		&agent.RegistrationCodeExpiresAt,
+		&agent.RegistrationCodeUsedAt,
+		&agent.TokenPrefix,
+		&agent.CreatedBy,
+		&agent.CreatedAt,
+		&agent.RegisteredAt,
+		&agent.LastSeenAt,
+		&agent.RevokedAt,
+		&agent.RevokedBy,
+	)
+	if err != nil {
+		return Agent{}, err
+	}
+	return agent, nil
+}
+
+// CreateAgent stores a pending agent and the digest/prefix of its one-time
+// registration code. The raw code is never persisted.
+func (s *Store) CreateAgent(ctx context.Context, name, description, createdBy, registrationCodeHash, registrationCodePrefix string, registrationExpiresAt time.Time) (Agent, error) {
+	id, err := auth.NewPrefixedID("agt_")
+	if err != nil {
+		return Agent{}, fmt.Errorf("create agent id: %w", err)
+	}
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`INSERT INTO agents(id, name, description, status, registration_code_hash,
+		                    registration_code_prefix, registration_code_expires_at, created_by)
+		 VALUES($1, $2, $3, $4, $5, $6, $7, $8)
+		 RETURNING `+agentColumns,
+		id, name, description, AgentStatusPending, registrationCodeHash,
+		registrationCodePrefix, registrationExpiresAt.UTC(), createdBy,
+	))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "agents_name_key" {
+			return Agent{}, ErrAgentNameExists
+		}
+		return Agent{}, fmt.Errorf("create agent: %w", err)
+	}
+	return agent, nil
+}
+
+// FindAgentByName looks up an agent by its unique name.
+func (s *Store) FindAgentByName(ctx context.Context, name string) (Agent, error) {
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`SELECT `+agentColumns+` FROM agents WHERE name = $1`, name))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrAgentNotFound
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("find agent by name: %w", err)
+	}
+	return agent, nil
+}
+
+// ListAgents returns every agent ordered by creation time. Secret digests are
+// never selected.
+func (s *Store) ListAgents(ctx context.Context) ([]Agent, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+agentColumns+` FROM agents ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list agents: %w", err)
+	}
+	defer rows.Close()
+	agents := make([]Agent, 0, 8)
+	for rows.Next() {
+		agent, err := scanAgent(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan agent: %w", err)
+		}
+		agents = append(agents, agent)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate agents: %w", err)
+	}
+	return agents, nil
+}
+
+// RegisterAgent atomically consumes a one-time registration code and attaches
+// the supplied token digest/prefix to the agent. The raw token is never
+// persisted.
+func (s *Store) RegisterAgent(ctx context.Context, registrationCodeHash, tokenHash, tokenPrefix string, now time.Time) (Agent, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Agent{}, fmt.Errorf("begin agent registration: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var id, status string
+	var usedAt *time.Time
+	var expiresAt time.Time
+	var revokedAt *time.Time
+	err = tx.QueryRow(ctx,
+		`SELECT id, status, registration_code_used_at, registration_code_expires_at, revoked_at
+		 FROM agents WHERE registration_code_hash = $1 FOR UPDATE`,
+		registrationCodeHash,
+	).Scan(&id, &status, &usedAt, &expiresAt, &revokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrRegistrationCodeInvalid
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("find agent registration code: %w", err)
+	}
+	if status != AgentStatusPending || usedAt != nil || revokedAt != nil || !expiresAt.After(now) {
+		return Agent{}, ErrRegistrationCodeInvalid
+	}
+	agent, err := scanAgent(tx.QueryRow(ctx,
+		`UPDATE agents
+		 SET status = $2, registration_code_used_at = $3, registered_at = $3,
+		     token_hash = $4, token_prefix = $5
+		 WHERE id = $1
+		 RETURNING `+agentColumns,
+		id, AgentStatusActive, now, tokenHash, tokenPrefix,
+	))
+	if err != nil {
+		return Agent{}, fmt.Errorf("activate agent: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, fmt.Errorf("commit agent registration: %w", err)
+	}
+	return agent, nil
+}
+
+// FindAgentByTokenHash resolves an agent bearer token digest.
+func (s *Store) FindAgentByTokenHash(ctx context.Context, tokenHash string) (Agent, error) {
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`SELECT `+agentColumns+` FROM agents WHERE token_hash = $1 AND token_hash <> ''`,
+		tokenHash))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrAgentNotFound
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("find agent by token: %w", err)
+	}
+	return agent, nil
+}
+
+// TouchAgentLastSeen records a heartbeat timestamp for an active agent.
+func (s *Store) TouchAgentLastSeen(ctx context.Context, agentID string, now time.Time) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE agents SET last_seen_at = $2 WHERE id = $1`,
+		agentID, now.UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return fmt.Errorf("touch agent: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrAgentNotFound
+	}
+	return nil
+}
+
+// RevokeAgent marks an agent as revoked. It is idempotent: revoking an already
+// revoked agent returns the current record and changed=false.
+func (s *Store) RevokeAgent(ctx context.Context, agentID, revokedBy string, now time.Time) (Agent, bool, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Agent{}, false, fmt.Errorf("begin agent revoke: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	agent, err := scanAgent(tx.QueryRow(ctx,
+		`SELECT `+agentColumns+` FROM agents WHERE id = $1 FOR UPDATE`, agentID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, false, ErrAgentNotFound
+	}
+	if err != nil {
+		return Agent{}, false, fmt.Errorf("find agent for revoke: %w", err)
+	}
+	if agent.Status == AgentStatusRevoked || agent.RevokedAt != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return Agent{}, false, fmt.Errorf("commit agent revoke read: %w", err)
+		}
+		return agent, false, nil
+	}
+	updated, err := scanAgent(tx.QueryRow(ctx,
+		`UPDATE agents
+		 SET status = $2, revoked_at = $3, revoked_by = $4
+		 WHERE id = $1
+		 RETURNING `+agentColumns,
+		agentID, AgentStatusRevoked, now, revokedBy,
+	))
+	if err != nil {
+		return Agent{}, false, fmt.Errorf("revoke agent: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, false, fmt.Errorf("commit agent revoke: %w", err)
+	}
+	return updated, true, nil
+}

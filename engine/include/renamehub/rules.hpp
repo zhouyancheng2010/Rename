@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -9,6 +10,42 @@
 #include "nlohmann/json.hpp"
 
 namespace rh {
+
+// Rule parameters added for rules v2. Every field is optional, so rule JSON
+// written for the original 18 rule types keeps working unchanged.
+//
+// numbering:
+//   mode: number | alpha | random | time | uuid
+//   seed: optional string or integer seed for random/uuid. Empty keeps the
+//         built-in deterministic sequence, which is stable between preview and
+//         execute for the same batch order; different seeds diverge.
+//   random_length: 1..64 characters (0 = legacy padding, or 6 when padding=0).
+//   counter_scope: global | parent. "parent" restarts number/alpha counters
+//         from `start` in every parent directory.
+//   Multiple numbering rules in one set act as independent counters.
+//
+// split_template:
+//   delimiter: literal separator (1..32 bytes, e.g. "-" or "、").
+//   text: rearrangement template using {0}, {1}, ... {N}.
+//   trim_fields: trim ASCII whitespace around each field (default false).
+//   Consecutive/leading/trailing delimiters keep empty fields; field indices
+//   beyond the available fields render as empty strings. The original file
+//   extension is preserved.
+//
+// template variables (in addition to name/ext/parent/index/date/size/pinyin/
+// meta):
+//   {ancestor}: grandparent directory name; fails with ancestor_unavailable
+//               when there is no usable grandparent name.
+//   {depth}: number of directory components relative to RuleContext.base_dir
+//            (default: filesystem root). C:\work\project\a.pdf -> 2.
+//   {relpath}: relative directory path from base_dir, sanitized for filename
+//              use (path separators and illegal characters become '_');
+//              empty when the source sits directly in base_dir.
+//   {counter}: 1-based global batch counter; {counter:3} pads to 3 digits;
+//              {counter:parent} restarts per parent directory and
+//              {counter:parent:2} pads the parent-local counter.
+//   {uuid}: UUID v4 derived from seed + item_index, matching numbering mode
+//           "uuid"; {uuid:<seed>} overrides the seed for that reference.
 
 struct RuleOp {
   std::string type;
@@ -27,10 +64,30 @@ struct RuleOp {
   std::string separator = "-";
   std::string position = "prefix";
   std::vector<std::pair<std::string, std::string>> name_map;
+
+  // numbering: counter scope. "global" counts across the whole batch;
+  // "parent" restarts from `start` in every parent directory. Only numeric
+  // and alphabetic counters use the scope; random/uuid/time ignore it.
+  std::string counter_scope = "global";
+  // numbering random/uuid (and template {uuid:<seed>}): optional reproducible
+  // seed. Empty means the built-in deterministic sequence, which is stable
+  // between preview and execute for the same batch order.
+  std::string seed;
+  // numbering random: explicit token length (1..64). 0 keeps the legacy
+  // behaviour of using `padding` (or 6 when padding is 0).
+  int random_length = 0;
+  // split_template: literal field delimiter and whether to trim each field.
+  // The rearrangement template lives in `text` and uses {0}, {1}, ... {N}.
+  std::string delimiter;
+  bool trim_fields = false;
 };
 
 struct RuleSet {
   std::vector<RuleOp> ops;
+  // Incremented by every ParseRuleSet call. The legacy ApplyRuleSet(source,
+  // rules, item_index) overload uses it to detect a new batch for per-parent
+  // counters; callers that batch explicitly should use ApplyRuleSetBatch.
+  std::uint64_t generation = 0;
 };
 
 bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
@@ -44,9 +101,77 @@ struct NameOutcome {
   std::string message;
 };
 
+// Explicit context for callers that already know the batch position. The
+// legacy overload below keeps working for single-item callers and for
+// planner.cpp; see the comments on ApplyRuleSetBatch for the recommended
+// batch wiring.
+struct RuleContext {
+  std::size_t item_index = 0;
+  // Zero-based position of the source within its parent directory. Only
+  // consulted when has_parent_index is true; otherwise parent-scoped counters
+  // fall back to a sequential per-RuleSet tracker (see ApplyRuleSet).
+  std::size_t parent_index = 0;
+  bool has_parent_index = false;
+  // Optional base directory for {relpath} and {depth}. Empty means the
+  // filesystem root (e.g. C:\ on Windows).
+  std::string base_dir;
+};
+
 // item_index is the zero-based position of the source in the current batch and
 // is used by the numbering rule. The default keeps single-file callers simple.
+//
+// For backward compatibility this overload also maintains per-parent counters
+// for numbering rules with counter_scope="parent" (and for the template
+// variable {counter:parent}). The tracker is reset whenever the parsed RuleSet
+// changes, item_index restarts at 0, or the index stops advancing, so preview
+// and execute of the same batch produce identical names. Callers that can
+// provide the whole batch at once should prefer ApplyRuleSetBatch, which is
+// completely stateless and computes each parent index up front.
 NameOutcome ApplyRuleSet(const std::filesystem::path& source,
                          const RuleSet& rules, std::size_t item_index = 0);
+
+NameOutcome ApplyRuleSet(const std::filesystem::path& source,
+                         const RuleSet& rules, const RuleContext& context);
+
+// Computes the zero-based ordinal of each source within its parent directory,
+// preserving the order of `sources`. Sources are UTF-8 absolute paths. Callers
+// that filter sources should pass only the items that will be processed so
+// parent-local counters stay contiguous.
+std::vector<std::size_t> ComputeParentIndices(
+    const std::vector<std::string>& sources);
+
+// Applies the rule set to every source in order. Numbering rules with
+// counter_scope="parent" and {counter:parent} restart in each parent
+// directory. base_dir optionally anchors {relpath} and {depth}.
+std::vector<NameOutcome> ApplyRuleSetBatch(
+    const std::vector<std::string>& sources, const RuleSet& rules,
+    const std::string& base_dir = {});
+
+// Regex filename filters (RULE-004). These helpers implement the rules-layer
+// part of include_regex/exclude_regex; planner.hpp/local_hub.cpp still need to
+// store the patterns and call MatchesRegexFilters (see the implementation
+// notes in rules.cpp).
+//
+// Composition contract: include_regex requires at least one regex match when
+// non-empty; exclude_regex rejects the name when any regex matches. Regex
+// matching is case-sensitive and always runs against the original file name.
+bool ValidateRegexPattern(const std::string& pattern, std::string& message);
+
+// Parses the optional "include_regex"/"exclude_regex" keys from a filters JSON
+// object. Each key may be a single regex string or an array of regex strings
+// (unlike glob filters, patterns are NOT split on commas/semicolons so
+// quantifiers such as {1,3} survive).
+bool ParseRegexFilters(const nlohmann::json& filters,
+                       std::vector<std::string>& include_regex,
+                       std::vector<std::string>& exclude_regex,
+                       std::string& message);
+
+// Applies include_regex/exclude_regex to one original file name. `included` is
+// set to true when the name passes both groups. Returns false only when a
+// pattern fails to compile (message is filled in).
+bool MatchesRegexFilters(const std::string& file_name,
+                         const std::vector<std::string>& include_regex,
+                         const std::vector<std::string>& exclude_regex,
+                         bool& included, std::string& message);
 
 }  // namespace rh

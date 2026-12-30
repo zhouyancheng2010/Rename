@@ -772,6 +772,44 @@ int main() {
     SendJson(response, 200, json{{"ok", true}, {"data", {{"paths", list}}}});
   });
 
+  server.Post("/api/v1/collect/preview",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.Collect(body, false, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post("/api/v1/collect/apply",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.Collect(body, true, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
   server.Post("/api/v1/preview", [&](const httplib::Request& request,
                                      httplib::Response& response) {
     if (!requireAuth(request, response)) {

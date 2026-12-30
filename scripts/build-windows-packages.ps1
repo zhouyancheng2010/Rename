@@ -56,6 +56,24 @@ if (-not $SkipStage) {
 if (-not (Test-Path -LiteralPath (Join-Path $stage "RenameHub.exe") -PathType Leaf)) {
   throw "Staging output is missing. Run stage-windows-app.ps1 first."
 }
+$requiredStageFiles = @(
+  "RenameHub.exe",
+  "rh-service.exe",
+  "RenameHubShellExt.dll",
+  "scripts\renamehub-service.ps1",
+  "resources\app\package.json",
+  "resources\hub\rh-hub.exe",
+  "resources\hub\web\index.html"
+)
+$missingStageFiles = @()
+foreach ($relative in $requiredStageFiles) {
+  if (-not (Test-Path -LiteralPath (Join-Path $stage $relative) -PathType Leaf)) {
+    $missingStageFiles += $relative
+  }
+}
+if ($missingStageFiles.Count -gt 0) {
+  throw ("Staging output is incomplete; missing: " + ($missingStageFiles -join ", ") + ". Run stage-windows-app.ps1 first.")
+}
 
 $icon = Join-Path $repoRoot "apps\desktop\assets\icon.ico"
 $installerOut = Join-Path $outDir "RenameHub-$Version-setup.exe"
@@ -64,11 +82,11 @@ $msiOut = Join-Path $outDir "RenameHub-$Version.msi"
 $zipOut = Join-Path $outDir "RenameHub-$Version-win-x64-portable.zip"
 
 Write-Step "Building NSIS installer"
-& $makensis /V2 "/DAPP_VERSION=$Version" "/DAPP_BUILD=$buildId" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$installerOut" "/DAPP_ICON=$icon" (Join-Path $repoRoot "packaging\windows\installer.nsi") | Out-Null
+& $makensis /V2 "/INPUTCHARSET" "UTF8" "/DAPP_VERSION=$Version" "/DAPP_BUILD=$buildId" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$installerOut" "/DAPP_ICON=$icon" (Join-Path $repoRoot "packaging\windows\installer.nsi") | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed." }
 
 Write-Step "Building single-file portable"
-& $makensis /V2 "/DAPP_VERSION=$Version" "/DAPP_BUILD=$buildId" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$portableOut" "/DAPP_ICON=$icon" (Join-Path $repoRoot "packaging\windows\portable.nsi") | Out-Null
+& $makensis /V2 "/INPUTCHARSET" "UTF8" "/DAPP_VERSION=$Version" "/DAPP_BUILD=$buildId" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$portableOut" "/DAPP_ICON=$icon" (Join-Path $repoRoot "packaging\windows\portable.nsi") | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "NSIS portable build failed." }
 
 Write-Step "Preparing MSI stage"
@@ -92,9 +110,26 @@ foreach ($dll in @("d3dcompiler_47.dll", "vulkan-1.dll")) {
   }
 }
 
+Write-Step "Preparing MSI service payload"
+$msiServiceDir = Join-Path $repoRoot "build\msi-service"
+$resolvedRepo = (Resolve-Path -LiteralPath $repoRoot).Path
+if (Test-Path -LiteralPath $msiServiceDir) {
+  $resolvedServiceDir = (Resolve-Path -LiteralPath $msiServiceDir).Path
+  if (-not $resolvedServiceDir.StartsWith($resolvedRepo, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to remove MSI service payload outside the repository."
+  }
+  Remove-Item -LiteralPath $resolvedServiceDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $msiServiceDir | Out-Null
+$msiServiceExe = Join-Path $msiStage "rh-service.exe"
+if (-not (Test-Path -LiteralPath $msiServiceExe -PathType Leaf)) {
+  throw "MSI stage is missing rh-service.exe."
+}
+Move-Item -LiteralPath $msiServiceExe -Destination (Join-Path $msiServiceDir "rh-service.exe") -Force
+
 Write-Step "Building MSI"
 if (Test-Path -LiteralPath $msiOut) { Remove-Item -LiteralPath $msiOut -Force }
-& $wix build -arch x64 -d "Version=$Version" -d "StageDir=$msiStage" -o $msiOut (Join-Path $repoRoot "packaging\windows\renamehub.wxs") | Out-Null
+& $wix build -arch x64 -d "Version=$Version" -d "StageDir=$msiStage" -d "ServiceDir=$msiServiceDir" -o $msiOut (Join-Path $repoRoot "packaging\windows\renamehub.wxs") | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "MSI build failed." }
 
 if (-not $SkipZip) {

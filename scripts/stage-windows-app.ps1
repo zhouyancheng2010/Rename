@@ -11,17 +11,22 @@ if (-not $Version) {
   $Version = (Get-Content -LiteralPath (Join-Path $repoRoot "VERSION") -Raw).Trim()
 }
 $buildRoot = Join-Path $repoRoot "build"
-$hubExe = Join-Path (Join-Path $buildRoot "bin\Release") "rh-hub.exe"
+$cppReleaseDir = Join-Path $buildRoot "bin\Release"
+$hubExe = Join-Path $cppReleaseDir "rh-hub.exe"
+$serviceExe = Join-Path $cppReleaseDir "rh-service.exe"
+$shellExtDll = Join-Path $cppReleaseDir "RenameHubShellExt.dll"
 $webRoot = Join-Path $buildRoot "web"
 $desktopDir = Join-Path $repoRoot "apps\desktop"
 $electronDist = Join-Path $desktopDir "node_modules\electron\dist"
 $electronExe = Join-Path $electronDist "electron.exe"
+$serviceHelper = Join-Path $repoRoot "packaging\windows\renamehub-service.ps1"
 if (-not $OutputDir) {
   $OutputDir = Join-Path $buildRoot "stage\win\RenameHub"
 }
 
+$buildArtifacts = @($hubExe, $serviceExe, $shellExtDll, (Join-Path $webRoot "index.html"), $electronExe)
 $missing = $false
-foreach ($required in @($hubExe, (Join-Path $webRoot "index.html"), $electronExe)) {
+foreach ($required in $buildArtifacts) {
   if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
     $missing = $true
   }
@@ -30,7 +35,7 @@ if ($missing) {
   Write-Step "Build artifacts are missing; running Build All"
   & (Join-Path $PSScriptRoot "build-all.ps1")
 }
-foreach ($required in @($hubExe, (Join-Path $webRoot "index.html"), $electronExe)) {
+foreach ($required in ($buildArtifacts + @($serviceHelper))) {
   if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
     throw "Required artifact is missing after build: $required"
   }
@@ -88,6 +93,13 @@ New-Item -ItemType Directory -Force -Path $hubDir | Out-Null
 Copy-Item -LiteralPath $hubExe -Destination (Join-Path $hubDir "rh-hub.exe") -Force
 Copy-Item -LiteralPath $webRoot -Destination (Join-Path $hubDir "web") -Recurse -Force
 
+Write-Step "Copying Windows service and Explorer shell extension"
+Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $resolvedOutput "rh-service.exe") -Force
+Copy-Item -LiteralPath $shellExtDll -Destination (Join-Path $resolvedOutput "RenameHubShellExt.dll") -Force
+$scriptsDir = Join-Path $resolvedOutput "scripts"
+New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
+Copy-Item -LiteralPath $serviceHelper -Destination (Join-Path $scriptsDir "renamehub-service.ps1") -Force
+
 Write-Step "Branding executable"
 $rcedit = Join-Path $repoRoot "build\tools\rcedit\node_modules\rcedit\bin\rcedit-x64.exe"
 $icon = Join-Path $desktopDir "assets\icon.ico"
@@ -113,6 +125,32 @@ if ((Test-Path -LiteralPath $rcedit) -and (Test-Path -LiteralPath $icon)) {
 $readmeTemplate = Get-Content -LiteralPath (Join-Path $repoRoot "packaging\windows\README.template.txt") -Raw -Encoding UTF8
 $readme = $readmeTemplate.Replace("__VERSION__", $Version)
 [IO.File]::WriteAllText((Join-Path $resolvedOutput "README.txt"), ($readme -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($true)))
+
+Write-Step "Verifying staged application layout"
+$expectedFiles = @(
+  "RenameHub.exe",
+  "rh-service.exe",
+  "RenameHubShellExt.dll",
+  "README.txt",
+  "scripts\renamehub-service.ps1",
+  "resources\app\package.json",
+  "resources\app\src\main.js",
+  "resources\app\src\preload.js",
+  "resources\app\assets\icon.ico",
+  "resources\hub\rh-hub.exe",
+  "resources\hub\web\index.html"
+)
+$missingFiles = @()
+foreach ($relative in $expectedFiles) {
+  $candidate = Join-Path $resolvedOutput $relative
+  if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    $missingFiles += $relative
+  }
+}
+if ($missingFiles.Count -gt 0) {
+  throw ("Staged application is incomplete; missing: " + ($missingFiles -join ", "))
+}
+Write-Host "Staged layout verified: RenameHub.exe, resources/app, resources/hub, rh-service.exe, RenameHubShellExt.dll, scripts."
 
 $fileCount = (Get-ChildItem -LiteralPath $resolvedOutput -Recurse -File | Measure-Object).Count
 $totalMb = [math]::Round(((Get-ChildItem -LiteralPath $resolvedOutput -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 1)

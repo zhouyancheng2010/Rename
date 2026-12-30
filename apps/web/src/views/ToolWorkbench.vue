@@ -573,12 +573,14 @@ const rename = reactive({
     enabled: false,
     onlyNumber: false,
     position: "prefix" as "prefix" | "suffix",
-    mode: "number" as "number" | "alpha" | "random" | "time",
+    mode: "number" as "number" | "alpha" | "random" | "time" | "uuid",
     start: 1,
     step: 1,
     padding: 1,
     separator: "-",
     format: "yyyyMMdd",
+    seed: "",
+    counterScope: "global" as "global" | "parent",
   },
   extension: {
     enabled: false,
@@ -587,6 +589,8 @@ const rename = reactive({
   },
   includeFilter: "",
   excludeFilter: "",
+  filterIncludeRegex: "",
+  filterExcludeRegex: "",
   filterExtensions: "",
   filterMinSizeMb: "",
   filterMaxSizeMb: "",
@@ -599,9 +603,13 @@ const rename = reactive({
     | "strip_suffix"
     | "trim"
     | "parent_name"
-    | "regex_replace",
+    | "regex_replace"
+    | "split_template",
   cleanPattern: "",
   cleanReplacement: "",
+  splitDelimiter: "-",
+  splitTemplate: "{1}-{0}",
+  splitTrim: false,
   cleanTrimMode: "both" as "both" | "start" | "end",
   saveMode: "inplace" as "inplace" | "move" | "copy",
   saveDir: "",
@@ -650,11 +658,15 @@ function resetRenamePanel() {
   rename.numbering.padding = 1;
   rename.numbering.separator = "-";
   rename.numbering.format = "yyyyMMdd";
+  rename.numbering.seed = "";
+  rename.numbering.counterScope = "global";
   rename.extension.enabled = false;
   rename.extension.mode = "set";
   rename.extension.text = "";
   rename.includeFilter = "";
   rename.excludeFilter = "";
+  rename.filterIncludeRegex = "";
+  rename.filterExcludeRegex = "";
   rename.filterExtensions = "";
   rename.filterMinSizeMb = "";
   rename.filterMaxSizeMb = "";
@@ -665,6 +677,9 @@ function resetRenamePanel() {
   rename.cleanMode = "strip_prefix";
   rename.cleanPattern = "";
   rename.cleanReplacement = "";
+  rename.splitDelimiter = "-";
+  rename.splitTemplate = "{1}-{0}";
+  rename.splitTrim = false;
   rename.cleanTrimMode = "both";
   rename.saveMode = "inplace";
   rename.saveDir = "";
@@ -742,6 +757,15 @@ function buildRenameRuleEntries(): Array<{ key: string; rule: ApiRule }> {
         add("primary", { type: "trim", mode: rename.cleanTrimMode });
       } else if (rename.cleanMode === "parent_name") {
         add("primary", { type: "parent_name" });
+      } else if (rename.cleanMode === "split_template") {
+        if (rename.splitDelimiter && rename.splitTemplate.trim()) {
+          add("primary", {
+            type: "split_template",
+            delimiter: rename.splitDelimiter,
+            text: rename.splitTemplate.trim(),
+            trim_fields: rename.splitTrim,
+          });
+        }
       } else if (rename.cleanPattern.trim()) {
         add("primary", {
           type: "regex_replace",
@@ -773,6 +797,8 @@ function buildRenameRuleEntries(): Array<{ key: string; rule: ApiRule }> {
       padding: Math.max(0, Number(numbering.padding) || 0),
       separator: numbering.separator,
       format: numbering.format || "yyyyMMdd",
+      ...(numbering.seed.trim() ? { seed: numbering.seed.trim() } : {}),
+      ...(numbering.counterScope === "parent" ? { counter_scope: "parent" as const } : {}),
     });
   }
   if (rename.caseMode !== "none") {
@@ -1118,6 +1144,14 @@ function renameFilters() {
       .filter(Boolean);
   const include = split(rename.includeFilter);
   const exclude = split(rename.excludeFilter);
+  const includeRegex = rename.filterIncludeRegex
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const excludeRegex = rename.filterExcludeRegex
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean);
   const extensions = split(rename.filterExtensions).map((item) => item.replace(/^\./, ""));
   const minSizeMb = Number(rename.filterMinSizeMb);
   const maxSizeMb = Number(rename.filterMaxSizeMb);
@@ -1129,6 +1163,8 @@ function renameFilters() {
   const filters: Filters = {};
   if (include.length > 0) filters.include = include;
   if (exclude.length > 0) filters.exclude = exclude;
+  if (includeRegex.length > 0) filters.include_regex = includeRegex;
+  if (excludeRegex.length > 0) filters.exclude_regex = excludeRegex;
   if (extensions.length > 0) filters.extensions = extensions;
   if (Number.isFinite(minSizeMb) && minSizeMb > 0) {
     filters.min_size = Math.round(minSizeMb * 1024 * 1024);
@@ -1156,6 +1192,20 @@ async function startRename() {
     !rename.cleanPattern.trim()
   ) {
     ElMessage.warning("请输入正则表达式");
+    return;
+  }
+  if (rename.tab === "clean" && rename.cleanMode === "split_template") {
+    if (!rename.splitDelimiter) {
+      ElMessage.warning("请输入分隔符");
+      return;
+    }
+    if (!rename.splitTemplate.trim()) {
+      ElMessage.warning("请输入重组模板，例如 {1}-{0}");
+      return;
+    }
+  }
+  if (rename.numbering.enabled && rename.numbering.seed.trim().length > 64) {
+    ElMessage.warning("随机种子不能超过 64 个字符");
     return;
   }
   const rules = currentRules.value;
@@ -1831,6 +1881,8 @@ watch(
     rename.numbering.padding,
     rename.numbering.separator,
     rename.numbering.format,
+    rename.numbering.seed,
+    rename.numbering.counterScope,
     rename.extension.enabled,
     rename.extension.mode,
     rename.extension.text,
@@ -1839,6 +1891,9 @@ watch(
     rename.cleanMode,
     rename.cleanPattern,
     rename.cleanReplacement,
+    rename.splitDelimiter,
+    rename.splitTemplate,
+    rename.splitTrim,
     rename.cleanTrimMode,
   ],
   () => {
@@ -2119,7 +2174,9 @@ function clearPreset() {
                 resize="none"
                 placeholder="输入新文件名；留空表示保留原名，可配合下方编号、大小写等"
               />
-              <p class="p-hint">支持变量：{name} 原名、{ext} 扩展名、{parent} 文件夹名、{index} 序号、{date} 日期、{size} 大小、{pinyin} 拼音、{meta:title} 标题、{meta:author} 作者、{meta:created} 创建日期。</p>
+              <p class="p-hint">
+                支持变量：{name} 原名、{ext} 扩展名、{parent} 父文件夹名、{ancestor} 上上级文件夹名、{depth} 目录深度、{relpath} 相对目录路径、{index} 序号、{counter} 计数器、{counter:parent} 按目录重置的计数器、{uuid} 随机 UUID、{date} 日期、{size} 大小、{pinyin} 拼音、{meta:title} 标题、{meta:author} 作者、{meta:created} 创建日期。
+              </p>
               <label class="p-check">
                 <el-checkbox v-model="rename.numbering.onlyNumber" :disabled="!rename.numbering.enabled" />
                 <span>仅使用编号作为文件名</span>
@@ -2189,6 +2246,7 @@ function clearPreset() {
                   <el-option label="去掉结尾编号（如 -01、_v2）" value="strip_suffix" />
                   <el-option label="去掉首尾空格" value="trim" />
                   <el-option label="按所在文件夹名重命名" value="parent_name" />
+                  <el-option label="按分隔符拆分并重组（高级）" value="split_template" />
                   <el-option label="正则替换（高级）" value="regex_replace" />
                 </el-select>
               </div>
@@ -2213,6 +2271,22 @@ function clearPreset() {
               </template>
               <template v-else-if="rename.cleanMode === 'parent_name'">
                 <p class="p-hint">保留扩展名，把名称替换为所在文件夹的名称；适合按项目文件夹归档资料。</p>
+              </template>
+              <template v-else-if="rename.cleanMode === 'split_template'">
+                <div class="p-field">
+                  <label class="p-label" for="splitDelimiter">分隔符</label>
+                  <el-input id="splitDelimiter" v-model="rename.splitDelimiter" maxlength="16" placeholder="例如 - 或 _ 或 、" clearable />
+                  <p class="p-hint">按字面分隔符拆分文件名主体；连续分隔符会保留空字段，例如 a--b 拆成 {0}=a、{1}=空、{2}=b。</p>
+                </div>
+                <div class="p-field">
+                  <label class="p-label" for="splitTemplate">重组模板</label>
+                  <el-input id="splitTemplate" v-model="rename.splitTemplate" class="mono-input" placeholder="例如 {1}-{0}" clearable />
+                  <p class="p-hint">用 {0}、{1}、{2}… 引用拆分后的字段，支持任意多段。例如 项目-报告-2026 → {1}-{0} 得到 报告-项目-2026。</p>
+                </div>
+                <label class="p-check">
+                  <el-checkbox v-model="rename.splitTrim" />
+                  <span>去除每个字段首尾空格</span>
+                </label>
               </template>
               <template v-else>
                 <div class="p-field">
@@ -2304,6 +2378,7 @@ function clearPreset() {
                     <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="alpha" /><span>字母</span></label>
                     <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="random" /><span>随机字符</span></label>
                     <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="time" /><span>时间</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="uuid" /><span>UUID</span></label>
                   </div>
                 </div>
                 <div class="p-grid-3">
@@ -2327,6 +2402,19 @@ function clearPreset() {
                     <label class="p-label" for="numSeparator">分隔符</label>
                     <el-input id="numSeparator" v-model="rename.numbering.separator" maxlength="8" placeholder="例如 -" />
                   </div>
+                </div>
+                <div v-if="rename.numbering.mode === 'number' || rename.numbering.mode === 'alpha'" class="p-field">
+                  <label class="p-label" for="numCounterScope">计数范围</label>
+                  <el-select id="numCounterScope" v-model="rename.numbering.counterScope">
+                    <el-option label="全局连续编号" value="global" />
+                    <el-option label="按父目录重置（每个目录从起始值开始）" value="parent" />
+                  </el-select>
+                  <p class="p-hint">按父目录重置时，同一目录内从起始值重新计数；可在自定义模板中用 {counter} 与 {counter:parent} 组合多个计数器。</p>
+                </div>
+                <div v-if="rename.numbering.mode === 'random' || rename.numbering.mode === 'uuid'" class="p-field">
+                  <label class="p-label" for="numSeed">随机种子（可选）</label>
+                  <el-input id="numSeed" v-model="rename.numbering.seed" maxlength="64" placeholder="留空按内置序列稳定生成；填写后同一任务可复现" clearable />
+                  <p class="p-hint">UUID 生成标准 v4 格式；同一批任务内预览与执行使用相同种子和顺序，结果一致。</p>
                 </div>
               </template>
             </div>
@@ -2363,6 +2451,14 @@ function clearPreset() {
               <div class="p-field">
                 <label class="p-label" for="excludeFilter">排除（; 分隔）</label>
                 <el-input id="excludeFilter" v-model="rename.excludeFilter" placeholder="例如 ~$*;*.tmp" clearable />
+              </div>
+              <div class="p-field">
+                <label class="p-label" for="filterIncludeRegex">名称正则包含（每行一条）</label>
+                <el-input id="filterIncludeRegex" v-model="rename.filterIncludeRegex" type="textarea" :rows="2" resize="none" placeholder="例如 ^项目[A-Z]-\d{4}" />
+              </div>
+              <div class="p-field">
+                <label class="p-label" for="filterExcludeRegex">名称正则排除（每行一条）</label>
+                <el-input id="filterExcludeRegex" v-model="rename.filterExcludeRegex" type="textarea" :rows="2" resize="none" placeholder="例如 (草稿|备份)$" />
               </div>
               <div class="p-field">
                 <label class="p-label" for="filterExtensions">扩展名（; 分隔，不带点）</label>

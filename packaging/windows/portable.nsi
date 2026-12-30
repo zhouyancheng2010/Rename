@@ -1,5 +1,8 @@
 Unicode true
 
+; Build with /INPUTCHARSET UTF8 (scripts/build-windows-packages.ps1 does this)
+; so the Chinese strings are read as UTF-8.
+
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 

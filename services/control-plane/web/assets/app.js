@@ -6,24 +6,69 @@
   const rememberKey = "renamehub.remembered-name";
   const apiBase = "/api/v1";
   const localWorkbenchUrl = "http://127.0.0.1:18420/#/files";
-  const views = ["overview", "sessions", "audit", "users", "system"];
+  const views = ["overview", "sessions", "audit", "users", "agents", "system"];
 
   const viewMeta = {
     overview: { title: "概览", subtitle: "控制台运行状态与最近活动" },
-    sessions: { title: "会话管理", subtitle: "当前未过期的管理员登录会话" },
-    audit: { title: "审计日志", subtitle: "管理员登录、退出、会话终止与账号操作记录" },
+    sessions: { title: "会话管理", subtitle: "当前未过期的登录会话" },
+    audit: { title: "审计日志", subtitle: "登录、会话、账号与 Agent 操作的追加式审计记录" },
     users: { title: "用户", subtitle: "控制台已注册账号" },
+    agents: { title: "Agent 管理", subtitle: "端点 Agent 的一次性注册码、令牌前缀与吊销" },
     system: { title: "系统信息", subtitle: "控制台构建、运行环境与说明" },
   };
 
   const eventMeta = {
     login_success: { text: "登录成功", className: "badge-success" },
     login_failed: { text: "登录失败", className: "badge-danger" },
+    login_locked: { text: "账号锁定", className: "badge-danger" },
     logout: { text: "退出登录", className: "badge" },
     session_revoked: { text: "终止会话", className: "badge-warning" },
     user_created: { text: "创建账号", className: "badge-brand" },
     password_reset: { text: "重置口令", className: "badge-warning" },
+    access_denied: { text: "拒绝访问", className: "badge-warning" },
+    agent_created: { text: "注册 Agent", className: "badge-brand" },
+    agent_registered: { text: "Agent 激活", className: "badge-success" },
+    agent_revoked: { text: "吊销 Agent", className: "badge-warning" },
   };
+
+  const roleCapabilities = {
+    admin: {
+      views: ["overview", "sessions", "audit", "users", "agents", "system"],
+      manageUsers: true,
+      revokeSessions: true,
+      manageAgents: true,
+      verifyAudit: true,
+    },
+    operator: {
+      views: ["overview", "sessions", "system"],
+      manageUsers: false,
+      revokeSessions: false,
+      manageAgents: false,
+      verifyAudit: false,
+    },
+    auditor: {
+      views: ["overview", "audit", "system"],
+      manageUsers: false,
+      revokeSessions: false,
+      manageAgents: false,
+      verifyAudit: true,
+    },
+  };
+
+  function capabilities() {
+    const role = state.user && state.user.role;
+    return roleCapabilities[role] || {
+      views: ["overview", "system"],
+      manageUsers: false,
+      revokeSessions: false,
+      manageAgents: false,
+      verifyAudit: false,
+    };
+  }
+
+  function allowedViews() {
+    return capabilities().views;
+  }
 
   const el = {};
   const state = {
@@ -34,6 +79,7 @@
     health: null,
     sessions: [],
     users: [],
+    agents: [],
     events: [],
     localAvailable: false,
     pendingRevokeId: "",
@@ -62,7 +108,9 @@
       "overviewAuditBody", "infoVersion", "infoUptime", "infoExpires", "infoTtl",
       "sessionsBody", "sessionsSummary", "refreshSessions", "auditBody",
       "auditSummary", "refreshAudit", "auditSearch", "auditEventFilter",
-      "auditExport", "usersBody", "usersSummary", "refreshUsers", "createUser",
+      "auditExport", "auditVerify", "auditChainStatus",
+      "usersBody", "usersSummary", "refreshUsers", "createUser",
+      "agentsBody", "agentsSummary", "refreshAgents", "createAgent",
       "sysVersion", "sysBuild", "sysUptime", "sysDb", "sysTtl", "navSessionCount",
       "pageError", "pageErrorText", "pageErrorRetry", "modal", "modalTitle",
       "modalBody", "modalError", "modalErrorText", "modalClose", "modalCancel",
@@ -111,6 +159,8 @@
 
   function roleLabel(role) {
     if (role === "admin") return "管理员";
+    if (role === "operator") return "运维";
+    if (role === "auditor") return "审计员";
     return role || "—";
   }
 
@@ -155,6 +205,7 @@
       const error = new Error((payload && payload.message) || `请求失败（${response.status}）`);
       error.status = response.status;
       error.code = payload && payload.code;
+      error.retryAfter = payload && payload.retry_after_seconds;
       throw error;
     }
     return payload && payload.data !== undefined ? payload.data : payload;
@@ -192,7 +243,7 @@
 
   function viewFromHash() {
     const raw = String(window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
-    return views.includes(raw) ? raw : "overview";
+    return allowedViews().includes(raw) ? raw : "overview";
   }
 
   function setHash(view, replace) {
@@ -324,6 +375,17 @@
     }
   }
 
+  function applyRoleVisibility() {
+    const caps = capabilities();
+    document.querySelectorAll(".cp-nav-item").forEach((item) => {
+      item.hidden = !caps.views.includes(item.dataset.view);
+    });
+    if (el.createUser) el.createUser.hidden = !caps.manageUsers;
+    if (el.createAgent) el.createAgent.hidden = !caps.manageAgents;
+    if (el.auditVerify) el.auditVerify.hidden = !caps.verifyAudit;
+    if (el.auditChainStatus) el.auditChainStatus.hidden = !caps.verifyAudit;
+  }
+
   function showConsole(user, expiresAt) {
     state.user = user;
     state.expiresAt = expiresAt || state.expiresAt;
@@ -334,6 +396,7 @@
     el.userAvatar.textContent = (user.display_name || user.name || "A").trim().charAt(0).toUpperCase() || "A";
     el.infoExpires.textContent = formatDateTime(state.expiresAt);
     setLoginError("");
+    applyRoleVisibility();
     const initial = viewFromHash();
     switchView(initial, { updateHash: true });
     startTimers();
@@ -356,7 +419,7 @@
 
   function switchView(view, options) {
     const opts = options || {};
-    if (!views.includes(view)) view = "overview";
+    if (!allowedViews().includes(view)) view = "overview";
     state.activeView = view;
     document.querySelectorAll(".cp-nav-item").forEach((item) => {
       const active = item.dataset.view === view;
@@ -383,13 +446,30 @@
   async function refreshActiveView() {
     try {
       if (state.activeView === "overview") {
-        await Promise.all([loadHealth(), loadSessions(), loadUsers(), loadAudit()]);
+        const caps = capabilities();
+        const tasks = [loadHealth()];
+        if (caps.views.includes("sessions")) tasks.push(loadSessions());
+        if (caps.views.includes("users")) tasks.push(loadUsers());
+        if (caps.views.includes("audit")) tasks.push(loadAudit());
+        await Promise.all(tasks);
+        if (!caps.views.includes("sessions")) {
+          el.kpiSessions.textContent = "—";
+          el.navSessionCount.hidden = true;
+        }
+        if (!caps.views.includes("users")) {
+          el.kpiUsers.textContent = "—";
+        }
+        if (!caps.views.includes("audit")) {
+          el.overviewAuditBody.innerHTML = '<tr><td class="empty-cell" colspan="4">当前角色不可查看审计日志</td></tr>';
+        }
       } else if (state.activeView === "sessions") {
         await loadSessions();
       } else if (state.activeView === "audit") {
         await loadAudit();
       } else if (state.activeView === "users") {
         await loadUsers();
+      } else if (state.activeView === "agents") {
+        await loadAgents();
       } else if (state.activeView === "system") {
         await loadHealth();
       }
@@ -448,7 +528,7 @@
           status = '<span class="badge badge-warning">空闲</span>';
         }
         let action = '<span class="cell-muted">—</span>';
-        if (!session.current) {
+        if (capabilities().revokeSessions && !session.current) {
           if (state.pendingRevokeId === session.id) {
             action = `<span class="inline-confirm">
               <button type="button" class="btn-link-danger" data-revoke-confirm="${escapeHtml(session.id)}">确认终止</button>
@@ -505,13 +585,37 @@
       throw error;
     }
     renderAudit();
+    void verifyAuditChain();
+  }
+
+  async function verifyAuditChain() {
+    if (!capabilities().verifyAudit || !el.auditChainStatus) return;
+    el.auditChainStatus.classList.remove("is-ok", "is-bad");
+    el.auditChainStatus.textContent = "校验中…";
+    try {
+      const data = await api("/audit/verify");
+      if (data.valid) {
+        el.auditChainStatus.textContent = `哈希链完整（${data.total} 条）`;
+        el.auditChainStatus.classList.add("is-ok");
+      } else {
+        el.auditChainStatus.textContent = `哈希链异常：第 ${data.first_invalid_index} 条（ID ${data.first_invalid_id}）`;
+        el.auditChainStatus.classList.add("is-bad");
+      }
+    } catch (error) {
+      if (handleAuthError(error)) return;
+      el.auditChainStatus.textContent = "哈希链校验失败";
+      el.auditChainStatus.classList.add("is-bad");
+    }
   }
 
   function auditRow(event) {
     const meta = eventInfo(event.event);
+    const target = event.target && event.target !== event.user_name
+      ? `<span class="cell-muted user-name"> → ${escapeHtml(event.target)}</span>`
+      : "";
     return `<tr>
       <td class="cell-nowrap">${formatDateTime(event.created_at)}</td>
-      <td class="cell-strong">${escapeHtml(event.user_name || "—")}</td>
+      <td class="cell-strong">${escapeHtml(event.user_name || "—")}${target}</td>
       <td><span class="badge ${meta.className}">${meta.text}</span></td>
       <td class="cell-nowrap">${escapeHtml(event.ip || "—")}</td>
     </tr>`;
@@ -523,7 +627,7 @@
       if (state.auditEvent && event.event !== state.auditEvent) return false;
       if (!query) return true;
       const meta = eventInfo(event.event);
-      const haystack = `${event.user_name || ""} ${meta.text} ${event.event || ""} ${event.ip || ""}`.toLowerCase();
+      const haystack = `${event.user_name || ""} ${meta.text} ${event.event || ""} ${event.target || ""} ${event.ip || ""}`.toLowerCase();
       return haystack.includes(query);
     });
   }
@@ -593,6 +697,7 @@
       el.usersBody.innerHTML = '<tr><td class="empty-cell" colspan="6">暂无账号</td></tr>';
       return;
     }
+    const canManage = capabilities().manageUsers;
     el.usersBody.innerHTML = state.users
       .map((user) => `<tr>
         <td class="cell-strong">${escapeHtml(user.name)}</td>
@@ -600,7 +705,7 @@
         <td><span class="badge ${user.role === "admin" ? "badge-brand" : ""}">${escapeHtml(roleLabel(user.role))}</span></td>
         <td class="col-login cell-nowrap">${formatDateTime(user.created_at)}</td>
         <td>${Number(user.active_sessions) || 0}</td>
-        <td class="col-action"><button type="button" class="btn-link" data-reset="${escapeHtml(user.id)}" data-name="${escapeHtml(user.name)}">重置口令</button></td>
+        <td class="col-action">${canManage ? `<button type="button" class="btn-link" data-reset="${escapeHtml(user.id)}" data-name="${escapeHtml(user.name)}">重置口令</button>` : '<span class="cell-muted">—</span>'}</td>
       </tr>`)
       .join("");
   }
@@ -668,7 +773,11 @@
         </div>
         <div class="mfield">
           <label for="newUserRole">角色</label>
-          <select id="newUserRole" class="select-input"><option value="admin">管理员</option></select>
+          <select id="newUserRole" class="select-input">
+            <option value="operator" selected>运维（只读会话）</option>
+            <option value="auditor">审计员（只读审计）</option>
+            <option value="admin">管理员</option>
+          </select>
         </div>
         <div class="mfield">
           <label for="newUserPassword">初始口令</label>
@@ -717,6 +826,124 @@
         });
         showToast(`已重置 ${userName} 的口令`);
         await loadAudit();
+      },
+    });
+  }
+
+  /* ----------------------------- agents ------------------------------ */
+
+  function agentStatusBadge(status) {
+    if (status === "active") return '<span class="badge badge-success">已激活</span>';
+    if (status === "revoked") return '<span class="badge badge-danger">已吊销</span>';
+    if (status === "pending") return '<span class="badge badge-warning">待注册</span>';
+    return `<span class="badge">${escapeHtml(status || "—")}</span>`;
+  }
+
+  async function loadAgents() {
+    if (state.agents.length === 0) {
+      el.agentsBody.innerHTML = loadingRow(7);
+    }
+    try {
+      const data = await api("/agents");
+      state.agents = data.agents || [];
+    } catch (error) {
+      state.agents = [];
+      el.agentsBody.innerHTML = errorRow(7);
+      el.agentsSummary.textContent = "加载失败";
+      throw error;
+    }
+    renderAgents();
+    el.agentsSummary.textContent = `共 ${state.agents.length} 个 Agent`;
+  }
+
+  function renderAgents() {
+    if (state.agents.length === 0) {
+      el.agentsBody.innerHTML = '<tr><td class="empty-cell" colspan="7">暂无 Agent</td></tr>';
+      return;
+    }
+    el.agentsBody.innerHTML = state.agents
+      .map((agent) => {
+        const action = agent.status === "revoked"
+          ? '<span class="cell-muted">—</span>'
+          : `<button type="button" class="btn-link-danger" data-agent-revoke="${escapeHtml(agent.id)}" data-agent-name="${escapeHtml(agent.name)}">吊销</button>`;
+        const description = agent.description
+          ? `<span class="cell-muted user-name"> ${escapeHtml(agent.description)}</span>`
+          : "";
+        return `<tr>
+          <td class="cell-strong">${escapeHtml(agent.name)}${description}</td>
+          <td>${agentStatusBadge(agent.status)}</td>
+          <td class="mono">${escapeHtml(agent.registration_code_prefix || "—")}</td>
+          <td class="mono">${escapeHtml(agent.token_prefix || "—")}</td>
+          <td class="col-login cell-nowrap">${formatDateTime(agent.created_at)}</td>
+          <td class="col-last cell-nowrap">${formatDateTime(agent.last_seen_at)}</td>
+          <td class="col-action">${action}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function showAgentCreatedModal(data) {
+    const agent = data.agent || {};
+    openModal({
+      title: "Agent 注册码（仅显示一次）",
+      confirmText: "我已保存",
+      body: `
+        <p class="modal-note">请立即保存以下一次性注册码。关闭后无法再次查看，只能吊销并重新创建 Agent。</p>
+        <div class="mfield">
+          <label>Agent</label>
+          <div class="cell-strong">${escapeHtml(agent.name || "—")} <span class="cell-muted mono">${escapeHtml(agent.id || "")}</span></div>
+        </div>
+        <div class="mfield">
+          <label>一次性注册码</label>
+          <code class="mono agent-secret">${escapeHtml(data.registration_code || "")}</code>
+        </div>
+        <p class="modal-note">有效期至 ${formatDateTime(data.registration_code_expires_at)}。请通过 <code>POST /api/v1/agents/register</code> 换取 Agent 令牌。</p>`,
+      onSubmit: async () => true,
+    });
+  }
+
+  function openCreateAgentModal() {
+    openModal({
+      title: "新建 Agent",
+      confirmText: "生成注册码",
+      body: `
+        <div class="mfield">
+          <label for="newAgentName">名称</label>
+          <input id="newAgentName" class="text-input" autocomplete="off" placeholder="2-64 位字母、数字、点、下划线或连字符" />
+        </div>
+        <div class="mfield">
+          <label for="newAgentDescription">说明（可选）</label>
+          <input id="newAgentDescription" class="text-input" autocomplete="off" placeholder="例如：财务部 Windows 端点" />
+        </div>
+        <p class="modal-note">创建后只显示一次一次性注册码；Agent 通过注册接口换取令牌。</p>`,
+      onSubmit: async () => {
+        const name = $("newAgentName").value.trim();
+        const description = $("newAgentDescription").value.trim();
+        if (!name) throw new Error("请输入 Agent 名称。");
+        const data = await api("/agents", {
+          method: "POST",
+          body: { name, description },
+        });
+        await Promise.all([loadAgents(), loadAudit()]);
+        showAgentCreatedModal(data);
+        return false;
+      },
+    });
+  }
+
+  function openRevokeAgentModal(agentId, agentName) {
+    openModal({
+      title: `吊销 Agent · ${agentName}`,
+      confirmText: "确认吊销",
+      danger: true,
+      body: '<p class="modal-note">吊销后该 Agent 的令牌立即失效，未使用的注册码也无法再注册。此操作不可撤销。</p>',
+      onSubmit: async () => {
+        await api(`/agents/${encodeURIComponent(agentId)}/revoke`, {
+          method: "POST",
+          body: "{}",
+        });
+        showToast(`已吊销 Agent ${agentName}`);
+        await Promise.all([loadAgents(), loadAudit()]);
       },
     });
   }
@@ -805,13 +1032,15 @@
         // Storage may be unavailable in hardened browsers.
       }
       el.password.value = "";
-      const target = viewFromHash();
       showConsole(data.user, data.expires_at);
-      switchView(target, { updateHash: true, replaceHash: true });
+      switchView(viewFromHash(), { updateHash: true, replaceHash: true });
     } catch (error) {
+      const retrySeconds = Math.max(1, Math.ceil(Number(error.retryAfter) || 0));
       setLoginError(
         error.status === 401
           ? "账号或口令不正确，请重试。"
+          : error.code === "login_locked"
+            ? `登录失败次数过多，账号已临时锁定，请 ${retrySeconds} 秒后重试。`
           : error.message || "登录失败，请稍后重试。",
       );
       el.password.select();
@@ -894,6 +1123,10 @@
     el.refreshUsers.addEventListener("click", () => {
       void refreshActiveView();
     });
+    el.refreshAgents.addEventListener("click", () => {
+      void refreshActiveView();
+    });
+    el.createAgent.addEventListener("click", openCreateAgentModal);
 
     el.auditSearch.addEventListener("input", () => {
       state.auditQuery = el.auditSearch.value;
@@ -904,6 +1137,9 @@
       renderAudit();
     });
     el.auditExport.addEventListener("click", exportAuditCsv);
+    el.auditVerify.addEventListener("click", () => {
+      void verifyAuditChain();
+    });
 
     el.sessionsBody.addEventListener("click", (event) => {
       const revoke = event.target.closest("[data-revoke]");
@@ -927,6 +1163,12 @@
       const reset = event.target.closest("[data-reset]");
       if (reset) {
         openResetPasswordModal(reset.dataset.reset, reset.dataset.name || "账号");
+      }
+    });
+    el.agentsBody.addEventListener("click", (event) => {
+      const revoke = event.target.closest("[data-agent-revoke]");
+      if (revoke) {
+        openRevokeAgentModal(revoke.dataset.agentRevoke, revoke.dataset.agentName || "Agent");
       }
     });
     el.createUser.addEventListener("click", openCreateUserModal);

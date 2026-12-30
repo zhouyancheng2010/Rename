@@ -32,16 +32,32 @@ type Store interface {
 	TouchSession(ctx context.Context, tokenHash string) error
 	ListUsers(ctx context.Context) ([]store.User, error)
 	ListSessions(ctx context.Context) ([]store.SessionInfo, error)
-	RecordLoginEvent(ctx context.Context, userName, event, ip string) error
-	ListLoginEvents(ctx context.Context, limit int) ([]store.LoginEvent, error)
+	RecordAuditEvent(ctx context.Context, input store.AuditEventInput) (store.AuditEvent, error)
+	ListAuditEvents(ctx context.Context, limit int) ([]store.AuditEvent, error)
+	VerifyAuditChain(ctx context.Context) (store.AuditVerifyResult, error)
+	LoginLockStatus(ctx context.Context, account string, now time.Time) (store.LoginLockStatus, error)
+	RecordLoginFailure(ctx context.Context, account string, now time.Time, maxFailures int, lockDuration time.Duration) (store.LoginFailureResult, error)
+	ClearLoginFailures(ctx context.Context, account string) error
+	CreateAgent(ctx context.Context, name, description, createdBy, registrationCodeHash, registrationCodePrefix string, registrationExpiresAt time.Time) (store.Agent, error)
+	FindAgentByName(ctx context.Context, name string) (store.Agent, error)
+	ListAgents(ctx context.Context) ([]store.Agent, error)
+	RegisterAgent(ctx context.Context, registrationCodeHash, tokenHash, tokenPrefix string, now time.Time) (store.Agent, error)
+	FindAgentByTokenHash(ctx context.Context, tokenHash string) (store.Agent, error)
+	TouchAgentLastSeen(ctx context.Context, agentID string, now time.Time) error
+	RevokeAgent(ctx context.Context, agentID, revokedBy string, now time.Time) (store.Agent, bool, error)
 }
 
 // Config is the HTTP server configuration.
 type Config struct {
-	WebRoot    string
-	Version    string
-	BuildID    string
-	SessionTTL time.Duration
+	WebRoot              string
+	Version              string
+	BuildID              string
+	SessionTTL           time.Duration
+	LoginMaxFailures     int
+	LoginLockDuration    time.Duration
+	AgentRegistrationTTL time.Duration
+	// Now overrides the clock in tests. Production code leaves it nil.
+	Now func() time.Time
 }
 
 // Server implements the M0 control-plane HTTP API.
@@ -49,15 +65,33 @@ type Server struct {
 	store     Store
 	cfg       Config
 	startedAt time.Time
+	now       func() time.Time
 	handler   http.Handler
 }
 
 // New builds the HTTP handler tree.
 func New(backend Store, cfg Config) *Server {
+	if cfg.SessionTTL <= 0 {
+		cfg.SessionTTL = 168 * time.Hour
+	}
+	if cfg.LoginMaxFailures <= 0 {
+		cfg.LoginMaxFailures = 5
+	}
+	if cfg.LoginLockDuration <= 0 {
+		cfg.LoginLockDuration = 15 * time.Minute
+	}
+	if cfg.AgentRegistrationTTL <= 0 {
+		cfg.AgentRegistrationTTL = 24 * time.Hour
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	server := &Server{
 		store:     backend,
 		cfg:       cfg,
 		startedAt: time.Now(),
+		now:       now,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", server.handleHealth)
@@ -70,11 +104,21 @@ func New(backend Store, cfg Config) *Server {
 	mux.HandleFunc("GET /api/v1/sessions", server.handleSessions)
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", server.handleRevokeSession)
 	mux.HandleFunc("GET /api/v1/audit", server.handleAudit)
+	mux.HandleFunc("GET /api/v1/audit/verify", server.handleAuditVerify)
+	mux.HandleFunc("GET /api/v1/agents", server.handleAgents)
+	mux.HandleFunc("POST /api/v1/agents", server.handleCreateAgent)
+	mux.HandleFunc("POST /api/v1/agents/register", server.handleRegisterAgent)
+	mux.HandleFunc("POST /api/v1/agents/heartbeat", server.handleAgentHeartbeat)
+	mux.HandleFunc("POST /api/v1/agents/{id}/revoke", server.handleRevokeAgent)
 	mux.HandleFunc("GET /api/", server.handleAPINotFound)
 	mux.HandleFunc("POST /api/", server.handleAPINotFound)
 	mux.HandleFunc("GET /", server.handleStatic)
 	server.handler = recoveryMiddleware(securityHeaders(mux))
 	return server
+}
+
+func (s *Server) nowTime() time.Time {
+	return s.now().UTC()
 }
 
 // ServeHTTP implements http.Handler.
@@ -150,12 +194,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{
-		"status":    "ok",
-		"component": "control-plane",
-		"version":   s.cfg.Version,
-		"build_id":  s.cfg.BuildID,
-		"db":        "ok",
-		"uptime_s":  int64(time.Since(s.startedAt).Seconds()),
+		"status":            "ok",
+		"component":         "control-plane",
+		"version":           s.cfg.Version,
+		"build_id":          s.cfg.BuildID,
+		"db":                "ok",
+		"uptime_s":          int64(time.Since(s.startedAt).Seconds()),
 		"session_ttl_hours": int64(s.cfg.SessionTTL.Hours()),
 	})
 }
@@ -174,30 +218,67 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.Name = strings.TrimSpace(request.Name)
+	ip := clientIP(r)
+	now := s.nowTime()
 	if request.Name == "" || request.Pass == "" {
-		s.recordAudit(r.Context(), request.Name, "login_failed", clientIP(r))
+		s.recordAudit(r.Context(), request.Name, "login_failed", request.Name, ip)
 		writeError(w, http.StatusUnauthorized, "invalid_credentials",
 			"invalid name or password")
 		return
 	}
-	user, err := s.store.FindUserByName(r.Context(), request.Name)
+
+	// Lockout state is checked before the account lookup and is keyed by the
+	// submitted name, so unknown and known accounts behave identically.
+	lock, err := s.store.LoginLockStatus(r.Context(), request.Name, now)
 	if err != nil {
-		if errors.Is(err, store.ErrUserNotFound) {
-			s.recordAudit(r.Context(), request.Name, "login_failed", clientIP(r))
-			writeError(w, http.StatusUnauthorized, "invalid_credentials",
-				"invalid name or password")
-			return
-		}
-		slog.Error("login lookup failed", "error", err)
+		slog.Error("login lock status failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
 			"could not complete login")
 		return
 	}
-	if !auth.VerifyPassword(user.PasswordHash, request.Pass) {
-		s.recordAudit(r.Context(), user.Name, "login_failed", clientIP(r))
+	if lock.Locked {
+		s.recordAudit(r.Context(), request.Name, "login_locked", request.Name, ip)
+		writeLoginLocked(w, lock.RetryAfter)
+		return
+	}
+
+	user, err := s.store.FindUserByName(r.Context(), request.Name)
+	if err != nil {
+		if !errors.Is(err, store.ErrUserNotFound) {
+			slog.Error("login lookup failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not complete login")
+			return
+		}
+		// Burn a comparable amount of time for unknown accounts.
+		_ = auth.VerifyPassword(auth.DummyPasswordHash(), request.Pass)
+	}
+	passwordOK := err == nil && auth.VerifyPassword(user.PasswordHash, request.Pass)
+	if !passwordOK {
+		failure, failureErr := s.store.RecordLoginFailure(r.Context(), request.Name, now,
+			s.cfg.LoginMaxFailures, s.cfg.LoginLockDuration)
+		if failureErr != nil {
+			slog.Error("could not record login failure", "error", failureErr)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not complete login")
+			return
+		}
+		actor := request.Name
+		if err == nil {
+			actor = user.Name
+		}
+		s.recordAudit(r.Context(), actor, "login_failed", request.Name, ip)
+		if failure.Locked {
+			s.recordAudit(r.Context(), actor, "login_locked", request.Name, ip)
+			writeLoginLocked(w, failure.RetryAfter)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "invalid_credentials",
 			"invalid name or password")
 		return
+	}
+	if err := s.store.ClearLoginFailures(r.Context(), request.Name); err != nil {
+		slog.Warn("could not clear login failures", "error", err)
 	}
 	rawToken, tokenHash, err := auth.NewSessionToken()
 	if err != nil {
@@ -206,19 +287,36 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			"could not create session")
 		return
 	}
-	expiresAt := time.Now().UTC().Add(s.cfg.SessionTTL)
-	if err := s.store.CreateSession(r.Context(), user.ID, tokenHash, expiresAt, clientIP(r), r.UserAgent()); err != nil {
+	expiresAt := now.Add(s.cfg.SessionTTL)
+	if err := s.store.CreateSession(r.Context(), user.ID, tokenHash, expiresAt, ip, r.UserAgent()); err != nil {
 		slog.Error("session creation failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
 			"could not create session")
 		return
 	}
-	s.recordAudit(r.Context(), user.Name, "login_success", clientIP(r))
+	s.recordAudit(r.Context(), user.Name, "login_success", user.Name, ip)
 	writeOK(w, map[string]any{
 		"token":      rawToken,
 		"token_type": "Bearer",
 		"expires_at": expiresAt.Format(time.RFC3339),
 		"user":       userPayload(user),
+	})
+}
+
+// writeLoginLocked returns a clear lockout error without revealing whether the
+// submitted account exists. Both known and unknown accounts receive the same
+// status, code and message once the failure threshold is reached.
+func writeLoginLocked(w http.ResponseWriter, retryAfter time.Duration) {
+	seconds := int64(retryAfter.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{
+		"ok":                  false,
+		"code":                "login_locked",
+		"message":             "too many failed login attempts; account temporarily locked",
+		"retry_after_seconds": seconds,
 	})
 }
 
@@ -273,7 +371,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			"could not close session")
 		return
 	}
-	s.recordAudit(r.Context(), user.Name, "logout", clientIP(r))
+	s.recordAudit(r.Context(), user.Name, "logout", user.Name, clientIP(r))
 	writeOK(w, map[string]any{"revoked": true})
 }
 
@@ -293,14 +391,19 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-func (s *Server) recordAudit(ctx context.Context, userName, event, ip string) {
-	if err := s.store.RecordLoginEvent(ctx, userName, event, ip); err != nil {
+func (s *Server) recordAudit(ctx context.Context, userName, event, target, ip string) {
+	if _, err := s.store.RecordAuditEvent(ctx, store.AuditEventInput{
+		UserName: userName,
+		Event:    event,
+		Target:   target,
+		IP:       ip,
+	}); err != nil {
 		slog.Warn("could not record audit event", "event", event, "error", err)
 	}
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticate(w, r); !ok {
+	if _, _, ok := s.requireRole(w, r, RoleAdmin); !ok {
 		return
 	}
 	users, err := s.store.ListUsers(r.Context())
@@ -360,7 +463,7 @@ func validUserName(name string) bool {
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	actor, _, ok := s.authenticate(w, r)
+	actor, _, ok := s.requireRole(w, r, RoleAdmin)
 	if !ok {
 		return
 	}
@@ -388,11 +491,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Role == "" {
-		request.Role = "admin"
+		request.Role = RoleOperator
 	}
-	if request.Role != "admin" {
+	request.Role = strings.ToLower(request.Role)
+	if !validRole(request.Role) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_role",
-			"only the admin role is supported in this version")
+			"role must be one of: admin, operator, auditor")
 		return
 	}
 	if _, err := s.store.FindUserByName(r.Context(), request.Name); err == nil {
@@ -418,7 +522,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			"could not create user")
 		return
 	}
-	s.recordAudit(r.Context(), actor.Name, "user_created", clientIP(r))
+	s.recordAudit(r.Context(), actor.Name, "user_created", user.Name, clientIP(r))
 	writeOK(w, map[string]any{
 		"id":           user.ID,
 		"name":         user.Name,
@@ -429,7 +533,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
-	actor, _, ok := s.authenticate(w, r)
+	actor, _, ok := s.requireRole(w, r, RoleAdmin)
 	if !ok {
 		return
 	}
@@ -470,12 +574,15 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 			"could not reset password")
 		return
 	}
-	s.recordAudit(r.Context(), actor.Name, "password_reset", clientIP(r))
+	if err := s.store.ClearLoginFailures(r.Context(), target.Name); err != nil {
+		slog.Warn("could not clear login failures after password reset", "error", err)
+	}
+	s.recordAudit(r.Context(), actor.Name, "password_reset", target.Name, clientIP(r))
 	writeOK(w, map[string]any{"reset": true, "user": target.Name})
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
-	_, tokenHash, ok := s.authenticate(w, r)
+	_, tokenHash, ok := s.requireRole(w, r, RoleAdmin, RoleOperator)
 	if !ok {
 		return
 	}
@@ -515,7 +622,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := s.requireRole(w, r, RoleAdmin)
 	if !ok {
 		return
 	}
@@ -532,9 +639,11 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := ""
+	targetUserName := ""
 	for _, session := range sessions {
 		if session.PublicID == publicID {
 			target = session.TokenHash
+			targetUserName = session.UserName
 			break
 		}
 	}
@@ -548,12 +657,12 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 			"could not revoke session")
 		return
 	}
-	s.recordAudit(r.Context(), user.Name, "session_revoked", clientIP(r))
+	s.recordAudit(r.Context(), user.Name, "session_revoked", targetUserName, clientIP(r))
 	writeOK(w, map[string]any{"revoked": true, "id": publicID})
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticate(w, r); !ok {
+	if _, _, ok := s.requireRole(w, r, RoleAdmin, RoleAuditor); !ok {
 		return
 	}
 	limit := 50
@@ -562,7 +671,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
-	events, err := s.store.ListLoginEvents(r.Context(), limit)
+	events, err := s.store.ListAuditEvents(r.Context(), limit)
 	if err != nil {
 		slog.Error("listing audit events failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
@@ -575,7 +684,10 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			"id":         event.ID,
 			"user_name":  event.UserName,
 			"event":      event.Event,
+			"target":     event.Target,
 			"ip":         event.IP,
+			"prev_hash":  event.PrevHash,
+			"hash":       event.Hash,
 			"created_at": event.CreatedAt.Format(time.RFC3339),
 		})
 	}

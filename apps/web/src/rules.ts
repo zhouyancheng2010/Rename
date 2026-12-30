@@ -17,6 +17,10 @@ export interface RuleItem {
   separator: string;
   position: "prefix" | "suffix" | "only";
   format: string;
+  seed: string;
+  counterScope: "global" | "parent";
+  delimiter: string;
+  trimFields: boolean;
 }
 
 export interface RuleTypeOption {
@@ -118,7 +122,7 @@ export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
       {
         value: "template",
         label: "自定义模板",
-        hint: "用 {name}、{ext}、{parent}、{index}、{date}、{size} 组合出完整文件名。",
+        hint: "用 {name}、{ext}、{parent}、{ancestor}、{depth}、{relpath}、{counter}、{uuid} 等组合出完整文件名。",
         example: "报告.pdf → 项目A-报告-01.pdf",
       },
     ],
@@ -144,6 +148,7 @@ export const RULE_LABELS: Record<RuleType, string> = {
   chinese_convert: "简繁体转换",
   pinyin: "中文转拼音",
   extension: "修改扩展名",
+  split_template: "按分隔符拆分重组",
 };
 
 export function ruleTypeLabel(type: RuleType): string {
@@ -192,6 +197,10 @@ const BASE_RULE: Omit<RuleItem, "id" | "type"> = {
   separator: "-",
   position: "prefix",
   format: "yyyyMMdd",
+  seed: "",
+  counterScope: "global",
+  delimiter: "-",
+  trimFields: false,
 };
 
 export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): RuleItem {
@@ -215,6 +224,8 @@ export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): R
       rule.padding = 3;
       rule.separator = "-";
       rule.position = "prefix";
+      rule.counterScope = "global";
+      rule.seed = "";
       break;
     case "date":
       rule.format = "yyyyMMdd";
@@ -223,6 +234,11 @@ export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): R
       break;
     case "template":
       rule.text = "{name}-{date:yyyyMMdd}{ext}";
+      break;
+    case "split_template":
+      rule.delimiter = "-";
+      rule.text = "{1}-{0}";
+      rule.trimFields = false;
       break;
     default:
       break;
@@ -246,6 +262,10 @@ export function createRuleFromApi(api: ApiRule): RuleItem {
   if (api.separator !== undefined) overrides.separator = api.separator;
   if (api.position !== undefined) overrides.position = api.position;
   if (api.format !== undefined) overrides.format = api.format;
+  if (api.seed !== undefined) overrides.seed = api.seed;
+  if (api.counter_scope !== undefined) overrides.counterScope = api.counter_scope;
+  if (api.delimiter !== undefined) overrides.delimiter = api.delimiter;
+  if (api.trim_fields !== undefined) overrides.trimFields = api.trim_fields;
   return createRule(api.type, overrides);
 }
 
@@ -282,6 +302,8 @@ export function ruleToApi(rule: RuleItem): ApiRule {
         position: rule.position,
         mode: rule.mode || "number",
         format: rule.format || "yyyyMMddHHmmss",
+        ...(rule.seed.trim() ? { seed: rule.seed.trim() } : {}),
+        ...(rule.counterScope === "parent" ? { counter_scope: "parent" as const } : {}),
       };
     case "name_list":
       return { type: rule.type, text: rule.text };
@@ -309,6 +331,13 @@ export function ruleToApi(rule: RuleItem): ApiRule {
       };
     case "template":
       return { type: rule.type, text: rule.text };
+    case "split_template":
+      return {
+        type: rule.type,
+        delimiter: rule.delimiter,
+        text: rule.text,
+        trim_fields: rule.trimFields,
+      };
   }
 }
 
@@ -352,6 +381,12 @@ export function validateRule(rule: RuleItem): string | null {
       if (rule.padding < 0 || rule.padding > 12) {
         return "补零位数必须在 0 到 12 之间";
       }
+      if (rule.seed.trim().length > 64) {
+        return "随机种子不能超过 64 个字符";
+      }
+      if (rule.counterScope !== "global" && rule.counterScope !== "parent") {
+        return "计数范围只能是全局或按父目录";
+      }
       return null;
     case "date":
       if (!rule.format) {
@@ -366,6 +401,15 @@ export function validateRule(rule: RuleItem): string | null {
         return "请输入模板内容";
       }
       return validateTemplateText(rule.text);
+    case "split_template": {
+      if (!rule.delimiter) {
+        return "请输入分隔符";
+      }
+      if (new TextEncoder().encode(rule.delimiter).length > 32) {
+        return "分隔符不能超过 32 个字节";
+      }
+      return validateSplitTemplateText(rule.text);
+    }
     case "name_list":
       return rule.text.trim() ? null : "请导入或输入名称列表";
     case "name_map":
@@ -385,12 +429,54 @@ const TEMPLATE_VARIABLES = new Set([
   "name",
   "ext",
   "parent",
+  "ancestor",
+  "depth",
+  "relpath",
   "index",
+  "counter",
+  "uuid",
   "date",
   "size",
   "pinyin",
   "meta",
 ]);
+
+const NO_ARG_TEMPLATE_VARIABLES = new Set([
+  "name",
+  "ext",
+  "parent",
+  "ancestor",
+  "depth",
+  "relpath",
+  "size",
+]);
+
+function validateCounterArgument(argument: string): string | null {
+  if (!argument || argument === "global" || argument === "parent") {
+    return null;
+  }
+  let mode = "global";
+  let paddingText = argument;
+  const colon = argument.indexOf(":");
+  if (colon >= 0) {
+    mode = argument.slice(0, colon);
+    paddingText = argument.slice(colon + 1);
+    if (mode !== "global" && mode !== "parent") {
+      return "计数器范围只能是 global 或 parent";
+    }
+    if (!paddingText) {
+      return "计数器补零位数必须是数字";
+    }
+  }
+  if (!/^[0-9]+$/.test(paddingText)) {
+    return "计数器补零位数必须是数字";
+  }
+  const padding = Number(paddingText);
+  if (!Number.isFinite(padding) || padding < 1 || padding > 12) {
+    return "计数器补零位数必须在 1 到 12 之间";
+  }
+  return null;
+}
 
 function validateTemplateText(text: string): string | null {
   let index = 0;
@@ -402,9 +488,30 @@ function validateTemplateText(text: string): string | null {
         return "模板变量未闭合";
       }
       const expression = text.slice(index + 1, close);
-      const name = expression.split(":")[0];
+      const colon = expression.indexOf(":");
+      const name = colon < 0 ? expression : expression.slice(0, colon);
+      const argument = colon < 0 ? "" : expression.slice(colon + 1);
       if (!TEMPLATE_VARIABLES.has(name)) {
         return `不支持的模板变量：{${expression}}`;
+      }
+      if (NO_ARG_TEMPLATE_VARIABLES.has(name) && colon >= 0) {
+        return `模板变量 {${name}} 不接受参数`;
+      }
+      if (name === "index" && argument) {
+        if (!/^[0-9]+$/.test(argument)) {
+          return "序号补零位数必须是数字";
+        }
+        const padding = Number(argument);
+        if (!Number.isFinite(padding) || padding < 1 || padding > 12) {
+          return "序号补零位数必须在 1 到 12 之间";
+        }
+      }
+      if (name === "counter") {
+        const problem = validateCounterArgument(argument);
+        if (problem) return problem;
+      }
+      if (name === "uuid" && argument.length > 64) {
+        return "UUID 种子不能超过 64 个字符";
       }
       index = close + 1;
     } else if (character === "}") {
@@ -412,6 +519,40 @@ function validateTemplateText(text: string): string | null {
     } else {
       index += 1;
     }
+  }
+  return null;
+}
+
+function validateSplitTemplateText(text: string): string | null {
+  if (!text) {
+    return "请输入重组模板";
+  }
+  let index = 0;
+  let sawField = false;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === "{") {
+      const close = text.indexOf("}", index + 1);
+      if (close < 0) {
+        return "字段变量未闭合";
+      }
+      const expression = text.slice(index + 1, close);
+      if (!/^[0-9]+$/.test(expression)) {
+        return `字段变量必须写成 {0}、{1} 这样的形式：{${expression}}`;
+      }
+      if (Number(expression) > 999) {
+        return "字段序号不能超过 999";
+      }
+      sawField = true;
+      index = close + 1;
+    } else if (character === "}") {
+      return "模板中存在多余的 }";
+    } else {
+      index += 1;
+    }
+  }
+  if (!sawField) {
+    return "模板至少要引用一个字段，例如 {1}-{0}";
   }
   return null;
 }
@@ -440,6 +581,7 @@ const NUMBER_MODES: Record<string, string> = {
   alpha: "字母",
   random: "随机字符",
   time: "时间",
+  uuid: "UUID v4",
 };
 
 const CHINESE_MODES: Record<string, string> = {
@@ -472,6 +614,13 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
     case "add_suffix":
       return [{ label: "文本", value: rule.text ?? "", code: true }];
     case "numbering":
+      if (rule.mode === "uuid") {
+        return [
+          { value: "UUID v4" },
+          ...(rule.seed ? [{ label: "种子", value: rule.seed, code: true }] : []),
+          { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
+        ];
+      }
       if ((rule.mode ?? "number") !== "number") {
         return [
           { value: NUMBER_MODES[rule.mode ?? "number"] ?? rule.mode ?? "数字" },
@@ -479,7 +628,13 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
             ? [{ label: "格式", value: rule.format ?? "yyyyMMdd", code: true }]
             : []),
           ...(rule.mode === "random"
-            ? [{ label: "位数", value: String(rule.padding ?? 6) }]
+            ? [
+                { label: "位数", value: String(rule.random_length || rule.padding || 6) },
+                ...(rule.seed ? [{ label: "种子", value: rule.seed, code: true }] : []),
+              ]
+            : []),
+          ...(rule.mode === "alpha" && rule.counter_scope === "parent"
+            ? [{ value: "按父目录重置" }]
             : []),
           { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
         ];
@@ -489,6 +644,8 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
         { label: "步长", value: String(rule.step ?? 1) },
         { label: "补零", value: `${rule.padding ?? 0} 位` },
         { label: "分隔符", value: rule.separator ?? "-", code: true },
+        ...(rule.counter_scope === "parent" ? [{ value: "按父目录重置" }] : []),
+        ...(rule.seed ? [{ label: "种子", value: rule.seed, code: true }] : []),
         { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
       ];
     case "date":
@@ -499,6 +656,12 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
       ];
     case "template":
       return [{ label: "模板", value: rule.text ?? "", code: true }];
+    case "split_template":
+      return [
+        { label: "分隔符", value: rule.delimiter ?? "", code: true },
+        { label: "模板", value: rule.text ?? "", code: true },
+        ...(rule.trim_fields ? [{ value: "去除字段首尾空格" }] : []),
+      ];
     case "parent_name":
       return [];
     case "name_list": {

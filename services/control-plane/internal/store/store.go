@@ -44,15 +44,6 @@ type SessionInfo struct {
 	LastSeenAt  time.Time
 }
 
-// LoginEvent is one entry in the login audit trail.
-type LoginEvent struct {
-	ID        int64
-	UserName  string
-	Event     string
-	IP        string
-	CreatedAt time.Time
-}
-
 // Store wraps the PostgreSQL connection pool.
 type Store struct {
 	pool *pgxpool.Pool
@@ -93,13 +84,22 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
 
-// Migrate creates the M0 schema. It is intentionally idempotent.
+// migrationLockKey serialises schema migrations across server instances.
+const migrationLockKey int64 = 2026123002
+
+// Migrate creates and upgrades the control-plane schema. It is intentionally
+// idempotent and safe to run against databases created by earlier releases:
+// legacy login_events rows are preserved and their hash chain is backfilled.
 func (s *Store) Migrate(ctx context.Context) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin migration: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("lock migration: %w", err)
+	}
 
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS users (
@@ -129,14 +129,119 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`,
 		`CREATE INDEX IF NOT EXISTS login_events_created_at_idx ON login_events(created_at DESC)`,
+		`ALTER TABLE login_events ADD COLUMN IF NOT EXISTS target TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE login_events ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE login_events ADD COLUMN IF NOT EXISTS hash TEXT NOT NULL DEFAULT ''`,
+		`CREATE TABLE IF NOT EXISTS login_attempts (
+			account_key TEXT PRIMARY KEY,
+			failed_count INTEGER NOT NULL DEFAULT 0,
+			locked_until TIMESTAMPTZ,
+			last_failed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
+		`CREATE TABLE IF NOT EXISTS agents (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			description TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'pending',
+			registration_code_hash TEXT NOT NULL,
+			registration_code_prefix TEXT NOT NULL,
+			registration_code_expires_at TIMESTAMPTZ NOT NULL,
+			registration_code_used_at TIMESTAMPTZ,
+			token_hash TEXT NOT NULL DEFAULT '',
+			token_prefix TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			registered_at TIMESTAMPTZ,
+			last_seen_at TIMESTAMPTZ,
+			revoked_at TIMESTAMPTZ,
+			revoked_by TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS agents_registration_code_hash_idx ON agents(registration_code_hash)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS agents_token_hash_idx ON agents(token_hash) WHERE token_hash <> ''`,
+		// Migrations and backfills need to update legacy rows, so remove the
+		// append-only guard first and recreate it after the backfill.
+		`DROP TRIGGER IF EXISTS login_events_append_only ON login_events`,
 	}
 	for _, statement := range statements {
 		if _, err := tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("apply migration: %w", err)
 		}
 	}
+	if err := backfillAuditChain(ctx, tx); err != nil {
+		return err
+	}
+	appendOnlyStatements := []string{
+		`CREATE OR REPLACE FUNCTION login_events_append_only() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'login_events is append-only' USING ERRCODE = '55000';
+		END;
+		$$ LANGUAGE plpgsql`,
+		`CREATE TRIGGER login_events_append_only
+		 BEFORE UPDATE OR DELETE ON login_events
+		 FOR EACH ROW EXECUTE FUNCTION login_events_append_only()`,
+	}
+	for _, statement := range appendOnlyStatements {
+		if _, err := tx.Exec(ctx, statement); err != nil {
+			return fmt.Errorf("apply audit append-only guard: %w", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit migration: %w", err)
+	}
+	return nil
+}
+
+// backfillAuditChain computes hashes for login_events rows written before the
+// hash chain existed. Rows that already have a hash are treated as anchors so
+// the migration is idempotent.
+func backfillAuditChain(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx,
+		`SELECT id, user_name, event, target, ip, prev_hash, hash, created_at
+		 FROM login_events ORDER BY id ASC`)
+	if err != nil {
+		return fmt.Errorf("read legacy audit events: %w", err)
+	}
+	type legacyRow struct {
+		id        int64
+		userName  string
+		event     string
+		target    string
+		ip        string
+		prevHash  string
+		hash      string
+		createdAt time.Time
+	}
+	legacy := make([]legacyRow, 0, 64)
+	for rows.Next() {
+		var row legacyRow
+		if err := rows.Scan(&row.id, &row.userName, &row.event, &row.target,
+			&row.ip, &row.prevHash, &row.hash, &row.createdAt); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan legacy audit event: %w", err)
+		}
+		legacy = append(legacy, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate legacy audit events: %w", err)
+	}
+	rows.Close()
+
+	prevHash := GenesisAuditHash
+	for _, row := range legacy {
+		if row.hash != "" {
+			prevHash = row.hash
+			continue
+		}
+		hash := ComputeAuditHash(prevHash, row.createdAt, row.userName, row.event, row.target, row.ip)
+		if _, err := tx.Exec(ctx,
+			`UPDATE login_events SET prev_hash = $2, hash = $3 WHERE id = $1`,
+			row.id, prevHash, hash,
+		); err != nil {
+			return fmt.Errorf("backfill audit event %d: %w", row.id, err)
+		}
+		prevHash = hash
 	}
 	return nil
 }
@@ -146,6 +251,17 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	var count int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count users: %w", err)
+	}
+	return count, nil
+}
+
+// CountAdmins returns the number of accounts with the admin role. The server
+// refuses to start without at least one administrator.
+func (s *Store) CountAdmins(ctx context.Context) (int, error) {
+	var count int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM users WHERE role = 'admin'`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count admins: %w", err)
 	}
 	return count, nil
 }
@@ -327,41 +443,4 @@ func (s *Store) FindUserByID(ctx context.Context, userID string) (User, error) {
 		return User{}, fmt.Errorf("find user by id: %w", err)
 	}
 	return user, nil
-}
-
-// RecordLoginEvent appends one audit trail entry. Failures are reported so the
-// caller can log them, but must not block authentication.
-func (s *Store) RecordLoginEvent(ctx context.Context, userName, event, ip string) error {
-	if _, err := s.pool.Exec(ctx,
-		`INSERT INTO login_events(user_name, event, ip) VALUES($1, $2, $3)`,
-		userName, event, ip); err != nil {
-		return fmt.Errorf("record login event: %w", err)
-	}
-	return nil
-}
-
-// ListLoginEvents returns the most recent audit entries.
-func (s *Store) ListLoginEvents(ctx context.Context, limit int) ([]LoginEvent, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	rows, err := s.pool.Query(ctx,
-		`SELECT id, user_name, event, ip, created_at
-		 FROM login_events ORDER BY created_at DESC LIMIT $1`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list login events: %w", err)
-	}
-	defer rows.Close()
-	events := make([]LoginEvent, 0, limit)
-	for rows.Next() {
-		var event LoginEvent
-		if err := rows.Scan(&event.ID, &event.UserName, &event.Event, &event.IP, &event.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scan login event: %w", err)
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate login events: %w", err)
-	}
-	return events, nil
 }

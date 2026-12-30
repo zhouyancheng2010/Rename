@@ -69,7 +69,8 @@ export type RuleType =
   | "delete_position"
   | "chinese_convert"
   | "pinyin"
-  | "extension";
+  | "extension"
+  | "split_template";
 
 export interface ApiRule {
   type: RuleType;
@@ -87,6 +88,11 @@ export interface ApiRule {
   separator?: string;
   position?: "prefix" | "suffix" | "only";
   format?: string;
+  seed?: string;
+  counter_scope?: "global" | "parent";
+  random_length?: number;
+  delimiter?: string;
+  trim_fields?: boolean;
 }
 
 export type TargetKind = "file" | "directory" | "mixed";
@@ -94,6 +100,8 @@ export type TargetKind = "file" | "directory" | "mixed";
 export interface Filters {
   include?: string[];
   exclude?: string[];
+  include_regex?: string[];
+  exclude_regex?: string[];
   extensions?: string[];
   min_size?: number;
   max_size?: number;
@@ -269,6 +277,8 @@ function hasFilters(filters?: Filters): boolean {
   return (
     (filters.include?.length ?? 0) > 0 ||
     (filters.exclude?.length ?? 0) > 0 ||
+    (filters.include_regex?.length ?? 0) > 0 ||
+    (filters.exclude_regex?.length ?? 0) > 0 ||
     (filters.extensions?.length ?? 0) > 0 ||
     Boolean(filters.min_size) ||
     Boolean(filters.max_size) ||
@@ -485,6 +495,70 @@ export interface MakeFoldersResult {
 
 export function makeFolders(body: MakeFoldersRequest): Promise<MakeFoldersResult> {
   return request<MakeFoldersResult>("/fs/mkdir", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export interface CollectRequest {
+  paths: string[];
+  rules?: ApiRule[];
+  group_regex?: string;
+  group_from_path?: boolean;
+  group_case_insensitive?: boolean;
+  group_fallback?: "parent" | "file";
+  time_basis?: "modified" | "created";
+  output?: OutputOptions;
+  conflict?: ConflictOptions;
+}
+
+export interface CollectItem {
+  index: number;
+  source: string;
+  group: string;
+  selected: boolean;
+  is_latest: boolean;
+  modified: number;
+  created: number;
+  time_iso: string;
+  time_fallback: boolean;
+  tie_break: boolean;
+  new_name: string;
+  target: string;
+  status: "ready" | "conflict" | "error" | "skipped";
+  code: string;
+  reason: string;
+  replace_existing: boolean;
+}
+
+export interface CollectResult {
+  ok: boolean;
+  dry_run: boolean;
+  time_basis: "modified" | "created";
+  group_regex: string;
+  items: CollectItem[];
+  summary: {
+    groups: number;
+    selected: number;
+    skipped: number;
+    ready: number;
+    conflict: number;
+    error: number;
+    tied_groups: number;
+    replace: number;
+  };
+  job?: Job;
+}
+
+export function collectPreview(body: CollectRequest): Promise<CollectResult> {
+  return request<CollectResult>("/collect/preview", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function collectApply(body: CollectRequest): Promise<CollectResult> {
+  return request<CollectResult>("/collect/apply", {
     method: "POST",
     body: JSON.stringify(body),
   });

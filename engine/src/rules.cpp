@@ -1,6 +1,7 @@
 #include "renamehub/rules.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <regex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -33,6 +35,14 @@ constexpr std::size_t kMaxNameListLength = 4 * 1024 * 1024;
 constexpr int kMaxNumberStart = 999999;
 constexpr int kMaxNumberStep = 10000;
 constexpr int kMaxNumberPadding = 12;
+constexpr std::size_t kMaxSeedLength = 64;
+constexpr int kMaxRandomLength = 64;
+constexpr std::size_t kMaxDelimiterLength = 32;
+constexpr std::size_t kMaxRegexFilterPatterns = 64;
+constexpr std::size_t kMaxRegexFilterLength = 1024;
+constexpr int kMaxSplitFieldIndex = 999;
+
+std::atomic<std::uint64_t> g_rule_set_generation{0};
 
 struct PinyinEntry {
   std::uint32_t code;
@@ -207,6 +217,30 @@ bool ReadBoolField(const nlohmann::json& item, const char* key, bool fallback,
     return false;
   }
   out = item[key].get<bool>();
+  return true;
+}
+
+bool ReadSeedField(const nlohmann::json& item, const char* key, std::string& out,
+                   std::string& message) {
+  if (!item.contains(key) || item[key].is_null()) {
+    return true;
+  }
+  std::string value;
+  if (item[key].is_string()) {
+    value = item[key].get<std::string>();
+  } else if (item[key].is_number_unsigned()) {
+    value = std::to_string(item[key].get<unsigned long long>());
+  } else if (item[key].is_number_integer()) {
+    value = std::to_string(item[key].get<long long>());
+  } else {
+    message = std::string(key) + " must be a string or an integer";
+    return false;
+  }
+  if (value.size() > kMaxSeedLength) {
+    message = std::string(key) + " is too long";
+    return false;
+  }
+  out = value;
   return true;
 }
 
@@ -416,11 +450,43 @@ std::string FormatMetaDate(const std::string& compact,
 
 std::string ResolveMetaField(const MetadataInfo& info, const std::string& field,
                              const std::string& format) {
+  const auto formatDouble = [](double value, int decimals) {
+    if (value <= 0.0) {
+      return std::string();
+    }
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
+    std::string output = buffer;
+    while (!output.empty() && output.back() == '0') {
+      output.pop_back();
+    }
+    if (!output.empty() && output.back() == '.') {
+      output.pop_back();
+    }
+    return output;
+  };
   if (field == "title") return info.title;
   if (field == "author") return info.author;
   if (field == "subject") return info.subject;
   if (field == "make") return info.make;
   if (field == "model") return info.model;
+  if (field == "artist") return info.artist;
+  if (field == "album") return info.album;
+  if (field == "track") return info.track;
+  if (field == "year") return info.year;
+  if (field == "duration") return formatDouble(info.duration, 2);
+  if (field == "codec") return info.codec;
+  if (field == "frame_rate") return formatDouble(info.frame_rate, 3);
+  if (field == "font_family") return info.font_family;
+  if (field == "font_subfamily") return info.font_subfamily;
+  if (field == "font_full_name") return info.font_full_name;
+  if (field == "gps") return info.gps;
+  if (field == "gps_latitude") {
+    return info.has_gps ? formatDouble(info.gps_latitude, 6) : std::string();
+  }
+  if (field == "gps_longitude") {
+    return info.has_gps ? formatDouble(info.gps_longitude, 6) : std::string();
+  }
   if (field == "created") return FormatMetaDate(info.created, format);
   if (field == "modified") return FormatMetaDate(info.modified, format);
   if (field == "taken") return FormatMetaDate(info.taken, format);
@@ -530,17 +596,36 @@ std::string AlphaNumber(int number) {
   return result;
 }
 
-std::string RandomToken(std::size_t item_index, int length) {
+std::uint64_t SeedState(const std::string& seed, std::size_t item_index) {
+  std::uint64_t state =
+      0x9e3779b97f4a7c15ULL ^ (static_cast<std::uint64_t>(item_index) + 1) *
+                                   0xbf58476d1ce4e5b9ULL;
+  if (!seed.empty()) {
+    // FNV-1a over the seed, then mix so nearby seeds diverge immediately.
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char byte : seed) {
+      hash ^= byte;
+      hash *= 1099511628211ULL;
+    }
+    state ^= hash;
+    state += 0x9e3779b97f4a7c15ULL;
+    state = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    state = (state ^ (state >> 27)) * 0x94d049bb133111ebULL;
+    state ^= state >> 31;
+  }
+  return state;
+}
+
+std::string RandomToken(std::size_t item_index, int length,
+                        const std::string& seed) {
   if (length <= 0) {
     length = 6;
   }
-  if (length > 32) {
-    length = 32;
+  if (length > kMaxRandomLength) {
+    length = kMaxRandomLength;
   }
   static const char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
-  std::uint64_t state =
-      0x9e3779b97f4a7c15ULL ^ (static_cast<std::uint64_t>(item_index) + 1) *
-                                    0xbf58476d1ce4e5b9ULL;
+  std::uint64_t state = SeedState(seed, item_index);
   std::string token;
   token.reserve(static_cast<std::size_t>(length));
   for (int index = 0; index < length; ++index) {
@@ -550,6 +635,39 @@ std::string RandomToken(std::size_t item_index, int length) {
     token.push_back(kAlphabet[state % (sizeof(kAlphabet) - 1)]);
   }
   return token;
+}
+
+std::string GenerateUuidV4(const std::string& seed, std::size_t item_index) {
+  std::uint64_t state = SeedState(seed, item_index);
+  const auto next = [&state]() {
+    state += 0x9e3779b97f4a7c15ULL;
+    std::uint64_t value = state;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+  };
+  unsigned char bytes[16];
+  for (int word = 0; word < 2; ++word) {
+    const std::uint64_t value = next();
+    for (int offset = 0; offset < 8; ++offset) {
+      bytes[word * 8 + offset] =
+          static_cast<unsigned char>((value >> (offset * 8)) & 0xFF);
+    }
+  }
+  // RFC 4122 version 4 and variant 10xx.
+  bytes[6] = static_cast<unsigned char>((bytes[6] & 0x0F) | 0x40);
+  bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3F) | 0x80);
+  static const char kHex[] = "0123456789abcdef";
+  std::string text;
+  text.reserve(36);
+  for (int index = 0; index < 16; ++index) {
+    if (index == 4 || index == 6 || index == 8 || index == 10) {
+      text.push_back('-');
+    }
+    text.push_back(kHex[bytes[index] >> 4]);
+    text.push_back(kHex[bytes[index] & 0x0F]);
+  }
+  return text;
 }
 
 std::string CurrentLocalTimeText(const std::string& format) {
@@ -633,6 +751,67 @@ bool IsDigits(const std::string& value) {
   return true;
 }
 
+struct CounterSpec {
+  bool parent = false;
+  int padding = 0;
+};
+
+bool ParsePaddingText(const std::string& text, int& padding, std::string& message,
+                      const char* label) {
+  if (text.empty()) {
+    padding = 0;
+    return true;
+  }
+  if (!IsDigits(text)) {
+    message = std::string(label) + " must be a number";
+    return false;
+  }
+  int value = 0;
+  for (const char digit : text) {
+    value = value * 10 + (digit - '0');
+    if (value > 12) {
+      break;
+    }
+  }
+  if (value < 1 || value > 12) {
+    message = std::string(label) + " must be between 1 and 12";
+    return false;
+  }
+  padding = value;
+  return true;
+}
+
+// {counter}, {counter:3}, {counter:parent}, {counter:parent:3} and the
+// explicit {counter:global[:3]} spelling.
+bool ParseCounterSpec(const std::string& argument, CounterSpec& spec,
+                      std::string& message) {
+  spec = CounterSpec{};
+  if (argument.empty() || argument == "global") {
+    return true;
+  }
+  if (argument == "parent") {
+    spec.parent = true;
+    return true;
+  }
+  std::string mode = "global";
+  std::string paddingText = argument;
+  const std::size_t colon = argument.find(':');
+  if (colon != std::string::npos) {
+    mode = argument.substr(0, colon);
+    paddingText = argument.substr(colon + 1);
+    if (mode != "global" && mode != "parent") {
+      message = "counter scope must be global or parent";
+      return false;
+    }
+    if (paddingText.empty()) {
+      message = "counter padding must be a number";
+      return false;
+    }
+  }
+  spec.parent = mode == "parent";
+  return ParsePaddingText(paddingText, spec.padding, message, "counter padding");
+}
+
 bool ParseTemplate(const std::string& text,
                    std::vector<TemplateToken>& tokens,
                    std::string& message) {
@@ -666,7 +845,9 @@ bool ParseTemplate(const std::string& text,
         token.argument = expression.substr(colon + 1);
       }
       if (token.name == "name" || token.name == "ext" ||
-          token.name == "parent" || token.name == "size") {
+          token.name == "parent" || token.name == "size" ||
+          token.name == "ancestor" || token.name == "depth" ||
+          token.name == "relpath") {
         if (!token.argument.empty()) {
           message = "template variable " + token.name +
                     " does not take an argument";
@@ -704,6 +885,16 @@ bool ParseTemplate(const std::string& text,
           message = "pinyin argument must be full or initials";
           return false;
         }
+      } else if (token.name == "counter") {
+        CounterSpec spec;
+        if (!ParseCounterSpec(token.argument, spec, message)) {
+          return false;
+        }
+      } else if (token.name == "uuid") {
+        if (token.argument.size() > kMaxSeedLength) {
+          message = "uuid seed is too long";
+          return false;
+        }
       } else if (token.name == "meta") {
         const std::size_t metaColon = token.argument.find(':');
         const std::string head =
@@ -715,7 +906,10 @@ bool ParseTemplate(const std::string& text,
             metaBar == std::string::npos ? head : head.substr(0, metaBar);
         static const char* kMetaFields[] = {
             "title", "author", "subject", "created", "modified",
-            "taken", "make",   "model",   "width",   "height"};
+            "taken", "make",   "model",   "width",   "height",
+            "artist", "album", "track",   "year",    "duration",
+            "codec",  "frame_rate", "font_family", "font_subfamily",
+            "font_full_name", "gps", "gps_latitude", "gps_longitude"};
         bool known = false;
         for (const char* candidate : kMetaFields) {
           if (field == candidate) {
@@ -762,11 +956,281 @@ bool ValidateTemplate(const std::string& text, std::string& message) {
   return ParseTemplate(text, tokens, message);
 }
 
+bool ValidateSplitTemplate(const std::string& text, std::string& message) {
+  if (text.size() > kMaxTemplateLength) {
+    message = "split template is too long";
+    return false;
+  }
+  bool sawField = false;
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const char character = text[index];
+    if (character == '{') {
+      const std::size_t close = text.find('}', index + 1);
+      if (close == std::string::npos) {
+        message = "unclosed field variable";
+        return false;
+      }
+      const std::string expression = text.substr(index + 1, close - index - 1);
+      if (!IsDigits(expression)) {
+        message = "split template fields must look like {0}, {1}, ...";
+        return false;
+      }
+      int field = 0;
+      for (const char digit : expression) {
+        field = field * 10 + (digit - '0');
+        if (field > kMaxSplitFieldIndex) {
+          break;
+        }
+      }
+      if (field > kMaxSplitFieldIndex) {
+        message = "split template field index is too large";
+        return false;
+      }
+      sawField = true;
+      index = close + 1;
+    } else if (character == '}') {
+      message = "unexpected '}' in split template";
+      return false;
+    } else {
+      ++index;
+    }
+  }
+  if (!sawField) {
+    message = "split template must reference at least one field";
+    return false;
+  }
+  return true;
+}
+
+std::vector<std::string> SplitLiteral(const std::string& input,
+                                      const std::string& delimiter) {
+  std::vector<std::string> fields;
+  if (delimiter.empty()) {
+    fields.push_back(input);
+    return fields;
+  }
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t found = input.find(delimiter, start);
+    if (found == std::string::npos) {
+      fields.push_back(input.substr(start));
+      break;
+    }
+    fields.push_back(input.substr(start, found - start));
+    start = found + delimiter.size();
+  }
+  return fields;
+}
+
+std::vector<std::string> PathComponents(const std::filesystem::path& path) {
+  // Split lexically instead of relying on std::filesystem::path iteration so
+  // UNC share roots behave consistently across standard library versions.
+  std::string text = PathToUtf8(path.lexically_normal());
+  std::replace(text.begin(), text.end(), '\\', '/');
+  // Strip extended-length prefixes: \\?\C:\... and \\?\UNC\server\share\...
+  if (text.rfind("//?/", 0) == 0) {
+    text.erase(0, 4);
+    if (text.rfind("UNC/", 0) == 0 || text.rfind("unc/", 0) == 0) {
+      text = "//" + text.substr(4);
+    }
+  }
+  if (text.rfind("//", 0) == 0) {
+    // UNC path: skip the server and share components.
+    std::size_t position = 2;
+    for (int skip = 0; skip < 2; ++skip) {
+      const std::size_t separator = text.find('/', position);
+      if (separator == std::string::npos) {
+        position = text.size();
+        break;
+      }
+      position = separator + 1;
+    }
+    text.erase(0, position);
+  } else if (text.size() >= 2 && text[1] == ':') {
+    text.erase(0, 2);
+    while (!text.empty() && text.front() == '/') {
+      text.erase(text.begin());
+    }
+  } else {
+    while (!text.empty() && text.front() == '/') {
+      text.erase(text.begin());
+    }
+  }
+  std::vector<std::string> components;
+  std::size_t start = 0;
+  while (start <= text.size()) {
+    std::size_t end = text.find('/', start);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    const std::string part = text.substr(start, end - start);
+    if (!part.empty() && part != ".") {
+      if (part == "..") {
+        if (!components.empty()) {
+          components.pop_back();
+        }
+      } else {
+        components.push_back(part);
+      }
+    }
+    if (end == text.size()) {
+      break;
+    }
+    start = end + 1;
+  }
+  return components;
+}
+
+bool PathComponentEquals(const std::string& left, const std::string& right) {
+#ifdef _WIN32
+  return LowerAsciiString(left) == LowerAsciiString(right);
+#else
+  return left == right;
+#endif
+}
+
+std::string SanitizePathComponent(const std::string& value) {
+  std::string result;
+  result.reserve(value.size());
+  for (const unsigned char character : value) {
+    if (character < 32 || character == '<' || character == '>' ||
+        character == ':' || character == '"' || character == '/' ||
+        character == '\\' || character == '|' || character == '?' ||
+        character == '*') {
+      result.push_back('_');
+    } else {
+      result.push_back(static_cast<char>(character));
+    }
+  }
+  return result;
+}
+
+struct RelativeDirInfo {
+  std::string relpath;
+  int depth = 0;
+};
+
+RelativeDirInfo ComputeRelativeDirInfo(const std::filesystem::path& source,
+                                       const std::string& base_dir) {
+  std::vector<std::string> parts = PathComponents(source.parent_path());
+  if (!base_dir.empty()) {
+    const std::vector<std::string> base_parts =
+        PathComponents(Utf8ToPath(base_dir));
+    if (!base_parts.empty() && base_parts.size() <= parts.size()) {
+      bool matches = true;
+      for (std::size_t index = 0; index < base_parts.size(); ++index) {
+        if (!PathComponentEquals(base_parts[index], parts[index])) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        parts.erase(parts.begin(),
+                    parts.begin() + static_cast<std::ptrdiff_t>(base_parts.size()));
+      }
+    }
+  }
+  RelativeDirInfo info;
+  info.depth = static_cast<int>(parts.size());
+  for (const std::string& part : parts) {
+    const std::string safe = SanitizePathComponent(part);
+    if (safe.empty()) {
+      continue;
+    }
+    if (!info.relpath.empty()) {
+      info.relpath.push_back('_');
+    }
+    info.relpath += safe;
+  }
+  return info;
+}
+
+std::string ParentCounterKey(const std::filesystem::path& source) {
+  std::string key = PathToUtf8(source.parent_path().lexically_normal());
+  while (key.size() > 3 && (key.back() == '\\' || key.back() == '/')) {
+    key.pop_back();
+  }
+#ifdef _WIN32
+  key = LowerAsciiString(key);
+#endif
+  return key;
+}
+
+struct ParentCounterState {
+  bool active = false;
+  const RuleSet* rules = nullptr;
+  std::uint64_t generation = 0;
+  std::size_t last_index = 0;
+  std::unordered_map<std::string, std::size_t> counters;
+};
+
+thread_local ParentCounterState g_parent_counter_state;
+
+bool TemplateUsesParentCounter(const std::string& text) {
+  std::vector<TemplateToken> tokens;
+  std::string parseMessage;
+  if (!ParseTemplate(text, tokens, parseMessage)) {
+    return false;
+  }
+  for (const TemplateToken& token : tokens) {
+    if (!token.variable || token.name != "counter") {
+      continue;
+    }
+    CounterSpec spec;
+    std::string specMessage;
+    if (ParseCounterSpec(token.argument, spec, specMessage) && spec.parent) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RuleSetUsesParentCounters(const RuleSet& rules) {
+  for (const RuleOp& op : rules.ops) {
+    if (op.type == "numbering" && op.counter_scope == "parent" &&
+        (op.mode.empty() || op.mode == "number" || op.mode == "alpha")) {
+      return true;
+    }
+    if (op.type == "template" &&
+        op.text.find("counter") != std::string::npos &&
+        TemplateUsesParentCounter(op.text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PrepareParentCounterState(const RuleSet& rules, std::size_t item_index) {
+  ParentCounterState& state = g_parent_counter_state;
+  const bool same_rules =
+      state.generation == rules.generation &&
+      (rules.generation != 0 || state.rules == &rules);
+  const bool new_batch = !state.active || !same_rules || item_index == 0 ||
+                         item_index <= state.last_index;
+  if (new_batch) {
+    state.active = true;
+    state.rules = &rules;
+    state.generation = rules.generation;
+    state.counters.clear();
+  }
+  state.last_index = item_index;
+}
+
+std::size_t NextParentCounter(std::size_t op_index, const char* kind,
+                              const std::filesystem::path& source) {
+  ParentCounterState& state = g_parent_counter_state;
+  const std::string key = std::string(kind) + ":" + std::to_string(op_index) +
+                          ":" + ParentCounterKey(source);
+  return state.counters[key]++;
+}
+
 }  // namespace
 
 bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
                   std::string& code, std::string& message) {
   out.ops.clear();
+  out.generation = ++g_rule_set_generation;
   code.clear();
   message.clear();
   if (!rules.is_array()) {
@@ -870,13 +1334,25 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
                            "prefix", op.position, field_message);
       }
       if (ok) {
-        ok = ReadEnumField(item, "mode", {"number", "alpha", "random", "time"},
+        ok = ReadEnumField(item, "mode",
+                           {"number", "alpha", "random", "time", "uuid"},
                            "number", op.mode, field_message);
       }
       if (ok) {
         op.format = "yyyyMMddHHmmss";
         ok = ReadStringField(item, "format", op.format, false,
                              kMaxDateFormatLength, field_message);
+      }
+      if (ok) {
+        ok = ReadEnumField(item, "counter_scope", {"global", "parent"},
+                           "global", op.counter_scope, field_message);
+      }
+      if (ok) {
+        ok = ReadSeedField(item, "seed", op.seed, field_message);
+      }
+      if (ok) {
+        ok = ReadIntField(item, "random_length", 0, kMaxRandomLength, 0,
+                          op.random_length, field_message);
       }
     } else if (op.type == "name_list") {
       ok = ReadStringField(item, "text", op.text, true, kMaxNameListLength,
@@ -1023,6 +1499,20 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       if (ok) {
         ok = ValidateTemplate(op.text, field_message);
       }
+    } else if (op.type == "split_template") {
+      ok = ReadStringField(item, "delimiter", op.delimiter, true,
+                           kMaxDelimiterLength, field_message);
+      if (ok) {
+        ok = ReadStringField(item, "text", op.text, true, kMaxTemplateLength,
+                             field_message);
+      }
+      if (ok) {
+        ok = ValidateSplitTemplate(op.text, field_message);
+      }
+      if (ok) {
+        ok = ReadBoolField(item, "trim_fields", false, op.trim_fields,
+                           field_message);
+      }
     } else {
       ok = false;
       field_message = "unsupported rule type: " + op.type;
@@ -1038,7 +1528,10 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
 }
 
 NameOutcome ApplyRuleSet(const std::filesystem::path& source,
-                         const RuleSet& rules, std::size_t item_index) {
+                         const RuleSet& rules, const RuleContext& context) {
+  if (!context.has_parent_index && RuleSetUsesParentCounters(rules)) {
+    PrepareParentCounterState(rules, context.item_index);
+  }
   NameOutcome outcome;
   if (source.empty()) {
     outcome.code = "source_invalid";
@@ -1056,7 +1549,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
   // Folders are renamed as a whole name; they have no "extension" part.
   std::string stem = isDirectory ? oldName : PathToUtf8(filename.stem());
   std::string extension = isDirectory ? std::string() : PathToUtf8(filename.extension());
-  for (const RuleOp& op : rules.ops) {
+  for (std::size_t op_index = 0; op_index < rules.ops.size(); ++op_index) {
+    const RuleOp& op = rules.ops[op_index];
     if (op.type == "strip_prefix") {
       const std::string pattern =
           op.pattern.empty() ? std::string(kDefaultStripPattern) : op.pattern;
@@ -1118,12 +1612,27 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
     } else if (op.type == "trim") {
       stem = TrimAscii(stem, op.mode.empty() ? "both" : op.mode);
     } else if (op.type == "numbering") {
-      const int number = op.start + op.step * static_cast<int>(item_index);
+      const bool scoped_parent =
+          op.counter_scope == "parent" &&
+          (op.mode.empty() || op.mode == "number" || op.mode == "alpha");
+      std::size_t effective_index = context.item_index;
+      if (scoped_parent) {
+        effective_index = context.has_parent_index
+                              ? context.parent_index
+                              : NextParentCounter(op_index, "n", source);
+      }
+      const int number =
+          op.start + op.step * static_cast<int>(effective_index);
       std::string token;
       if (op.mode == "alpha") {
         token = AlphaNumber(number);
       } else if (op.mode == "random") {
-        token = RandomToken(item_index, op.padding > 0 ? op.padding : 6);
+        const int length = op.random_length > 0
+                               ? op.random_length
+                               : (op.padding > 0 ? op.padding : 6);
+        token = RandomToken(context.item_index, length, op.seed);
+      } else if (op.mode == "uuid") {
+        token = GenerateUuidV4(op.seed, context.item_index);
       } else if (op.mode == "time") {
         token = CurrentLocalTimeText(op.format);
       } else {
@@ -1146,12 +1655,12 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
           names.push_back(trimmed);
         }
       }
-      if (item_index >= names.size()) {
+      if (context.item_index >= names.size()) {
         outcome.code = "name_list_exhausted";
         outcome.message = "not enough names in the imported list";
         return outcome;
       }
-      const std::string imported = names[item_index];
+      const std::string imported = names[context.item_index];
       const FsPath importedPath = Utf8ToPath(imported);
       const std::string importedExtension = PathToUtf8(importedPath.extension());
       if (!importedExtension.empty()) {
@@ -1239,6 +1748,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       rendered.reserve(op.text.size() + 32);
       MetadataInfo metadata;
       bool metadataLoaded = false;
+      std::optional<RelativeDirInfo> relativeInfo;
+      std::optional<std::size_t> parentCounterValue;
       for (const TemplateToken& token : tokens) {
         if (!token.variable) {
           rendered += token.literal;
@@ -1256,12 +1767,53 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
             return outcome;
           }
           rendered += PathToUtf8(parent);
+        } else if (token.name == "ancestor") {
+          const std::filesystem::path grandparent =
+              source.parent_path().parent_path().filename();
+          if (grandparent.empty()) {
+            outcome.code = "ancestor_unavailable";
+            outcome.message = "source grandparent folder has no usable name";
+            return outcome;
+          }
+          rendered += PathToUtf8(grandparent);
+        } else if (token.name == "depth" || token.name == "relpath") {
+          if (!relativeInfo.has_value()) {
+            relativeInfo = ComputeRelativeDirInfo(source, context.base_dir);
+          }
+          if (token.name == "depth") {
+            rendered += std::to_string(relativeInfo->depth);
+          } else {
+            rendered += relativeInfo->relpath;
+          }
+        } else if (token.name == "counter") {
+          CounterSpec spec;
+          std::string specMessage;
+          if (!ParseCounterSpec(token.argument, spec, specMessage)) {
+            outcome.code = "invalid_rule";
+            outcome.message = specMessage;
+            return outcome;
+          }
+          std::size_t ordinal = context.item_index;
+          if (spec.parent) {
+            if (context.has_parent_index) {
+              ordinal = context.parent_index;
+            } else {
+              if (!parentCounterValue.has_value()) {
+                parentCounterValue = NextParentCounter(op_index, "t", source);
+              }
+              ordinal = *parentCounterValue;
+            }
+          }
+          rendered += FormatNumber(static_cast<int>(ordinal + 1), spec.padding);
+        } else if (token.name == "uuid") {
+          rendered += GenerateUuidV4(token.argument, context.item_index);
         } else if (token.name == "index") {
           int padding = 0;
           for (const char digit : token.argument) {
             padding = padding * 10 + (digit - '0');
           }
-          rendered += FormatNumber(static_cast<int>(item_index + 1), padding);
+          rendered +=
+              FormatNumber(static_cast<int>(context.item_index + 1), padding);
         } else if (token.name == "date") {
           std::tm modified{};
           if (!GetModifiedLocalTime(source, modified)) {
@@ -1315,9 +1867,73 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       if (stem.empty()) {
         outcome.code = "metadata_unavailable";
         outcome.message =
-            "template produced an empty name; check metadata variables or add a fallback";
+            "template produced an empty name; check template variables or add a fallback";
         return outcome;
       }
+    } else if (op.type == "split_template") {
+      const std::vector<std::string> fields = SplitLiteral(stem, op.delimiter);
+      std::string rendered;
+      rendered.reserve(op.text.size() + 32);
+      bool sawField = false;
+      std::size_t index = 0;
+      while (index < op.text.size()) {
+        const char character = op.text[index];
+        if (character == '{') {
+          const std::size_t close = op.text.find('}', index + 1);
+          if (close == std::string::npos) {
+            outcome.code = "invalid_rule";
+            outcome.message = "unclosed field variable";
+            return outcome;
+          }
+          const std::string expression =
+              op.text.substr(index + 1, close - index - 1);
+          if (!IsDigits(expression)) {
+            outcome.code = "invalid_rule";
+            outcome.message =
+                "split template fields must look like {0}, {1}, ...";
+            return outcome;
+          }
+          int field = 0;
+          for (const char digit : expression) {
+            field = field * 10 + (digit - '0');
+            if (field > kMaxSplitFieldIndex) {
+              break;
+            }
+          }
+          if (field > kMaxSplitFieldIndex) {
+            outcome.code = "invalid_rule";
+            outcome.message = "split template field index is too large";
+            return outcome;
+          }
+          if (field < static_cast<int>(fields.size())) {
+            std::string value = fields[static_cast<std::size_t>(field)];
+            if (op.trim_fields) {
+              value = TrimSpaces(value);
+            }
+            rendered += value;
+          }
+          sawField = true;
+          index = close + 1;
+        } else if (character == '}') {
+          outcome.code = "invalid_rule";
+          outcome.message = "unexpected '}' in split template";
+          return outcome;
+        } else {
+          rendered += character;
+          ++index;
+        }
+      }
+      if (!sawField) {
+        outcome.code = "invalid_rule";
+        outcome.message = "split template must reference at least one field";
+        return outcome;
+      }
+      if (rendered.empty()) {
+        outcome.code = "empty_result";
+        outcome.message = "split template produced an empty name";
+        return outcome;
+      }
+      stem = rendered;
     } else {
       outcome.code = "unsupported_rule";
       outcome.message = "unsupported rule type: " + op.type;
@@ -1341,6 +1957,160 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
   outcome.new_name = newName;
   outcome.changed = true;
   return outcome;
+}
+
+NameOutcome ApplyRuleSet(const std::filesystem::path& source,
+                         const RuleSet& rules, std::size_t item_index) {
+  RuleContext context;
+  context.item_index = item_index;
+  return ApplyRuleSet(source, rules, context);
+}
+
+std::vector<std::size_t> ComputeParentIndices(
+    const std::vector<std::string>& sources) {
+  std::vector<std::size_t> indices;
+  indices.reserve(sources.size());
+  std::unordered_map<std::string, std::size_t> counts;
+  for (const std::string& source : sources) {
+    const std::string key = ParentCounterKey(Utf8ToPath(source));
+    indices.push_back(counts[key]++);
+  }
+  return indices;
+}
+
+std::vector<NameOutcome> ApplyRuleSetBatch(
+    const std::vector<std::string>& sources, const RuleSet& rules,
+    const std::string& base_dir) {
+  const std::vector<std::size_t> parent_indices =
+      ComputeParentIndices(sources);
+  std::vector<NameOutcome> outcomes;
+  outcomes.reserve(sources.size());
+  for (std::size_t index = 0; index < sources.size(); ++index) {
+    RuleContext context;
+    context.item_index = index;
+    context.parent_index = parent_indices[index];
+    context.has_parent_index = true;
+    context.base_dir = base_dir;
+    outcomes.push_back(ApplyRuleSet(Utf8ToPath(sources[index]), rules, context));
+  }
+  return outcomes;
+}
+
+// Wiring points for include_regex/exclude_regex (planner.hpp, planner.cpp and
+// local_hub.cpp are outside the rules module and were intentionally not
+// edited):
+//   1. planner.hpp: add
+//        std::vector<std::string> include_regex;
+//        std::vector<std::string> exclude_regex;
+//      to rh::Filters.
+//   2. local_hub.cpp ParseRequest: after the ReadPatternList calls, invoke
+//        ParseRegexFilters(filtersJson, filters.include_regex,
+//                           filters.exclude_regex, filtersMessage)
+//      and return invalid_filters on failure.
+//   3. planner.cpp MatchesFilters: after the glob include/exclude checks,
+//      invoke MatchesRegexFilters(name, filters.include_regex,
+//      filters.exclude_regex, regexIncluded, message) and return false when
+//      !regexIncluded. Glob include and regex include are both required when
+//      present; either exclude group rejects the original file name.
+bool ValidateRegexPattern(const std::string& pattern, std::string& message) {
+  message.clear();
+  return ValidateRegex(pattern, message);
+}
+
+bool ParseRegexFilters(const nlohmann::json& filters,
+                       std::vector<std::string>& include_regex,
+                       std::vector<std::string>& exclude_regex,
+                       std::string& message) {
+  include_regex.clear();
+  exclude_regex.clear();
+  message.clear();
+  if (!filters.is_object()) {
+    message = "filters must be an object";
+    return false;
+  }
+  const auto read = [&](const char* key, std::vector<std::string>& out) {
+    if (!filters.contains(key) || filters[key].is_null()) {
+      return true;
+    }
+    const auto& value = filters[key];
+    if (value.is_string()) {
+      out.push_back(value.get<std::string>());
+    } else if (value.is_array()) {
+      for (const auto& entry : value) {
+        if (!entry.is_string()) {
+          message = std::string(key) + " patterns must be strings";
+          return false;
+        }
+        out.push_back(entry.get<std::string>());
+      }
+    } else {
+      message = std::string(key) + " must be a string or an array of strings";
+      return false;
+    }
+    if (out.size() > kMaxRegexFilterPatterns) {
+      message = std::string(key) + " has too many patterns";
+      return false;
+    }
+    for (const std::string& pattern : out) {
+      if (pattern.empty()) {
+        message = std::string(key) + " pattern must not be empty";
+        return false;
+      }
+      if (pattern.size() > kMaxRegexFilterLength) {
+        message = std::string(key) + " pattern is too long";
+        return false;
+      }
+      std::string regex_message;
+      if (!ValidateRegex(pattern, regex_message)) {
+        message = std::string(key) + ": " + regex_message;
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!read("include_regex", include_regex)) {
+    return false;
+  }
+  if (!read("exclude_regex", exclude_regex)) {
+    return false;
+  }
+  return true;
+}
+
+bool MatchesRegexFilters(const std::string& file_name,
+                         const std::vector<std::string>& include_regex,
+                         const std::vector<std::string>& exclude_regex,
+                         bool& included, std::string& message) {
+  included = true;
+  message.clear();
+  try {
+    if (!include_regex.empty()) {
+      bool matched = false;
+      for (const std::string& pattern : include_regex) {
+        const std::regex expression(pattern, std::regex::ECMAScript);
+        if (std::regex_search(file_name, expression)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        included = false;
+        return true;
+      }
+    }
+    for (const std::string& pattern : exclude_regex) {
+      const std::regex expression(pattern, std::regex::ECMAScript);
+      if (std::regex_search(file_name, expression)) {
+        included = false;
+        return true;
+      }
+    }
+  } catch (const std::regex_error& error) {
+    included = false;
+    message = std::string("invalid regular expression: ") + error.what();
+    return false;
+  }
+  return true;
 }
 
 }  // namespace rh

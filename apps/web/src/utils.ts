@@ -59,6 +59,21 @@ const CODE_TEXT: Record<string, string> = {
   unchanged: "名称不会发生变化",
   db_error: "本地任务存储异常",
   random_failed: "无法创建任务编号",
+  hash_mismatch: "复制后 SHA-256 校验不一致，已删除副本",
+  interrupted: "任务被中断，该项未执行；已成功项仍可撤销",
+  busy: "另一项改名/撤销操作正在进行，请稍后重试",
+  no_attribute: "请至少选择一项要修改的时间或属性",
+  invalid_time: "时间格式无效",
+  invalid_output: "保存方式设置无效",
+  output_dir_missing: "目标目录不存在",
+  output_inside_source: "目标目录不能位于被移动/复制的文件夹内部",
+  output_dir_invalid: "目标目录无效",
+  invalid_overrides: "逐项修改内容无效",
+  mkdir_failed: "创建文件夹失败",
+  create_failed: "创建文件失败",
+  parent_missing: "父目录不存在",
+  scan_failed: "扫描目录失败",
+  picker_failed: "无法打开系统选择框",
 };
 
 export function describeCode(code: string, fallback?: string): string {

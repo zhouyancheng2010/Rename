@@ -1032,6 +1032,27 @@ a {
   font-size: 12.5px;
 }
 
+.chain-status.is-ok {
+  color: var(--success);
+}
+
+.chain-status.is-bad {
+  color: var(--danger);
+}
+
+.agent-secret {
+  display: block;
+  padding: 10px 12px;
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-all;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  user-select: all;
+}
+
 .hint-bar {
   display: flex;
   align-items: flex-start;

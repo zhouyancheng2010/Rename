@@ -18,6 +18,7 @@
 #endif
 
 #include "renamehub/filesystem.hpp"
+#include "renamehub/collector.hpp"
 #include "renamehub/planner.hpp"
 #include "renamehub/version.hpp"
 
@@ -645,6 +646,146 @@ nlohmann::json LocalHub::Scan(const std::string& path, bool recursive,
   });
 }
 
+nlohmann::json LocalHub::Collect(const nlohmann::json& request, bool apply,
+                                 int& http_status, std::string& code,
+                                 std::string& message) {
+  std::vector<std::string> paths;
+  RuleSet rules;
+  Filters filters;
+  std::string rawRules;
+  bool allowDirectories = false;
+  bool allowFiles = true;
+  OutputOptions output;
+  ConflictOptions conflict;
+  NameOverrides overrides;
+  if (!ParseRequest(request, paths, rules, filters, rawRules, code, message,
+                    allowDirectories, allowFiles, output, conflict, overrides)) {
+    return MakeError(http_status, 422, code, message);
+  }
+  CollectOptions options;
+  options.group_regex = request.value("group_regex", std::string());
+  options.group_from_path = request.value("group_from_path", false);
+  options.group_case_insensitive =
+      request.value("group_case_insensitive", false);
+  const std::string fallback =
+      request.value("group_fallback", std::string("parent"));
+  if (fallback == "parent") {
+    options.group_fallback = GroupFallback::ParentDirectory;
+  } else if (fallback == "file") {
+    options.group_fallback = GroupFallback::FileName;
+  } else {
+    return MakeError(http_status, 422, "invalid_request",
+                     "group_fallback must be parent or file");
+  }
+  const std::string timeBasis =
+      request.value("time_basis", std::string("modified"));
+  if (timeBasis == "modified") {
+    options.time_basis = CollectTimeBasis::Modified;
+  } else if (timeBasis == "created") {
+    options.time_basis = CollectTimeBasis::Created;
+  } else {
+    return MakeError(http_status, 422, "invalid_request",
+                     "time_basis must be modified or created");
+  }
+  const bool hasOutput =
+      request.contains("output") && !request["output"].is_null();
+  options.output = hasOutput ? output : OutputOptions{"inplace"};
+  options.conflict = conflict;
+  options.rules = rules;
+  options.dry_run = true;
+  const CollectResult collected = CollectLatest(paths, options);
+  if (!collected.ok) {
+    return MakeError(http_status, 422,
+                     collected.code.empty() ? "collect_failed"
+                                            : collected.code,
+                     collected.message);
+  }
+  nlohmann::json items = nlohmann::json::array();
+  for (const CollectItem& item : collected.items) {
+    items.push_back({
+        {"index", item.index},
+        {"source", item.source},
+        {"group", item.group},
+        {"selected", item.selected},
+        {"is_latest", item.is_latest},
+        {"modified", item.modified},
+        {"created", item.created},
+        {"time_value", item.time_value},
+        {"modified_iso", item.modified_iso},
+        {"created_iso", item.created_iso},
+        {"time_iso", item.time_iso},
+        {"time_fallback", item.time_fallback},
+        {"tie_break", item.tie_break},
+        {"new_name", item.new_name},
+        {"target", item.target},
+        {"status", CollectStatusName(item.status)},
+        {"code", item.code},
+        {"reason", item.reason},
+        {"replace_existing", item.replace_existing},
+    });
+  }
+  nlohmann::json data = {
+      {"ok", true},
+      {"dry_run", true},
+      {"time_basis", CollectTimeBasisName(collected.time_basis)},
+      {"group_regex", collected.group_regex},
+      {"items", std::move(items)},
+      {"summary",
+       {
+           {"groups", collected.summary.groups},
+           {"selected", collected.summary.selected},
+           {"skipped", collected.summary.skipped},
+           {"ready", collected.summary.ready},
+           {"conflict", collected.summary.conflict},
+           {"error", collected.summary.error},
+           {"tied_groups", collected.summary.tied_groups},
+           {"replace", collected.summary.replace},
+       }},
+  };
+  if (!apply) {
+    return MakeOk(data);
+  }
+  if (collected.summary.conflict > 0 || collected.summary.error > 0) {
+    return MakeError(http_status, 409, "collect_blocked",
+                     "collect preview contains conflicts or errors", data);
+  }
+  std::vector<std::string> selected;
+  for (const CollectItem& item : collected.items) {
+    if (item.selected) {
+      selected.push_back(item.source);
+    }
+  }
+  if (selected.empty()) {
+    return MakeError(http_status, 409, "no_items",
+                     "no latest files were selected", data);
+  }
+  nlohmann::json applyRequest;
+  applyRequest["paths"] = selected;
+  applyRequest["kind"] = "file";
+  applyRequest["rules"] =
+      request.contains("rules") ? request["rules"] : nlohmann::json::array();
+  if (hasOutput) {
+    applyRequest["output"] = request["output"];
+  }
+  if (request.contains("conflict") && !request["conflict"].is_null()) {
+    applyRequest["conflict"] = request["conflict"];
+  }
+  int applyStatus = 200;
+  std::string applyCode;
+  std::string applyMessage;
+  const nlohmann::json job =
+      Apply(applyRequest, applyStatus, applyCode, applyMessage);
+  if (applyStatus != 200) {
+    if (job.is_object() && job.contains("code")) {
+      http_status = applyStatus;
+      return job;
+    }
+    return MakeError(http_status, applyStatus, applyCode, applyMessage);
+  }
+  data["job"] = job["data"];
+  return MakeOk(data);
+}
+
 bool LocalHub::ParseRequest(const nlohmann::json& request,
                             std::vector<std::string>& paths, RuleSet& rules,
                             Filters& filters, std::string& raw_rules,
@@ -726,7 +867,9 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
         !ReadPatternList(filtersJson, "exclude", filters.exclude,
                          filtersMessage) ||
         !ReadPatternList(filtersJson, "extensions", filters.extensions,
-                         filtersMessage)) {
+                         filtersMessage) ||
+        !ParseRegexFilters(filtersJson, filters.include_regex,
+                           filters.exclude_regex, filtersMessage)) {
       code = "invalid_filters";
       message = filtersMessage;
       return false;

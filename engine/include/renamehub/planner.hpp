@@ -49,6 +49,8 @@ struct Plan {
 struct Filters {
   std::vector<std::string> include;
   std::vector<std::string> exclude;
+  std::vector<std::string> include_regex;
+  std::vector<std::string> exclude_regex;
   std::vector<std::string> extensions;
   std::uint64_t min_size = 0;
   std::uint64_t max_size = 0;

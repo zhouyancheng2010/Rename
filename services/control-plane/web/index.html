@@ -53,7 +53,7 @@
                     <circle cx="12" cy="8" r="3.4" />
                     <path d="M5 19.5c.8-3.1 3.5-5 7-5s6.2 1.9 7 5" />
                   </svg>
-                  <input id="name" name="name" type="text" autocomplete="username" placeholder="请输入管理员账号" spellcheck="false" required />
+                  <input id="name" name="name" type="text" autocomplete="username" placeholder="请输入账号" spellcheck="false" required />
                 </span>
               </label>
 
@@ -102,7 +102,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
                 <path d="M12 3 4.5 6v5.2c0 4.4 3.1 8.5 7.5 9.8 4.4-1.3 7.5-5.4 7.5-9.8V6L12 3Z" />
               </svg>
-              仅限 RenameHub 管理员使用
+              仅限 RenameHub 授权用户使用
             </p>
           </div>
         </div>
@@ -156,6 +156,14 @@
                 <path d="M5 19.5c.8-3.1 3.5-5 7-5s6.2 1.9 7 5" />
               </svg>
               <span>用户</span>
+            </a>
+            <a class="cp-nav-item" href="#/agents" data-view="agents" title="Agent 管理">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <rect x="4" y="5" width="16" height="5" rx="1.5" />
+                <rect x="4" y="14" width="16" height="5" rx="1.5" />
+                <path d="M7 7.5h.01M7 16.5h.01M11 7.5h5M11 16.5h5" />
+              </svg>
+              <span>Agent</span>
             </a>
             <a class="cp-nav-item" href="#/system" data-view="system" title="系统信息">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
@@ -313,14 +321,21 @@
                     <option value="">全部事件</option>
                     <option value="login_success">登录成功</option>
                     <option value="login_failed">登录失败</option>
+                    <option value="login_locked">账号锁定</option>
                     <option value="logout">退出登录</option>
                     <option value="session_revoked">终止会话</option>
                     <option value="user_created">创建账号</option>
                     <option value="password_reset">重置口令</option>
+                    <option value="access_denied">拒绝访问</option>
+                    <option value="agent_created">注册 Agent</option>
+                    <option value="agent_registered">Agent 激活</option>
+                    <option value="agent_revoked">吊销 Agent</option>
                   </select>
                 </div>
                 <div class="toolbar-right">
                   <span class="toolbar-note" id="auditSummary">—</span>
+                  <span class="toolbar-note chain-status" id="auditChainStatus"></span>
+                  <button type="button" class="btn btn-sm" id="auditVerify">校验哈希链</button>
                   <button type="button" class="btn btn-sm" id="auditExport">导出 CSV</button>
                   <button type="button" class="btn btn-sm" id="refreshAudit">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
@@ -360,6 +375,38 @@
               </section>
             </section>
 
+            <!-- Agents -->
+            <section class="cp-view" id="view-agents" hidden>
+              <div class="view-toolbar">
+                <span class="toolbar-note" id="agentsSummary">—</span>
+                <div class="toolbar-right">
+                  <button type="button" class="btn btn-sm" id="refreshAgents">刷新</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="createAgent">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                    新建 Agent
+                  </button>
+                </div>
+              </div>
+              <section class="card">
+                <div class="table-wrap">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th>名称</th>
+                        <th>状态</th>
+                        <th>注册码前缀</th>
+                        <th>Token 前缀</th>
+                        <th class="col-login">创建时间</th>
+                        <th class="col-last">最近心跳</th>
+                        <th class="col-action">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="agentsBody"></tbody>
+                  </table>
+                </div>
+              </section>
+            </section>
+
             <!-- System -->
             <section class="cp-view" id="view-system" hidden>
               <div class="grid-2">
@@ -377,9 +424,10 @@
                 <section class="card">
                   <div class="card-head"><h2>说明</h2></div>
                   <ul class="note-list">
-                    <li>控制台提供管理员登录、会话管理、登录审计与运行状态查看。</li>
+                    <li>控制台提供多角色登录（管理员、运维、审计员）、会话管理、审计哈希链与 Agent 管理。</li>
                     <li>文件重命名由 Windows 电脑上的 RenameHub 本机工作台执行，文件内容不出本机。</li>
-                    <li>管理员的关键操作会记录在审计日志中，便于追溯。</li>
+                    <li>管理员的关键操作会追加写入带哈希链的审计日志，可在审计页校验完整性。</li>
+                    <li>Agent 使用一次性注册码换取令牌，管理员可随时吊销；当前版本未实现 mTLS。</li>
                   </ul>
                 </section>
               </div>

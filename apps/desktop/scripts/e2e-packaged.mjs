@@ -1,4 +1,5 @@
 import { _electron as electron } from "playwright-core";
+import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -17,6 +18,36 @@ const artifactDir = path.join(repoRoot, "artifacts", "packaged");
 await mkdir(profileDir, { recursive: true });
 await mkdir(artifactDir, { recursive: true });
 await rm(path.join(profileDir, "data"), { recursive: true, force: true });
+
+// Packaged layouts (stage, NSIS/MSI install, portable extraction, ZIP) must
+// ship the Local Hub, the RenameHubAgent service and the Explorer shell
+// extension. Only check files here; registration is verified by the installer
+// tests, never by this packaged-app smoke test.
+const appRoot = path.dirname(stageExe);
+const requiredPackagedFiles = [
+  "RenameHub.exe",
+  "rh-service.exe",
+  "RenameHubShellExt.dll",
+  "README.txt",
+  "scripts/renamehub-service.ps1",
+  "resources/app/package.json",
+  "resources/app/src/main.js",
+  "resources/app/src/preload.js",
+  "resources/app/assets/icon.ico",
+  "resources/hub/rh-hub.exe",
+  "resources/hub/web/index.html",
+];
+const missingPackagedFiles = requiredPackagedFiles.filter(
+  (relative) => !existsSync(path.join(appRoot, relative)),
+);
+console.log(`PACKAGED_ROOT=${appRoot}`);
+console.log(`MISSING_PACKAGED_FILES=${missingPackagedFiles.length}`);
+for (const relative of missingPackagedFiles) console.log(`MISSING=${relative}`);
+if (missingPackagedFiles.length > 0) {
+  throw new Error(
+    `Packaged layout is missing required files: ${missingPackagedFiles.join(", ")}`,
+  );
+}
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

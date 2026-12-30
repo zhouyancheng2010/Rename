@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch, type Component } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
 import {
   Clock,
@@ -10,22 +10,23 @@ import {
   FolderOpened,
   FolderChecked,
   Moon,
+  Setting,
   Sunny,
   Tickets,
   Timer,
 } from "@element-plus/icons-vue";
-import { getHealth, listJobs, type Health } from "./api";
+import { listJobs } from "./api";
+import { health, healthState, refreshHealth } from "./health";
+import { formatUptime, t, type MessageKey } from "./i18n";
 import { theme, toggleTheme } from "./theme";
 
 const route = useRoute();
-const health = ref<Health | null>(null);
-const healthState = ref<"checking" | "online" | "offline">("checking");
 const jobCount = ref<number | null>(null);
 
 const healthLabel = computed(() => {
-  if (healthState.value === "online") return "本机服务正常";
-  if (healthState.value === "offline") return "本机服务离线";
-  return "正在连接";
+  if (healthState.value === "online") return t("topbar.healthOnline");
+  if (healthState.value === "offline") return t("topbar.healthOffline");
+  return t("topbar.healthChecking");
 });
 
 const healthClass = computed(() => ({
@@ -35,32 +36,42 @@ const healthClass = computed(() => ({
 }));
 
 const healthTooltip = computed(() => {
-  if (!health.value) return "正在连接本机服务";
-  return `RenameHub 本机服务 ${health.value.version} · commit ${health.value.git_commit} · 运行 ${Math.floor(health.value.uptime_s / 60)} 分钟`;
+  if (health.value) {
+    return t("topbar.healthTooltip", {
+      version: health.value.version,
+      commit: health.value.git_commit,
+      uptime: formatUptime(health.value.uptime_s),
+    });
+  }
+  if (healthState.value === "offline") return t("topbar.healthTooltipOffline");
+  return t("topbar.healthTooltipConnecting");
 });
 
 const versionLabel = computed(() => (health.value?.version ? `v${health.value.version}` : "v0.1.0"));
 const isToolRoute = computed(() => Boolean(route.meta.tool));
 
-const toolLinks = [
-  { to: "/files", label: "文件重命名", icon: Files },
-  { to: "/folders", label: "文件夹重命名", icon: Folder },
-  { to: "/mixed", label: "文件+文件夹", icon: FolderChecked },
-  { to: "/time/files", label: "文件时间属性", icon: Clock },
-  { to: "/time/folders", label: "文件夹时间属性", icon: Timer },
-  { to: "/extract/files", label: "提取文件名称", icon: Document },
-  { to: "/extract/folders", label: "提取文件夹名称", icon: FolderOpened },
-  { to: "/mkdir", label: "批量新建文件夹", icon: FolderAdd },
-];
+const pageTitle = computed(() => {
+  if (route.name === "jobs") return t("page.jobs.title");
+  if (route.name === "settings") return t("page.settings.title");
+  return route.meta.title;
+});
 
-async function refreshHealth() {
-  try {
-    health.value = await getHealth();
-    healthState.value = "online";
-  } catch {
-    healthState.value = "offline";
-  }
-}
+const pageSubtitle = computed(() => {
+  if (route.name === "jobs") return t("page.jobs.subtitle");
+  if (route.name === "settings") return t("page.settings.subtitle");
+  return route.meta.subtitle;
+});
+
+const TOOL_LINKS: Array<{ to: string; labelKey: MessageKey; icon: Component }> = [
+  { to: "/files", labelKey: "nav.files", icon: Files },
+  { to: "/folders", labelKey: "nav.folders", icon: Folder },
+  { to: "/mixed", labelKey: "nav.mixed", icon: FolderChecked },
+  { to: "/time/files", labelKey: "nav.timeFiles", icon: Clock },
+  { to: "/time/folders", labelKey: "nav.timeFolders", icon: Timer },
+  { to: "/extract/files", labelKey: "nav.extractFiles", icon: Document },
+  { to: "/extract/folders", labelKey: "nav.extractFolders", icon: FolderOpened },
+  { to: "/mkdir", labelKey: "nav.mkdir", icon: FolderAdd },
+];
 
 async function refreshJobCount() {
   try {
@@ -89,62 +100,69 @@ watch(
   <div class="app-shell">
     <header class="app-topbar">
       <div class="app-brand">
-        <img class="app-emblem" src="/assets/pku-emblem.png" alt="RenameHub 标识" width="30" height="30" />
+        <img class="app-emblem" src="/assets/pku-emblem.png" :alt="t('brand.logoAlt')" width="30" height="30" />
         <div class="app-brand-copy">
-          <strong>RenameHub 批量重命名</strong>
-          <span>文件命名治理平台</span>
+          <strong>
+            <span class="brand-full">{{ t("brand.name") }}</span>
+            <span class="brand-short">RenameHub</span>
+          </strong>
+          <span>{{ t("brand.subtitle") }}</span>
         </div>
       </div>
       <div class="app-topbar-right">
         <el-tooltip :content="healthTooltip" placement="bottom">
-          <span class="health-chip" :class="healthClass">
+          <span class="health-chip" :class="healthClass" role="status" aria-live="polite">
             <span class="dot"></span>
             {{ healthLabel }}
           </span>
         </el-tooltip>
-        <el-tooltip :content="theme === 'light' ? '切换为深色模式' : '切换为浅色模式'" placement="bottom">
+        <el-tooltip :content="theme === 'light' ? t('topbar.themeToDark') : t('topbar.themeToLight')" placement="bottom">
           <button
             type="button"
             class="icon-button theme-toggle"
-            :aria-label="theme === 'light' ? '切换为深色模式' : '切换为浅色模式'"
+            :aria-label="theme === 'light' ? t('topbar.themeToDark') : t('topbar.themeToLight')"
             @click="toggleTheme"
           >
             <el-icon><component :is="theme === 'light' ? Moon : Sunny" /></el-icon>
           </button>
         </el-tooltip>
         <span class="topbar-divider"></span>
-        <span class="profile-chip" title="本机模式，无远程账号">
-          <span class="profile-avatar">本</span>
+        <span class="profile-chip" :title="t('topbar.profileTitle')">
+          <span class="profile-avatar">{{ t("topbar.profileAvatar") }}</span>
           <span class="profile-copy">
-            <span class="profile-name">本机管理员</span>
-            <span class="profile-role">本地模式</span>
+            <span class="profile-name">{{ t("topbar.profileName") }}</span>
+            <span class="profile-role">{{ t("topbar.profileRole") }}</span>
           </span>
         </span>
       </div>
     </header>
 
     <div class="app-body">
-      <aside class="tool-rail" aria-label="工具导航">
-        <nav class="rail-nav">
+      <aside class="tool-rail" :aria-label="t('nav.ariaTools')">
+        <nav class="rail-nav" :aria-label="t('nav.ariaRenameTools')">
           <RouterLink
-            v-for="link in toolLinks"
+            v-for="link in TOOL_LINKS"
             :key="link.to"
             :to="link.to"
             class="rail-item"
-            :title="link.label"
+            :title="t(link.labelKey)"
           >
             <span class="rail-icon"><el-icon><component :is="link.icon" /></el-icon></span>
-            <span class="rail-label">{{ link.label }}</span>
+            <span class="rail-label">{{ t(link.labelKey) }}</span>
           </RouterLink>
         </nav>
         <div class="rail-spacer"></div>
-        <nav class="rail-nav rail-nav-secondary" aria-label="其他">
-          <RouterLink to="/jobs" class="rail-item" title="任务记录">
+        <nav class="rail-nav rail-nav-secondary" :aria-label="t('nav.ariaOther')">
+          <RouterLink to="/jobs" class="rail-item" :title="t('nav.jobs')">
             <span class="rail-icon">
               <el-icon><Tickets /></el-icon>
               <span v-if="jobCount !== null && jobCount > 0" class="rail-count">{{ jobCount }}</span>
             </span>
-            <span class="rail-label">任务记录</span>
+            <span class="rail-label">{{ t("nav.jobs") }}</span>
+          </RouterLink>
+          <RouterLink to="/settings" class="rail-item" :title="t('nav.settings')">
+            <span class="rail-icon"><el-icon><Setting /></el-icon></span>
+            <span class="rail-label">{{ t("nav.settings") }}</span>
           </RouterLink>
         </nav>
       </aside>
@@ -158,8 +176,8 @@ watch(
         <template v-else>
           <div class="subpage-head">
             <div>
-              <h1>{{ route.meta.title }}</h1>
-              <p>{{ route.meta.subtitle }}</p>
+              <h1>{{ pageTitle }}</h1>
+              <p>{{ pageSubtitle }}</p>
             </div>
           </div>
           <div class="subpage-body">
@@ -174,16 +192,16 @@ watch(
     <footer class="app-statusbar">
       <div class="status-left">
         <span class="status-dot"></span>
-        <span>本机模式 · 127.0.0.1:18420</span>
+        <span>{{ t("status.localMode") }}</span>
         <span class="status-sep">·</span>
-        <span>文件内容不出本机</span>
+        <span>{{ t("status.filesStayLocal") }}</span>
       </div>
       <div class="status-center">
-        <RouterLink to="/jobs">任务记录</RouterLink>
-        <span>预览后才执行 · 执行后可撤销</span>
+        <RouterLink to="/jobs">{{ t("nav.jobs") }}</RouterLink>
+        <span>{{ t("status.safety") }}</span>
       </div>
       <div class="status-right">
-        <span>RenameHub {{ versionLabel }}</span>
+        <span>{{ t("status.version", { version: versionLabel }) }}</span>
       </div>
     </footer>
   </div>

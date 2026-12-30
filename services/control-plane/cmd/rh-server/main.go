@@ -107,7 +107,18 @@ func run() int {
 		logger.Error("could not count users", "error", countErr)
 		return 1
 	}
-	if userCount == 0 {
+	adminCount, adminErr := database.CountAdmins(bootstrapCtx)
+	if adminErr != nil {
+		cancelBootstrap()
+		logger.Error("could not count administrators", "error", adminErr)
+		return 1
+	}
+	if adminCount == 0 && userCount > 0 {
+		cancelBootstrap()
+		logger.Error("no administrator account exists; restore an admin account or reset the database before starting")
+		return 1
+	}
+	if adminCount == 0 {
 		if cfg.BootstrapAdminPassword == "" {
 			cancelBootstrap()
 			logger.Error("no users exist and RH_BOOTSTRAP_ADMIN_PASSWORD is not set")
@@ -144,10 +155,13 @@ func run() int {
 	}
 
 	api := httpapi.New(database, httpapi.Config{
-		WebRoot:    webRoot,
-		Version:    version,
-		BuildID:    buildID,
-		SessionTTL: cfg.SessionTTL,
+		WebRoot:              webRoot,
+		Version:              version,
+		BuildID:              buildID,
+		SessionTTL:           cfg.SessionTTL,
+		LoginMaxFailures:     cfg.LoginMaxFailures,
+		LoginLockDuration:    cfg.LoginLockDuration,
+		AgentRegistrationTTL: cfg.AgentRegistrationTTL,
 	})
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -160,7 +174,10 @@ func run() int {
 
 	errorChannel := make(chan error, 1)
 	go func() {
-		logger.Info("control plane listening", "addr", cfg.HTTPAddr, "version", version, "build_id", buildID)
+		logger.Info("control plane listening", "addr", cfg.HTTPAddr, "version", version,
+			"build_id", buildID, "login_max_failures", cfg.LoginMaxFailures,
+			"login_lock_minutes", int(cfg.LoginLockDuration.Minutes()),
+			"agent_registration_ttl_hours", int(cfg.AgentRegistrationTTL.Hours()))
 		errorChannel <- server.ListenAndServe()
 	}()
 
