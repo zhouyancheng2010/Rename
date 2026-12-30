@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,22 +22,35 @@ const auditChainLockKey int64 = 2026123001
 
 // AuditEventInput describes one append-only audit entry.
 type AuditEventInput struct {
-	UserName string
-	Event    string
-	Target   string
-	IP       string
+	UserName       string
+	Event          string
+	Target         string
+	IP             string
+	OrganizationID string
 }
 
 // AuditEvent is one persisted entry in the append-only audit hash chain.
 type AuditEvent struct {
-	ID        int64
-	UserName  string
-	Event     string
-	Target    string
-	IP        string
-	PrevHash  string
-	Hash      string
-	CreatedAt time.Time
+	ID             int64
+	UserName       string
+	Event          string
+	Target         string
+	IP             string
+	OrganizationID string
+	PrevHash       string
+	Hash           string
+	CreatedAt      time.Time
+}
+
+// AuditFilter selects audit events for the console and report exports.
+// OrganizationID filters to one organization when non-empty. When All is
+// false, only global events and events belonging to VisibleOrgIDs are
+// returned so non-admin auditors cannot read other tenants' audit trails.
+type AuditFilter struct {
+	Limit          int
+	OrganizationID string
+	All            bool
+	VisibleOrgIDs  []string
 }
 
 // AuditVerifyResult reports the outcome of walking the audit hash chain.
@@ -182,10 +196,11 @@ func (s *Store) RecordAuditEvent(ctx context.Context, input AuditEventInput) (Au
 	hash := ComputeAuditHash(prevHash, createdAt, input.UserName, input.Event, input.Target, input.IP)
 	var id int64
 	err = tx.QueryRow(ctx,
-		`INSERT INTO login_events(user_name, event, ip, target, prev_hash, hash, created_at)
-		 VALUES($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO login_events(user_name, event, ip, target, organization_id, prev_hash, hash, created_at)
+		 VALUES($1, $2, $3, $4, $5, $6, $7, $8)
 		 RETURNING id`,
-		input.UserName, input.Event, input.IP, input.Target, prevHash, hash, createdAt,
+		input.UserName, input.Event, input.IP, input.Target, input.OrganizationID,
+		prevHash, hash, createdAt,
 	).Scan(&id)
 	if err != nil {
 		return AuditEvent{}, fmt.Errorf("insert audit event: %w", err)
@@ -194,14 +209,15 @@ func (s *Store) RecordAuditEvent(ctx context.Context, input AuditEventInput) (Au
 		return AuditEvent{}, fmt.Errorf("commit audit event: %w", err)
 	}
 	return AuditEvent{
-		ID:        id,
-		UserName:  input.UserName,
-		Event:     input.Event,
-		Target:    input.Target,
-		IP:        input.IP,
-		PrevHash:  prevHash,
-		Hash:      hash,
-		CreatedAt: createdAt,
+		ID:             id,
+		UserName:       input.UserName,
+		Event:          input.Event,
+		Target:         input.Target,
+		IP:             input.IP,
+		OrganizationID: input.OrganizationID,
+		PrevHash:       prevHash,
+		Hash:           hash,
+		CreatedAt:      createdAt,
 	}, nil
 }
 
@@ -211,7 +227,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, user_name, event, target, ip, prev_hash, hash, created_at
+		`SELECT id, user_name, event, target, ip, organization_id, prev_hash, hash, created_at
 		 FROM login_events ORDER BY id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list audit events: %w", err)
@@ -221,7 +237,53 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 	for rows.Next() {
 		var event AuditEvent
 		if err := rows.Scan(&event.ID, &event.UserName, &event.Event, &event.Target,
-			&event.IP, &event.PrevHash, &event.Hash, &event.CreatedAt); err != nil {
+			&event.IP, &event.OrganizationID, &event.PrevHash, &event.Hash, &event.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan audit event: %w", err)
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate audit events: %w", err)
+	}
+	return events, nil
+}
+
+// ListAuditEventsFor returns the most recent audit entries matching filter,
+// newest first. The hash chain verification path never uses this method, so
+// filtering cannot hide tampering from VerifyAuditChain.
+func (s *Store) ListAuditEventsFor(ctx context.Context, filter AuditFilter) ([]AuditEvent, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 10000 {
+		limit = 100
+	}
+	query := `SELECT id, user_name, event, target, ip, organization_id, prev_hash, hash, created_at
+		FROM login_events`
+	args := make([]any, 0, 3)
+	conditions := make([]string, 0, 2)
+	if filter.OrganizationID != "" {
+		args = append(args, filter.OrganizationID)
+		conditions = append(conditions, fmt.Sprintf("organization_id = $%d", len(args)))
+	}
+	if !filter.All {
+		args = append(args, filter.VisibleOrgIDs)
+		conditions = append(conditions, fmt.Sprintf("(organization_id = '' OR organization_id = ANY($%d))", len(args)))
+	}
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d", len(args))
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list audit events: %w", err)
+	}
+	defer rows.Close()
+	events := make([]AuditEvent, 0, limit)
+	for rows.Next() {
+		var event AuditEvent
+		if err := rows.Scan(&event.ID, &event.UserName, &event.Event, &event.Target,
+			&event.IP, &event.OrganizationID, &event.PrevHash, &event.Hash, &event.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan audit event: %w", err)
 		}
 		events = append(events, event)

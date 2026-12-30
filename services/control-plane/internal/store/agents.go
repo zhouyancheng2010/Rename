@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -44,6 +45,9 @@ type Agent struct {
 	RegistrationCodeUsedAt    *time.Time
 	TokenPrefix               string
 	CreatedBy                 string
+	OwnerUserID               string
+	PathScopes                []string
+	RegisteredRoots           []string
 	CreatedAt                 time.Time
 	RegisteredAt              *time.Time
 	LastSeenAt                *time.Time
@@ -53,7 +57,8 @@ type Agent struct {
 
 const agentColumns = `id, name, description, status, registration_code_prefix,
 	registration_code_expires_at, registration_code_used_at, token_prefix,
-	created_by, created_at, registered_at, last_seen_at, revoked_at, revoked_by`
+	created_by, owner_user_id, path_scopes, registered_roots,
+	created_at, registered_at, last_seen_at, revoked_at, revoked_by`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -61,6 +66,7 @@ type rowScanner interface {
 
 func scanAgent(row rowScanner) (Agent, error) {
 	var agent Agent
+	var pathScopesJSON, registeredRootsJSON []byte
 	err := row.Scan(
 		&agent.ID,
 		&agent.Name,
@@ -71,6 +77,9 @@ func scanAgent(row rowScanner) (Agent, error) {
 		&agent.RegistrationCodeUsedAt,
 		&agent.TokenPrefix,
 		&agent.CreatedBy,
+		&agent.OwnerUserID,
+		&pathScopesJSON,
+		&registeredRootsJSON,
 		&agent.CreatedAt,
 		&agent.RegisteredAt,
 		&agent.LastSeenAt,
@@ -80,23 +89,74 @@ func scanAgent(row rowScanner) (Agent, error) {
 	if err != nil {
 		return Agent{}, err
 	}
+	agent.PathScopes = decodeStringArray(pathScopesJSON)
+	agent.RegisteredRoots = decodeStringArray(registeredRootsJSON)
 	return agent, nil
+}
+
+func decodeStringArray(raw []byte) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	var values []string
+	if err := json.Unmarshal(raw, &values); err != nil || values == nil {
+		return []string{}
+	}
+	return values
+}
+
+func encodeStringArray(values []string) string {
+	if values == nil {
+		values = []string{}
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
+// AgentCreateInput carries the extended agent creation options.
+type AgentCreateInput struct {
+	Name                      string
+	Description               string
+	CreatedBy                 string
+	OwnerUserID               string
+	PathScopes                []string
+	RegistrationCodeHash      string
+	RegistrationCodePrefix    string
+	RegistrationExpiresAt     time.Time
 }
 
 // CreateAgent stores a pending agent and the digest/prefix of its one-time
 // registration code. The raw code is never persisted.
 func (s *Store) CreateAgent(ctx context.Context, name, description, createdBy, registrationCodeHash, registrationCodePrefix string, registrationExpiresAt time.Time) (Agent, error) {
+	return s.CreateAgentWithOptions(ctx, AgentCreateInput{
+		Name:                   name,
+		Description:            description,
+		CreatedBy:              createdBy,
+		RegistrationCodeHash:   registrationCodeHash,
+		RegistrationCodePrefix: registrationCodePrefix,
+		RegistrationExpiresAt:  registrationExpiresAt,
+	})
+}
+
+// CreateAgentWithOptions stores a pending agent together with its owner and
+// optional explicit path scopes.
+func (s *Store) CreateAgentWithOptions(ctx context.Context, input AgentCreateInput) (Agent, error) {
 	id, err := auth.NewPrefixedID("agt_")
 	if err != nil {
 		return Agent{}, fmt.Errorf("create agent id: %w", err)
 	}
 	agent, err := scanAgent(s.pool.QueryRow(ctx,
 		`INSERT INTO agents(id, name, description, status, registration_code_hash,
-		                    registration_code_prefix, registration_code_expires_at, created_by)
-		 VALUES($1, $2, $3, $4, $5, $6, $7, $8)
+		                    registration_code_prefix, registration_code_expires_at, created_by,
+		                    owner_user_id, path_scopes, registered_roots)
+		 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, '[]'::jsonb)
 		 RETURNING `+agentColumns,
-		id, name, description, AgentStatusPending, registrationCodeHash,
-		registrationCodePrefix, registrationExpiresAt.UTC(), createdBy,
+		id, input.Name, input.Description, AgentStatusPending, input.RegistrationCodeHash,
+		input.RegistrationCodePrefix, input.RegistrationExpiresAt.UTC(), input.CreatedBy,
+		input.OwnerUserID, encodeStringArray(input.PathScopes),
 	))
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -117,6 +177,36 @@ func (s *Store) FindAgentByName(ctx context.Context, name string) (Agent, error)
 	}
 	if err != nil {
 		return Agent{}, fmt.Errorf("find agent by name: %w", err)
+	}
+	return agent, nil
+}
+
+// FindAgentByID looks up an agent by its opaque id.
+func (s *Store) FindAgentByID(ctx context.Context, agentID string) (Agent, error) {
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`SELECT `+agentColumns+` FROM agents WHERE id = $1`, agentID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrAgentNotFound
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("find agent by id: %w", err)
+	}
+	return agent, nil
+}
+
+// FindAgentByRegistrationCodeHash resolves the pending agent that owns a
+// registration code digest. It is used to enforce path scopes before the
+// one-time code is consumed; RegisterAgentWithRoots still consumes it
+// atomically.
+func (s *Store) FindAgentByRegistrationCodeHash(ctx context.Context, registrationCodeHash string) (Agent, error) {
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`SELECT `+agentColumns+` FROM agents WHERE registration_code_hash = $1`,
+		registrationCodeHash))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrRegistrationCodeInvalid
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("find agent by registration code: %w", err)
 	}
 	return agent, nil
 }
@@ -148,6 +238,13 @@ func (s *Store) ListAgents(ctx context.Context) ([]Agent, error) {
 // the supplied token digest/prefix to the agent. The raw token is never
 // persisted.
 func (s *Store) RegisterAgent(ctx context.Context, registrationCodeHash, tokenHash, tokenPrefix string, now time.Time) (Agent, error) {
+	return s.RegisterAgentWithRoots(ctx, registrationCodeHash, tokenHash, tokenPrefix, nil, now)
+}
+
+// RegisterAgentWithRoots atomically consumes a one-time registration code,
+// attaches the supplied token digest/prefix and records the agent's declared
+// filesystem roots.
+func (s *Store) RegisterAgentWithRoots(ctx context.Context, registrationCodeHash, tokenHash, tokenPrefix string, roots []string, now time.Time) (Agent, error) {
 	now = now.UTC().Truncate(time.Microsecond)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -176,10 +273,10 @@ func (s *Store) RegisterAgent(ctx context.Context, registrationCodeHash, tokenHa
 	agent, err := scanAgent(tx.QueryRow(ctx,
 		`UPDATE agents
 		 SET status = $2, registration_code_used_at = $3, registered_at = $3,
-		     token_hash = $4, token_prefix = $5
+		     token_hash = $4, token_prefix = $5, registered_roots = $6::jsonb
 		 WHERE id = $1
 		 RETURNING `+agentColumns,
-		id, AgentStatusActive, now, tokenHash, tokenPrefix,
+		id, AgentStatusActive, now, tokenHash, tokenPrefix, encodeStringArray(roots),
 	))
 	if err != nil {
 		return Agent{}, fmt.Errorf("activate agent: %w", err)

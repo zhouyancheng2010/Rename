@@ -150,6 +150,15 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
+    path: "/automation",
+    name: "automation",
+    component: () => import("./views/AutomationView.vue"),
+    meta: {
+      title: "自动化",
+      subtitle: "定时任务、目录监视与 Webhook",
+    },
+  },
+  {
     path: "/templates",
     redirect: "/files?templates=1",
   },

@@ -39,6 +39,7 @@ type SessionInfo struct {
 	Role        string
 	IP          string
 	UserAgent   string
+	OrganizationID string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	LastSeenAt  time.Time
@@ -163,6 +164,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		// append-only guard first and recreate it after the backfill.
 		`DROP TRIGGER IF EXISTS login_events_append_only ON login_events`,
 	}
+	statements = append(statements, enterpriseSchemaStatements()...)
 	for _, statement := range statements {
 		if _, err := tx.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("apply migration: %w", err)
@@ -353,6 +355,17 @@ func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
 	return nil
 }
 
+// SetSessionOrganization associates an existing session with an organization.
+// An empty organizationID clears the association.
+func (s *Store) SetSessionOrganization(ctx context.Context, tokenHash, organizationID string) error {
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE sessions SET organization_id = $2 WHERE token_hash = $1`,
+		tokenHash, organizationID); err != nil {
+		return fmt.Errorf("set session organization: %w", err)
+	}
+	return nil
+}
+
 // TouchSession refreshes the last-seen timestamp for an active session.
 func (s *Store) TouchSession(ctx context.Context, tokenHash string) error {
 	if _, err := s.pool.Exec(ctx,
@@ -387,7 +400,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 // ListSessions returns unexpired sessions ordered by most recent activity.
 func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT s.token_hash, u.name, u.display_name, u.role, s.ip, s.user_agent,
+		`SELECT s.token_hash, u.name, u.display_name, u.role, s.ip, s.user_agent, s.organization_id,
 		        s.created_at, s.expires_at, s.last_seen_at
 		 FROM sessions s
 		 JOIN users u ON u.id = s.user_id
@@ -401,7 +414,7 @@ func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 	for rows.Next() {
 		var session SessionInfo
 		if err := rows.Scan(&session.TokenHash, &session.UserName, &session.DisplayName,
-			&session.Role, &session.IP, &session.UserAgent,
+			&session.Role, &session.IP, &session.UserAgent, &session.OrganizationID,
 			&session.CreatedAt, &session.ExpiresAt, &session.LastSeenAt); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}

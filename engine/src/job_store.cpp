@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <sstream>
 #include <string>
 
 #ifdef _WIN32
@@ -10,8 +11,12 @@
 #include <sqlite3.h>
 #endif
 
+#include "renamehub/filesystem.hpp"
+
 namespace rh {
 namespace {
+
+constexpr const char* kActiveStatesSql = "('running','paused','cancelling')";
 
 struct Statement {
   sqlite3_stmt* handle = nullptr;
@@ -46,6 +51,25 @@ bool BindText(sqlite3_stmt* statement, int index, const std::string& value) {
   return sqlite3_bind_text(statement, index, value.c_str(),
                            static_cast<int>(value.size()), SQLITE_TRANSIENT) ==
          SQLITE_OK;
+}
+
+std::vector<std::string> SplitStates(const std::string& state) {
+  std::vector<std::string> states;
+  std::string current;
+  for (const char ch : state) {
+    if (ch == ',') {
+      if (!current.empty()) {
+        states.push_back(current);
+        current.clear();
+      }
+    } else if (ch != ' ' && ch != '\t') {
+      current.push_back(ch);
+    }
+  }
+  if (!current.empty()) {
+    states.push_back(current);
+  }
+  return states;
 }
 
 }  // namespace
@@ -106,7 +130,17 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
           "item_count INTEGER NOT NULL,"
           "output_mode TEXT NOT NULL DEFAULT 'inplace',"
           "output_dir TEXT NOT NULL DEFAULT '',"
-          "conflict_policy TEXT NOT NULL DEFAULT 'fail'"
+          "conflict_policy TEXT NOT NULL DEFAULT 'fail',"
+          "priority INTEGER NOT NULL DEFAULT 0,"
+          "control TEXT NOT NULL DEFAULT '',"
+          "attempt INTEGER NOT NULL DEFAULT 0,"
+          "max_attempts INTEGER NOT NULL DEFAULT 1,"
+          "updated_at TEXT NOT NULL DEFAULT '',"
+          "error TEXT NOT NULL DEFAULT '',"
+          "origin TEXT NOT NULL DEFAULT 'manual',"
+          "idempotency_key TEXT NOT NULL DEFAULT '',"
+          "verify_hash INTEGER NOT NULL DEFAULT 0,"
+          "backup_dir TEXT NOT NULL DEFAULT ''"
           ");",
           code, message) ||
       !ExecLocked(
@@ -130,28 +164,44 @@ bool JobStore::OpenLocked(std::string& code, std::string& message) {
       !ExecLocked(
           "CREATE INDEX IF NOT EXISTS idx_job_items_job_status "
           "ON job_items(job_id, status);",
+          code, message) ||
+      !ExecLocked(
+          "CREATE INDEX IF NOT EXISTS idx_jobs_state_priority "
+          "ON jobs(state, priority);",
           code, message)) {
     return false;
   }
-  // Migrate databases created before output modes existed. A duplicate column
-  // error is expected on already-migrated databases and is safe to ignore.
+  // Migrate databases created before output modes / queue metadata existed. A
+  // duplicate column error is expected on already-migrated databases and is
+  // safe to ignore.
   {
+    const char* migrations[] = {
+        "ALTER TABLE jobs ADD COLUMN output_mode TEXT NOT NULL DEFAULT 'inplace';",
+        "ALTER TABLE jobs ADD COLUMN output_dir TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE job_items ADD COLUMN backup TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE jobs ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'fail';",
+        "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE jobs ADD COLUMN control TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE jobs ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1;",
+        "ALTER TABLE jobs ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE jobs ADD COLUMN error TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual';",
+        "ALTER TABLE jobs ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE jobs ADD COLUMN verify_hash INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE jobs ADD COLUMN backup_dir TEXT NOT NULL DEFAULT '';",
+    };
+    for (const char* sql : migrations) {
+      std::string ignoredCode;
+      std::string ignoredMessage;
+      ExecLocked(sql, ignoredCode, ignoredMessage);
+    }
     std::string ignoredCode;
     std::string ignoredMessage;
-    ExecLocked("ALTER TABLE jobs ADD COLUMN output_mode TEXT NOT NULL DEFAULT 'inplace';",
-               ignoredCode, ignoredMessage);
-    ignoredCode.clear();
-    ignoredMessage.clear();
-    ExecLocked("ALTER TABLE jobs ADD COLUMN output_dir TEXT NOT NULL DEFAULT '';",
-               ignoredCode, ignoredMessage);
-    ignoredCode.clear();
-    ignoredMessage.clear();
-    ExecLocked("ALTER TABLE job_items ADD COLUMN backup TEXT NOT NULL DEFAULT '';",
-               ignoredCode, ignoredMessage);
-    ignoredCode.clear();
-    ignoredMessage.clear();
-    ExecLocked("ALTER TABLE jobs ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'fail';",
-               ignoredCode, ignoredMessage);
+    ExecLocked(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency "
+        "ON jobs(idempotency_key) WHERE idempotency_key <> '';",
+        ignoredCode, ignoredMessage);
   }
   return true;
 }
@@ -195,12 +245,16 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
   Statement insertJob;
   if (!Prepare(db,
                "INSERT INTO jobs(id, created_at, state, rules_json, item_count, "
-               "output_mode, output_dir, conflict_policy) "
-               "VALUES(?, ?, ?, ?, ?, ?, ?, ?);",
+               "output_mode, output_dir, conflict_policy, priority, control, "
+               "attempt, max_attempts, updated_at, error, origin, "
+               "idempotency_key, verify_hash, backup_dir) "
+               "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
                insertJob, code, message)) {
     rollback();
     return false;
   }
+  const std::string updatedAt =
+      job.updated_at.empty() ? job.created_at : job.updated_at;
   if (!BindText(insertJob.handle, 1, job.id) ||
       !BindText(insertJob.handle, 2, job.created_at) ||
       !BindText(insertJob.handle, 3, job.state) ||
@@ -209,7 +263,18 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
                        static_cast<int>(job.items.size())) != SQLITE_OK ||
       !BindText(insertJob.handle, 6, job.output_mode) ||
       !BindText(insertJob.handle, 7, job.output_dir) ||
-      !BindText(insertJob.handle, 8, job.conflict_policy)) {
+      !BindText(insertJob.handle, 8, job.conflict_policy) ||
+      sqlite3_bind_int(insertJob.handle, 9, job.priority) != SQLITE_OK ||
+      !BindText(insertJob.handle, 10, job.control) ||
+      sqlite3_bind_int(insertJob.handle, 11, job.attempt) != SQLITE_OK ||
+      sqlite3_bind_int(insertJob.handle, 12, job.max_attempts) != SQLITE_OK ||
+      !BindText(insertJob.handle, 13, updatedAt) ||
+      !BindText(insertJob.handle, 14, job.error) ||
+      !BindText(insertJob.handle, 15, job.origin) ||
+      !BindText(insertJob.handle, 16, job.idempotency_key) ||
+      sqlite3_bind_int(insertJob.handle, 17, job.verify_hash ? 1 : 0) !=
+          SQLITE_OK ||
+      !BindText(insertJob.handle, 18, job.backup_dir)) {
     code = "db_error";
     message = "cannot bind job";
     rollback();
@@ -358,14 +423,205 @@ bool JobStore::SetJobState(const std::string& job_id, const std::string& state,
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
   Statement statement;
-  if (!Prepare(db, "UPDATE jobs SET state = ? WHERE id = ?;", statement, code,
-               message)) {
+  if (!Prepare(db, "UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?;",
+               statement, code, message)) {
     return false;
   }
   if (!BindText(statement.handle, 1, state) ||
-      !BindText(statement.handle, 2, job_id)) {
+      !BindText(statement.handle, 2, UtcNowIso()) ||
+      !BindText(statement.handle, 3, job_id)) {
     code = "db_error";
     message = "cannot bind job state";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  if (sqlite3_changes(db) == 0) {
+    code = "job_not_found";
+    message = "job not found";
+    return false;
+  }
+  return true;
+}
+
+bool JobStore::SetJobStateAndControl(const std::string& job_id,
+                                     const std::string& state,
+                                     const std::string& control,
+                                     std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE jobs SET state = ?, control = ?, updated_at = ? "
+               "WHERE id = ?;",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, state) ||
+      !BindText(statement.handle, 2, control) ||
+      !BindText(statement.handle, 3, UtcNowIso()) ||
+      !BindText(statement.handle, 4, job_id)) {
+    code = "db_error";
+    message = "cannot bind job state";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  if (sqlite3_changes(db) == 0) {
+    code = "job_not_found";
+    message = "job not found";
+    return false;
+  }
+  return true;
+}
+
+bool JobStore::SetJobControl(const std::string& job_id,
+                             const std::string& control, std::string& code,
+                             std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE jobs SET control = ?, updated_at = ? WHERE id = ?;",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, control) ||
+      !BindText(statement.handle, 2, UtcNowIso()) ||
+      !BindText(statement.handle, 3, job_id)) {
+    code = "db_error";
+    message = "cannot bind job control";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  if (sqlite3_changes(db) == 0) {
+    code = "job_not_found";
+    message = "job not found";
+    return false;
+  }
+  return true;
+}
+
+bool JobStore::SetJobAttempt(const std::string& job_id, int attempt,
+                             std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE jobs SET attempt = ?, updated_at = ? WHERE id = ?;",
+               statement, code, message)) {
+    return false;
+  }
+  if (sqlite3_bind_int(statement.handle, 1, attempt) != SQLITE_OK ||
+      !BindText(statement.handle, 2, UtcNowIso()) ||
+      !BindText(statement.handle, 3, job_id)) {
+    code = "db_error";
+    message = "cannot bind job attempt";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  if (sqlite3_changes(db) == 0) {
+    code = "job_not_found";
+    message = "job not found";
+    return false;
+  }
+  return true;
+}
+
+bool JobStore::SetJobPriority(const std::string& job_id, int priority,
+                              std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE jobs SET priority = ?, updated_at = ? WHERE id = ?;",
+               statement, code, message)) {
+    return false;
+  }
+  if (sqlite3_bind_int(statement.handle, 1, priority) != SQLITE_OK ||
+      !BindText(statement.handle, 2, UtcNowIso()) ||
+      !BindText(statement.handle, 3, job_id)) {
+    code = "db_error";
+    message = "cannot bind job priority";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  if (sqlite3_changes(db) == 0) {
+    code = "job_not_found";
+    message = "job not found";
+    return false;
+  }
+  return true;
+}
+
+bool JobStore::SetJobError(const std::string& job_id, const std::string& error,
+                           std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE jobs SET error = ?, updated_at = ? WHERE id = ?;",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, error) ||
+      !BindText(statement.handle, 2, UtcNowIso()) ||
+      !BindText(statement.handle, 3, job_id)) {
+    code = "db_error";
+    message = "cannot bind job error";
     return false;
   }
   if (sqlite3_step(statement.handle) != SQLITE_DONE) {
@@ -396,7 +652,9 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
   Statement jobStatement;
   if (!Prepare(db,
                "SELECT id, created_at, state, rules_json, item_count, "
-               "output_mode, output_dir, conflict_policy "
+               "output_mode, output_dir, conflict_policy, priority, control, "
+               "attempt, max_attempts, updated_at, error, origin, "
+               "idempotency_key, verify_hash, backup_dir "
                "FROM jobs WHERE id = ?;",
                jobStatement, code, message)) {
     return false;
@@ -425,6 +683,16 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
   job.output_mode = ColumnText(jobStatement.handle, 5);
   job.output_dir = ColumnText(jobStatement.handle, 6);
   job.conflict_policy = ColumnText(jobStatement.handle, 7);
+  job.priority = sqlite3_column_int(jobStatement.handle, 8);
+  job.control = ColumnText(jobStatement.handle, 9);
+  job.attempt = sqlite3_column_int(jobStatement.handle, 10);
+  job.max_attempts = sqlite3_column_int(jobStatement.handle, 11);
+  job.updated_at = ColumnText(jobStatement.handle, 12);
+  job.error = ColumnText(jobStatement.handle, 13);
+  job.origin = ColumnText(jobStatement.handle, 14);
+  job.idempotency_key = ColumnText(jobStatement.handle, 15);
+  job.verify_hash = sqlite3_column_int(jobStatement.handle, 16) != 0;
+  job.backup_dir = ColumnText(jobStatement.handle, 17);
 
   Statement itemStatement;
   if (!Prepare(db,
@@ -472,6 +740,14 @@ bool JobStore::GetJob(const std::string& job_id, JobRecord& job,
 
 bool JobStore::ListJobs(int limit, std::vector<JobSummary>& jobs,
                         std::string& code, std::string& message) {
+  JobListQuery query;
+  query.limit = limit;
+  return ListJobs(query, jobs, code, message);
+}
+
+bool JobStore::ListJobs(const JobListQuery& query,
+                        std::vector<JobSummary>& jobs, std::string& code,
+                        std::string& message) {
   std::lock_guard<std::mutex> lock(mutex_);
   code.clear();
   message.clear();
@@ -481,22 +757,111 @@ bool JobStore::ListJobs(int limit, std::vector<JobSummary>& jobs,
     message = "database is not open";
     return false;
   }
+  int limit = query.limit;
   if (limit <= 0) {
     limit = 50;
-  } else if (limit > 200) {
-    limit = 200;
+  } else if (limit > 500) {
+    limit = 500;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+
+  std::string sql =
+      "SELECT j.id, j.created_at, j.state, j.item_count, "
+      "COALESCE((SELECT i.source FROM job_items i "
+      "WHERE i.job_id = j.id ORDER BY i.idx LIMIT 1), ''), "
+      "j.priority, j.control, j.attempt, j.max_attempts, j.origin, "
+      "j.updated_at, "
+      "(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND "
+      "i.status = 'done'), "
+      "(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND "
+      "i.status = 'failed') "
+      "FROM jobs j";
+  std::vector<std::string> clauses;
+  struct BindSlot {
+    bool isInt = false;
+    std::string text;
+    int number = 0;
+  };
+  std::vector<BindSlot> slots;
+  if (!query.state.empty()) {
+    if (query.state == "active") {
+      clauses.push_back(std::string("j.state IN ") + kActiveStatesSql);
+    } else {
+      const std::vector<std::string> states = SplitStates(query.state);
+      if (states.size() == 1) {
+        clauses.push_back("j.state = ?");
+        BindSlot slot;
+        slot.text = states.front();
+        slots.push_back(slot);
+      } else if (states.size() > 1) {
+        std::string placeholders;
+        for (std::size_t index = 0; index < states.size(); ++index) {
+          if (index > 0) {
+            placeholders += ",";
+          }
+          placeholders += "?";
+          BindSlot slot;
+          slot.text = states[index];
+          slots.push_back(slot);
+        }
+        clauses.push_back("j.state IN (" + placeholders + ")");
+      }
+    }
+  }
+  if (query.priority.has_value()) {
+    clauses.push_back("j.priority = ?");
+    BindSlot slot;
+    slot.isInt = true;
+    slot.number = *query.priority;
+    slots.push_back(slot);
+  }
+  if (query.min_priority.has_value()) {
+    clauses.push_back("j.priority >= ?");
+    BindSlot slot;
+    slot.isInt = true;
+    slot.number = *query.min_priority;
+    slots.push_back(slot);
+  }
+  if (!query.origin.empty()) {
+    clauses.push_back("j.origin = ?");
+    BindSlot slot;
+    slot.text = query.origin;
+    slots.push_back(slot);
+  }
+  for (std::size_t index = 0; index < clauses.size(); ++index) {
+    sql += index == 0 ? " WHERE " : " AND ";
+    sql += clauses[index];
+  }
+  if (query.order == "created_asc") {
+    sql += " ORDER BY j.created_at ASC, j.id ASC";
+  } else if (query.order == "priority") {
+    sql += " ORDER BY j.priority DESC, j.created_at ASC, j.id ASC";
+  } else {
+    sql += " ORDER BY j.created_at DESC, j.id DESC";
+  }
+  sql += " LIMIT ?;";
+
   Statement statement;
-  if (!Prepare(db,
-               "SELECT j.id, j.created_at, j.state, j.item_count, "
-               "COALESCE((SELECT i.source FROM job_items i "
-               "WHERE i.job_id = j.id ORDER BY i.idx LIMIT 1), '') "
-               "FROM jobs j ORDER BY j.created_at DESC, j.id DESC LIMIT ?;",
-               statement, code, message)) {
+  if (!Prepare(db, sql.c_str(), statement, code, message)) {
     return false;
   }
-  if (sqlite3_bind_int(statement.handle, 1, limit) != SQLITE_OK) {
+  int bindIndex = 1;
+  for (const BindSlot& slot : slots) {
+    if (slot.isInt) {
+      if (sqlite3_bind_int(statement.handle, bindIndex, slot.number) !=
+          SQLITE_OK) {
+        code = "db_error";
+        message = "cannot bind job filter";
+        return false;
+      }
+    } else if (!BindText(statement.handle, bindIndex, slot.text)) {
+      code = "db_error";
+      message = "cannot bind job filter";
+      return false;
+    }
+    ++bindIndex;
+  }
+  if (sqlite3_bind_int(statement.handle, bindIndex, limit) != SQLITE_OK) {
     code = "db_error";
     message = "cannot bind job limit";
     return false;
@@ -517,6 +882,14 @@ bool JobStore::ListJobs(int limit, std::vector<JobSummary>& jobs,
     summary.state = ColumnText(statement.handle, 2);
     summary.item_count = sqlite3_column_int(statement.handle, 3);
     summary.first_source = ColumnText(statement.handle, 4);
+    summary.priority = sqlite3_column_int(statement.handle, 5);
+    summary.control = ColumnText(statement.handle, 6);
+    summary.attempt = sqlite3_column_int(statement.handle, 7);
+    summary.max_attempts = sqlite3_column_int(statement.handle, 8);
+    summary.origin = ColumnText(statement.handle, 9);
+    summary.updated_at = ColumnText(statement.handle, 10);
+    summary.done_count = sqlite3_column_int(statement.handle, 11);
+    summary.failed_count = sqlite3_column_int(statement.handle, 12);
     jobs.push_back(std::move(summary));
   }
   return true;
@@ -543,16 +916,20 @@ bool JobStore::ClearJobs(int& deleted, std::string& code,
     ExecLocked("ROLLBACK;", ignoredCode, ignoredMessage);
   };
   Statement countStatement;
-  if (!Prepare(db, "SELECT COUNT(*) FROM jobs;", countStatement, code,
-               message)) {
+  const std::string countSql =
+      std::string("SELECT COUNT(*) FROM jobs WHERE state NOT IN ") +
+      kActiveStatesSql + ";";
+  if (!Prepare(db, countSql.c_str(), countStatement, code, message)) {
     rollback();
     return false;
   }
   if (sqlite3_step(countStatement.handle) == SQLITE_ROW) {
     deleted = sqlite3_column_int(countStatement.handle, 0);
   }
-  if (!ExecLocked("DELETE FROM job_items;", code, message) ||
-      !ExecLocked("DELETE FROM jobs;", code, message) ||
+  const std::string deleteSql =
+      std::string("DELETE FROM jobs WHERE state NOT IN ") + kActiveStatesSql +
+      ";";
+  if (!ExecLocked(deleteSql.c_str(), code, message) ||
       !ExecLocked("COMMIT;", code, message)) {
     rollback();
     return false;
@@ -573,7 +950,9 @@ bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
   Statement countStatement;
-  if (!Prepare(db, "SELECT COUNT(*) FROM jobs WHERE state = 'running';",
+  if (!Prepare(db,
+               "SELECT COUNT(*) FROM jobs WHERE state IN "
+               "('running','paused','cancelling');",
                countStatement, code, message)) {
     return false;
   }
@@ -595,7 +974,8 @@ bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
           "UPDATE job_items SET status = 'failed', code = 'interrupted', "
           "message = 'process exited before this item completed' "
           "WHERE status = 'pending' AND job_id IN "
-          "(SELECT id FROM jobs WHERE state = 'running');",
+          "(SELECT id FROM jobs WHERE state IN "
+          "('running','paused','cancelling'));",
           code, message)) {
     rollback();
     return false;
@@ -603,7 +983,10 @@ bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
   if (!ExecLocked(
           "UPDATE jobs SET state = CASE WHEN EXISTS (SELECT 1 FROM job_items "
           "WHERE job_items.job_id = jobs.id AND job_items.status = 'done') "
-          "THEN 'partial' ELSE 'failed' END WHERE state = 'running';",
+          "THEN 'partial' ELSE 'failed' END, control = '', "
+          "error = 'process exited before the job completed', "
+          "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+          "WHERE state IN ('running','paused','cancelling');",
           code, message)) {
     rollback();
     return false;
@@ -613,6 +996,154 @@ bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
     return false;
   }
   return true;
+}
+
+bool JobStore::ResetItemsForRetry(const std::string& job_id, int& reset,
+                                  std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  reset = 0;
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE job_items SET status = 'pending', code = '', "
+               "message = '' WHERE job_id = ? AND status IN "
+               "('failed','cancelled');",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, job_id)) {
+    code = "db_error";
+    message = "cannot bind job id";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  reset = sqlite3_changes(db);
+  return true;
+}
+
+bool JobStore::CancelPendingItems(const std::string& job_id, int& cancelled,
+                                  std::string& code, std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  cancelled = 0;
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "UPDATE job_items SET status = 'cancelled', "
+               "code = 'job_cancelled', "
+               "message = 'job was cancelled before this item ran' "
+               "WHERE job_id = ? AND status = 'pending';",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, job_id)) {
+    code = "db_error";
+    message = "cannot bind job id";
+    return false;
+  }
+  if (sqlite3_step(statement.handle) != SQLITE_DONE) {
+    code = "db_error";
+    message = sqlite3_errmsg(db);
+    return false;
+  }
+  cancelled = sqlite3_changes(db);
+  return true;
+}
+
+bool JobStore::FindJobIdByIdempotencyKey(const std::string& key,
+                                         std::string& job_id,
+                                         std::string& code,
+                                         std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  job_id.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  if (key.empty()) {
+    code = "not_found";
+    message = "idempotency key is empty";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "SELECT id FROM jobs WHERE idempotency_key = ? LIMIT 1;",
+               statement, code, message)) {
+    return false;
+  }
+  if (!BindText(statement.handle, 1, key)) {
+    code = "db_error";
+    message = "cannot bind idempotency key";
+    return false;
+  }
+  const int result = sqlite3_step(statement.handle);
+  if (result == SQLITE_ROW) {
+    job_id = ColumnText(statement.handle, 0);
+    return true;
+  }
+  if (result == SQLITE_DONE) {
+    code = "not_found";
+    message = "no job with this idempotency key";
+    return false;
+  }
+  code = "db_error";
+  message = sqlite3_errmsg(db);
+  return false;
+}
+
+bool JobStore::NextQueuedJob(std::string& job_id, std::string& code,
+                             std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  job_id.clear();
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement statement;
+  if (!Prepare(db,
+               "SELECT id FROM jobs WHERE state = 'running' AND control = '' "
+               "ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1;",
+               statement, code, message)) {
+    return false;
+  }
+  const int result = sqlite3_step(statement.handle);
+  if (result == SQLITE_ROW) {
+    job_id = ColumnText(statement.handle, 0);
+    return true;
+  }
+  if (result == SQLITE_DONE) {
+    code = "no_queued_job";
+    message = "no queued job";
+    return false;
+  }
+  code = "db_error";
+  message = sqlite3_errmsg(db);
+  return false;
 }
 
 }  // namespace rh

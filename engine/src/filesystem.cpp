@@ -1,6 +1,7 @@
 #include "renamehub/filesystem.hpp"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 
 #include <algorithm>
@@ -9,11 +10,20 @@
 #include <cstdio>
 #include <ctime>
 #include <cwctype>
+#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <random>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#ifdef _MSC_VER
+// ACL preservation uses the Win32 security APIs. rh_core is linked into several
+// executables whose CMake targets do not list advapi32 explicitly, so request
+// it from this translation unit instead of relying on CMake changes.
+#pragma comment(lib, "advapi32.lib")
+#endif
 
 namespace rh {
 namespace {
@@ -88,6 +98,115 @@ std::string NormalizeAsciiUpper(std::string value) {
   return value;
 }
 
+std::wstring ToWin32Path(const FsPath& path) {
+  const std::wstring& raw = path.native();
+  if (raw.empty()) {
+    return raw;
+  }
+  if (raw.rfind(L"\\\\?\\", 0) == 0 || raw.rfind(L"\\\\.\\", 0) == 0) {
+    return raw;
+  }
+  // Short paths keep their normal Win32 normalization (trailing dots/spaces,
+  // forward slashes, "." / ".."). Only switch to the extended form when the
+  // path can cross MAX_PATH, or when it is already long enough to need it.
+  if (raw.size() < 248) {
+    return raw;
+  }
+  const DWORD needed = GetFullPathNameW(raw.c_str(), 0, nullptr, nullptr);
+  if (needed == 0) {
+    return raw;
+  }
+  std::wstring full(needed, L'\0');
+  const DWORD written =
+      GetFullPathNameW(raw.c_str(), needed, full.data(), nullptr);
+  if (written == 0 || written >= needed) {
+    return raw;
+  }
+  full.resize(written);
+  for (wchar_t& ch : full) {
+    if (ch == L'/') {
+      ch = L'\\';
+    }
+  }
+  if (full.rfind(L"\\\\", 0) == 0) {
+    return L"\\\\?\\UNC\\" + full.substr(2);
+  }
+  if (full.size() >= 2 && full[1] == L':') {
+    return L"\\\\?\\" + full;
+  }
+  return raw;
+}
+
+std::wstring ExtendWidePath(const std::wstring& path) {
+  if (path.empty()) {
+    return path;
+  }
+  if (path.rfind(L"\\\\?\\", 0) == 0 || path.rfind(L"\\\\.\\", 0) == 0) {
+    return path;
+  }
+  if (path.size() < 248) {
+    return path;
+  }
+  const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+  if (needed == 0) {
+    return path;
+  }
+  std::wstring full(needed, L'\0');
+  const DWORD written =
+      GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+  if (written == 0 || written >= needed) {
+    return path;
+  }
+  full.resize(written);
+  for (wchar_t& ch : full) {
+    if (ch == L'/') {
+      ch = L'\\';
+    }
+  }
+  if (full.rfind(L"\\\\", 0) == 0) {
+    return L"\\\\?\\UNC\\" + full.substr(2);
+  }
+  if (full.size() >= 2 && full[1] == L':') {
+    return L"\\\\?\\" + full;
+  }
+  return path;
+}
+
+std::string MapWin32ErrorCode(DWORD error, const char* fallback) {
+  switch (error) {
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+      return "target_exists";
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+      return "source_not_found";
+    case ERROR_ACCESS_DENIED:
+    case ERROR_PRIVILEGE_NOT_HELD:
+      return "access_denied";
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_USER_MAPPED_FILE:
+      return "file_in_use";
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+      return "disk_full";
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+      return "invalid_path";
+    case ERROR_FILENAME_EXCED_RANGE:
+      return "path_too_long";
+    default:
+      return fallback;
+  }
+}
+
+bool SameVolumeSerial(const FsPath& left, const FsPath& right) {
+  const auto leftIdentity = GetFileIdentity(left);
+  const auto rightIdentity = GetFileIdentity(right);
+  return leftIdentity.has_value() && rightIdentity.has_value() &&
+         leftIdentity->volume_serial == rightIdentity->volume_serial;
+}
+
 }  // namespace
 
 std::string PathToUtf8(const FsPath& path) {
@@ -141,17 +260,18 @@ bool PathExists(const FsPath& path) {
   if (path.empty()) {
     return false;
   }
-  return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+  return GetFileAttributesW(ToWin32Path(path).c_str()) !=
+         INVALID_FILE_ATTRIBUTES;
 }
 
 bool IsDirectory(const FsPath& path) {
-  const DWORD attributes = GetFileAttributesW(path.c_str());
+  const DWORD attributes = GetFileAttributesW(ToWin32Path(path).c_str());
   return attributes != INVALID_FILE_ATTRIBUTES &&
          (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 bool IsRegularFile(const FsPath& path) {
-  const DWORD attributes = GetFileAttributesW(path.c_str());
+  const DWORD attributes = GetFileAttributesW(ToWin32Path(path).c_str());
   return attributes != INVALID_FILE_ATTRIBUTES &&
          (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
@@ -163,14 +283,148 @@ bool IsAbsoluteUtf8(const std::string& path) {
   return Utf8ToPath(path).is_absolute();
 }
 
+bool IsReparsePoint(const FsPath& path) {
+  if (path.empty()) {
+    return false;
+  }
+  const DWORD attributes = GetFileAttributesW(ToWin32Path(path).c_str());
+  return attributes != INVALID_FILE_ATTRIBUTES &&
+         (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+FsPath ToExtendedPath(const FsPath& path) {
+  return FsPath(ExtendWidePath(path.native()));
+}
+
+bool IsSameFile(const FsPath& left, const FsPath& right) {
+  if (left.empty() || right.empty()) {
+    return false;
+  }
+  const auto leftIdentity = GetFileIdentity(left);
+  const auto rightIdentity = GetFileIdentity(right);
+  return leftIdentity.has_value() && rightIdentity.has_value() &&
+         SameIdentity(*leftIdentity, *rightIdentity);
+}
+
+bool IsSameFile(const std::string& left_utf8, const std::string& right_utf8) {
+  return IsSameFile(Utf8ToPath(left_utf8), Utf8ToPath(right_utf8));
+}
+
+bool SameVolume(const FsPath& left, const FsPath& right) {
+  return SameVolumeSerial(left, right);
+}
+
+std::optional<std::string> GetFinalPathUtf8(const FsPath& path) {
+  if (path.empty()) {
+    return std::nullopt;
+  }
+  const std::wstring extended = ToWin32Path(path);
+  HANDLE handle = CreateFileW(
+      extended.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  std::wstring buffer(32768, L'\0');
+  DWORD length = GetFinalPathNameByHandleW(
+      handle, buffer.data(), static_cast<DWORD>(buffer.size()),
+      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (length == 0) {
+    CloseHandle(handle);
+    return std::nullopt;
+  }
+  if (length >= buffer.size()) {
+    buffer.resize(length + 1, L'\0');
+    length = GetFinalPathNameByHandleW(
+        handle, buffer.data(), static_cast<DWORD>(buffer.size()),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  }
+  CloseHandle(handle);
+  if (length == 0 || length >= buffer.size()) {
+    return std::nullopt;
+  }
+  buffer.resize(length);
+  if (buffer.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+    buffer = L"\\\\" + buffer.substr(8);
+  } else if (buffer.rfind(L"\\\\?\\", 0) == 0) {
+    buffer = buffer.substr(4);
+  }
+  return WideToUtf8(buffer);
+}
+
+std::string FoldCaseKey(const std::string& value) {
+  if (value.empty()) {
+    return value;
+  }
+  const std::wstring wide = Utf8ToWide(value);
+  if (wide.empty()) {
+    return NormalizeAsciiUpper(value);
+  }
+  const int needed = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE,
+                                   wide.data(), static_cast<int>(wide.size()),
+                                   nullptr, 0, nullptr, nullptr, 0);
+  if (needed <= 0) {
+    return NormalizeAsciiUpper(value);
+  }
+  std::wstring folded(static_cast<std::size_t>(needed), L'\0');
+  const int written = LCMapStringEx(
+      LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(),
+      static_cast<int>(wide.size()), folded.data(), needed, nullptr, nullptr,
+      0);
+  if (written <= 0) {
+    return NormalizeAsciiUpper(value);
+  }
+  folded.resize(static_cast<std::size_t>(written));
+  const std::string result = WideToUtf8(folded);
+  return result.empty() ? NormalizeAsciiUpper(value) : result;
+}
+
+bool ValidatePathLengthUtf8(const std::string& path, std::string& reason) {
+  reason.clear();
+  if (path.empty()) {
+    return true;
+  }
+  const std::wstring wide = Utf8ToWide(path);
+  if (wide.empty()) {
+    reason = "invalid_utf8";
+    return false;
+  }
+  for (const wchar_t ch : wide) {
+    if (ch == L'\0') {
+      reason = "path_contains_nul";
+      return false;
+    }
+  }
+  // Account for the \\?\ prefix (4 units) or \\?\UNC\ prefix (8 units) that
+  // ToWin32Path adds for long paths.
+  std::size_t extra = 0;
+  if (wide.rfind(L"\\\\?\\", 0) != 0 && wide.rfind(L"\\\\.\\", 0) != 0) {
+    if (wide.rfind(L"\\\\", 0) == 0) {
+      extra = 6;
+    } else if (wide.size() >= 2 && wide[1] == L':') {
+      extra = 4;
+    }
+  }
+  if (wide.size() + extra > kMaxWindowsPathLength) {
+    reason = "path_too_long";
+    return false;
+  }
+  return true;
+}
+
 std::optional<FileIdentity> GetFileIdentity(const FsPath& path) {
   if (path.empty()) {
     return std::nullopt;
   }
+  // OPEN_REPARSE_POINT snapshots the directory entry itself (the link for a
+  // symlink/junction) instead of silently following it to another object.
+  const std::wstring extended = ToWin32Path(path);
   HANDLE handle = CreateFileW(
-      path.c_str(), FILE_READ_ATTRIBUTES,
+      extended.c_str(), FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     return std::nullopt;
   }
@@ -210,28 +464,11 @@ bool RenameNoReplace(const FsPath& source, const FsPath& target,
     message = "source and target paths are required";
     return false;
   }
-  if (!MoveFileExW(source.c_str(), target.c_str(), 0)) {
+  const std::wstring sourceExtended = ToWin32Path(source);
+  const std::wstring targetExtended = ToWin32Path(target);
+  if (!MoveFileExW(sourceExtended.c_str(), targetExtended.c_str(), 0)) {
     const DWORD error = GetLastError();
-    switch (error) {
-      case ERROR_FILE_EXISTS:
-      case ERROR_ALREADY_EXISTS:
-        code = "target_exists";
-        break;
-      case ERROR_FILE_NOT_FOUND:
-      case ERROR_PATH_NOT_FOUND:
-        code = "source_not_found";
-        break;
-      case ERROR_ACCESS_DENIED:
-        code = "access_denied";
-        break;
-      case ERROR_SHARING_VIOLATION:
-      case ERROR_LOCK_VIOLATION:
-        code = "file_in_use";
-        break;
-      default:
-        code = "rename_failed";
-        break;
-    }
+    code = MapWin32ErrorCode(error, "rename_failed");
     message = LastErrorText(error);
     return false;
   }
@@ -240,76 +477,278 @@ bool RenameNoReplace(const FsPath& source, const FsPath& target,
 
 namespace {
 
-bool CopyFileNoReplace(const FsPath& source, const FsPath& target,
-                       std::string& code, std::string& message) {
-  if (!CopyFileW(source.c_str(), target.c_str(), TRUE)) {
-    const DWORD error = GetLastError();
-    switch (error) {
-      case ERROR_FILE_EXISTS:
-      case ERROR_ALREADY_EXISTS:
-        code = "target_exists";
-        break;
-      case ERROR_FILE_NOT_FOUND:
-      case ERROR_PATH_NOT_FOUND:
-        code = "source_not_found";
-        break;
-      case ERROR_ACCESS_DENIED:
-        code = "access_denied";
-        break;
-      case ERROR_SHARING_VIOLATION:
-      case ERROR_LOCK_VIOLATION:
-        code = "file_in_use";
-        break;
-      case ERROR_DISK_FULL:
-      case ERROR_HANDLE_DISK_FULL:
-        code = "disk_full";
-        break;
-      default:
-        code = "copy_failed";
-        break;
+std::wstring SearchPattern(const std::wstring& directory) {
+  if (directory.empty()) {
+    return L"*";
+  }
+  if (directory.back() == L'\\' || directory.back() == L'/') {
+    return directory + L"*";
+  }
+  return directory + L"\\*";
+}
+
+bool IsUnsupportedSecurityError(DWORD error) {
+  return error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION ||
+         error == ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+void AddTransferWarning(TransferReport* report, const std::string& warning) {
+  if (report != nullptr) {
+    report->warnings.push_back(warning);
+  }
+}
+
+// Copies the source DACL (and owner/group when permitted) onto the target.
+// Volumes without ACL support degrade with a warning; on ACL-capable volumes a
+// failure to apply the DACL is reported as a hard failure so a copy never
+// silently weakens security.
+bool CopySecurityDescriptor(const std::wstring& source,
+                            const std::wstring& target,
+                            TransferReport* report, std::string& code,
+                            std::string& message) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  PSID owner = nullptr;
+  PSID group = nullptr;
+  PACL dacl = nullptr;
+  const DWORD readResult = GetNamedSecurityInfoW(
+      source.c_str(), SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+          DACL_SECURITY_INFORMATION,
+      &owner, &group, &dacl, nullptr, &descriptor);
+  if (readResult != ERROR_SUCCESS) {
+    if (IsUnsupportedSecurityError(readResult)) {
+      if (report != nullptr) {
+        report->acl_supported = false;
+        report->acl_preserved = true;
+      }
+      AddTransferWarning(report,
+                         "source volume does not support ACLs; ACL preservation "
+                         "was skipped");
+      return true;
     }
+    if (report != nullptr) {
+      report->acl_preserved = false;
+    }
+    AddTransferWarning(report,
+                       "could not read the source ACL (" +
+                           LastErrorText(readResult) +
+                           "); the copy was made without ACL preservation");
+    return true;
+  }
+  DWORD setResult = SetNamedSecurityInfoW(
+      const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+          DACL_SECURITY_INFORMATION,
+      owner, group, dacl, nullptr);
+  bool ownerPreserved = setResult == ERROR_SUCCESS;
+  if (!ownerPreserved) {
+    // Changing the owner may require privileges the caller does not hold; the
+    // DACL is the security-relevant part, so retry with the DACL alone.
+    setResult = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+  }
+  if (descriptor != nullptr) {
+    LocalFree(descriptor);
+  }
+  if (setResult != ERROR_SUCCESS) {
+    if (IsUnsupportedSecurityError(setResult)) {
+      if (report != nullptr) {
+        report->acl_supported = false;
+        report->acl_preserved = true;
+      }
+      AddTransferWarning(report,
+                         "target volume does not support ACLs; ACL preservation "
+                         "was skipped");
+      return true;
+    }
+    if (report != nullptr) {
+      report->acl_preserved = false;
+    }
+    code = "acl_preserve_failed";
+    message = "could not apply the source ACL to the copy: " +
+              LastErrorText(setResult);
+    return false;
+  }
+  if (!ownerPreserved) {
+    AddTransferWarning(report,
+                       "owner/group could not be preserved; the DACL was copied");
+  }
+  return true;
+}
+
+bool ListNamedStreams(const std::wstring& path,
+                      std::vector<std::wstring>& streams, DWORD& error) {
+  streams.clear();
+  error = ERROR_SUCCESS;
+  WIN32_FIND_STREAM_DATA data{};
+  HANDLE find = FindFirstStreamW(path.c_str(), FindStreamInfoStandard, &data, 0);
+  if (find == INVALID_HANDLE_VALUE) {
+    error = GetLastError();
+    if (error == ERROR_HANDLE_EOF || error == ERROR_FILE_NOT_FOUND) {
+      error = ERROR_SUCCESS;
+      return true;
+    }
+    return false;
+  }
+  do {
+    if (data.cStreamName != nullptr &&
+        wcscmp(data.cStreamName, L"::$DATA") != 0) {
+      streams.emplace_back(data.cStreamName);
+    }
+  } while (FindNextStreamW(find, &data));
+  error = GetLastError();
+  if (error == ERROR_HANDLE_EOF) {
+    error = ERROR_SUCCESS;
+  }
+  FindClose(find);
+  return error == ERROR_SUCCESS;
+}
+
+bool CopyOneStream(const std::wstring& sourcePath,
+                   const std::wstring& targetPath,
+                   const std::wstring& streamName) {
+  const std::wstring source = sourcePath + L":" + streamName;
+  const std::wstring target = targetPath + L":" + streamName;
+  HANDLE input = CreateFileW(
+      source.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, 0, nullptr);
+  if (input == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  HANDLE output = CreateFileW(
+      target.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      CREATE_ALWAYS, 0, nullptr);
+  if (output == INVALID_HANDLE_VALUE) {
+    CloseHandle(input);
+    return false;
+  }
+  std::vector<unsigned char> buffer(64 * 1024);
+  bool ok = true;
+  for (;;) {
+    DWORD read = 0;
+    if (!ReadFile(input, buffer.data(), static_cast<DWORD>(buffer.size()),
+                  &read, nullptr)) {
+      ok = false;
+      break;
+    }
+    if (read == 0) {
+      break;
+    }
+    DWORD written = 0;
+    if (!WriteFile(output, buffer.data(), read, &written, nullptr) ||
+        written != read) {
+      ok = false;
+      break;
+    }
+  }
+  CloseHandle(output);
+  CloseHandle(input);
+  if (!ok) {
+    DeleteFileW(target.c_str());
+  }
+  return ok;
+}
+
+// CopyFileW already duplicates alternate data streams on NTFS; this verifies
+// the named streams survived and fills any gap manually. Losing a named stream
+// is treated as a hard failure so data is never silently dropped.
+bool CopyAlternateStreams(const std::wstring& source,
+                          const std::wstring& target,
+                          TransferReport* report, std::string& code,
+                          std::string& message) {
+  std::vector<std::wstring> sourceStreams;
+  DWORD error = ERROR_SUCCESS;
+  if (!ListNamedStreams(source, sourceStreams, error)) {
+    if (IsUnsupportedSecurityError(error)) {
+      if (report != nullptr) {
+        report->ads_supported = false;
+      }
+      AddTransferWarning(report,
+                         "alternate data streams are not supported on the "
+                         "source volume; ADS preservation was skipped");
+      return true;
+    }
+    if (report != nullptr) {
+      report->ads_supported = false;
+    }
+    AddTransferWarning(report,
+                       "could not enumerate source alternate data streams (" +
+                           LastErrorText(error) +
+                           "); ADS preservation could not be verified");
+    return true;
+  }
+  if (sourceStreams.empty()) {
+    return true;
+  }
+  std::vector<std::wstring> targetStreams;
+  DWORD targetError = ERROR_SUCCESS;
+  if (!ListNamedStreams(target, targetStreams, targetError)) {
+    if (report != nullptr) {
+      report->ads_preserved = false;
+    }
+    code = "ads_copy_failed";
+    message = "target volume cannot store alternate data streams: " +
+              LastErrorText(targetError);
+    return false;
+  }
+  for (const std::wstring& stream : sourceStreams) {
+    bool present = false;
+    for (const std::wstring& candidate : targetStreams) {
+      if (_wcsicmp(candidate.c_str(), stream.c_str()) == 0) {
+        present = true;
+        break;
+      }
+    }
+    if (present) {
+      continue;
+    }
+    if (!CopyOneStream(source, target, stream)) {
+      if (report != nullptr) {
+        report->ads_preserved = false;
+      }
+      code = "ads_copy_failed";
+      message = "could not copy alternate data stream " +
+                WideToUtf8(stream);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CopyFileNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message,
+                       TransferReport* report, bool& targetCreated) {
+  targetCreated = false;
+  const std::wstring sourceExtended = ToWin32Path(source);
+  const std::wstring targetExtended = ToWin32Path(target);
+  if (!CopyFileW(sourceExtended.c_str(), targetExtended.c_str(), TRUE)) {
+    const DWORD error = GetLastError();
+    code = MapWin32ErrorCode(error, "copy_failed");
     message = LastErrorText(error);
+    return false;
+  }
+  targetCreated = true;
+  if (!CopySecurityDescriptor(sourceExtended, targetExtended, report, code,
+                              message)) {
+    return false;
+  }
+  if (!CopyAlternateStreams(sourceExtended, targetExtended, report, code,
+                            message)) {
     return false;
   }
   return true;
 }
 
-bool CopyTreeNoReplace(const FsPath& source, const FsPath& target,
-                       std::string& code, std::string& message) {
-  if (PathExists(target)) {
-    code = "target_exists";
-    message = "target already exists";
+bool CopyDirectoryMetadata(const std::wstring& source,
+                           const std::wstring& target,
+                           TransferReport* report, std::string& code,
+                           std::string& message) {
+  if (!CopySecurityDescriptor(source, target, report, code, message)) {
     return false;
   }
-  if (!CreateDirectoryW(target.c_str(), nullptr)) {
-    const DWORD error = GetLastError();
-    code = error == ERROR_ALREADY_EXISTS ? "target_exists" : "copy_failed";
-    message = LastErrorText(error);
-    return false;
-  }
-  std::error_code ec;
-  std::filesystem::directory_iterator iterator(
-      source, std::filesystem::directory_options::skip_permission_denied, ec);
-  if (ec) {
-    code = "copy_failed";
-    message = ec.message();
-    return false;
-  }
-  for (const auto& entry : iterator) {
-    const FsPath childSource = entry.path();
-    const FsPath childTarget = target / entry.path().filename();
-    if (entry.is_directory(ec)) {
-      if (!CopyTreeNoReplace(childSource, childTarget, code, message)) {
-        return false;
-      }
-    } else {
-      if (!CopyFileNoReplace(childSource, childTarget, code, message)) {
-        return false;
-      }
-    }
-  }
-  // Preserve the folder's last-write time so a copied folder stays
-  // recognisable (and undo can verify it was not modified afterwards).
   WIN32_FILE_ATTRIBUTE_DATA sourceData{};
   if (GetFileAttributesExW(source.c_str(), GetFileExInfoStandard,
                            &sourceData)) {
@@ -318,19 +757,123 @@ bool CopyTreeNoReplace(const FsPath& source, const FsPath& target,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (targetHandle != INVALID_HANDLE_VALUE) {
-      SetFileTime(targetHandle, nullptr, nullptr, &sourceData.ftLastWriteTime);
+      // Preserve the folder's timestamps so a copied folder stays recognisable
+      // (and undo can verify it was not modified afterwards).
+      if (!SetFileTime(targetHandle, &sourceData.ftCreationTime,
+                       nullptr, &sourceData.ftLastWriteTime)) {
+        AddTransferWarning(report,
+                           "could not preserve directory timestamps on " +
+                               WideToUtf8(target));
+      }
       CloseHandle(targetHandle);
+    }
+    const DWORD attributes = sourceData.dwFileAttributes;
+    const DWORD preserved =
+        attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                      FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE |
+                      FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+    if (!SetFileAttributesW(target.c_str(), preserved)) {
+      AddTransferWarning(report,
+                         "could not preserve directory attributes on " +
+                             WideToUtf8(target));
     }
   }
   return true;
 }
 
+bool CopyTreeNoReplace(const FsPath& source, const FsPath& target,
+                       std::string& code, std::string& message,
+                       TransferReport* report, bool& targetCreated) {
+  targetCreated = false;
+  if (PathExists(target)) {
+    code = "target_exists";
+    message = "target already exists";
+    return false;
+  }
+  const std::wstring sourceExtended = ToWin32Path(source);
+  const std::wstring targetExtended = ToWin32Path(target);
+  if (!CreateDirectoryW(targetExtended.c_str(), nullptr)) {
+    const DWORD error = GetLastError();
+    code = error == ERROR_ALREADY_EXISTS
+               ? "target_exists"
+               : MapWin32ErrorCode(error, "copy_failed");
+    message = LastErrorText(error);
+    return false;
+  }
+  targetCreated = true;
+  WIN32_FIND_DATAW data{};
+  HANDLE find =
+      FindFirstFileW(SearchPattern(sourceExtended).c_str(), &data);
+  if (find == INVALID_HANDLE_VALUE) {
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_NO_MORE_FILES) {
+      code = MapWin32ErrorCode(error, "copy_failed");
+      message = LastErrorText(error);
+      return false;
+    }
+  } else {
+    bool more = true;
+    while (more) {
+      const std::wstring name(data.cFileName);
+      if (name != L"." && name != L"..") {
+        const FsPath childSource = source / name;
+        const FsPath childTarget = target / name;
+        const DWORD attributes =
+            GetFileAttributesW(ToWin32Path(childSource).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+          code = "copy_failed";
+          message = "could not inspect " + PathToUtf8(childSource) + ": " +
+                    LastErrorText(GetLastError());
+          FindClose(find);
+          return false;
+        }
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+          code = "reparse_point_unsupported";
+          message =
+              "symbolic links and junctions are not copied: " +
+              PathToUtf8(childSource);
+          FindClose(find);
+          return false;
+        }
+        bool childCreated = false;
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+          if (!CopyTreeNoReplace(childSource, childTarget, code, message,
+                                 report, childCreated)) {
+            FindClose(find);
+            return false;
+          }
+        } else {
+          if (!CopyFileNoReplace(childSource, childTarget, code, message,
+                                 report, childCreated)) {
+            FindClose(find);
+            return false;
+          }
+        }
+      }
+      more = FindNextFileW(find, &data) != FALSE;
+    }
+    const DWORD error = GetLastError();
+    FindClose(find);
+    if (error != ERROR_NO_MORE_FILES && error != ERROR_SUCCESS) {
+      code = "copy_failed";
+      message = LastErrorText(error);
+      return false;
+    }
+  }
+  return CopyDirectoryMetadata(sourceExtended, targetExtended, report, code,
+                               message);
+}
+
 }  // namespace
 
 bool CopyPathNoReplace(const FsPath& source, const FsPath& target,
-                       std::string& code, std::string& message) {
+                       std::string& code, std::string& message,
+                       TransferReport* report) {
   code.clear();
   message.clear();
+  if (report != nullptr) {
+    *report = TransferReport{};
+  }
   if (source.empty() || target.empty()) {
     code = "invalid_path";
     message = "source and target paths are required";
@@ -346,16 +889,45 @@ bool CopyPathNoReplace(const FsPath& source, const FsPath& target,
     message = "target already exists";
     return false;
   }
-  if (IsDirectory(source)) {
-    return CopyTreeNoReplace(source, target, code, message);
+  if (IsReparsePoint(source)) {
+    code = "reparse_point_unsupported";
+    message =
+        "symbolic links and junctions cannot be copied; only the link itself "
+        "can be renamed or moved on the same volume";
+    return false;
   }
-  return CopyFileNoReplace(source, target, code, message);
+  bool targetCreated = false;
+  bool ok = false;
+  if (IsDirectory(source)) {
+    ok = CopyTreeNoReplace(source, target, code, message, report,
+                           targetCreated);
+  } else {
+    ok = CopyFileNoReplace(source, target, code, message, report,
+                           targetCreated);
+  }
+  if (ok) {
+    return true;
+  }
+  // Clean up a partially written target so a failed copy leaves no debris.
+  // A pre-existing target (targetCreated == false) is never removed.
+  if (targetCreated) {
+    std::string cleanupCode;
+    std::string cleanupMessage;
+    if (!RemovePath(target, cleanupCode, cleanupMessage)) {
+      message += "; could not remove partial target: " + cleanupMessage;
+    }
+  }
+  return false;
 }
 
 bool MovePathNoReplace(const FsPath& source, const FsPath& target,
-                       std::string& code, std::string& message) {
+                       std::string& code, std::string& message,
+                       TransferReport* report) {
   code.clear();
   message.clear();
+  if (report != nullptr) {
+    *report = TransferReport{};
+  }
   if (source.empty() || target.empty()) {
     code = "invalid_path";
     message = "source and target paths are required";
@@ -371,37 +943,29 @@ bool MovePathNoReplace(const FsPath& source, const FsPath& target,
     message = "target already exists";
     return false;
   }
-  if (MoveFileExW(source.c_str(), target.c_str(), 0)) {
+  const std::wstring sourceExtended = ToWin32Path(source);
+  const std::wstring targetExtended = ToWin32Path(target);
+  if (MoveFileExW(sourceExtended.c_str(), targetExtended.c_str(), 0)) {
+    // Same-volume rename: ACLs, ADS, attributes and timestamps move with the
+    // directory entry natively.
     return true;
   }
   const DWORD error = GetLastError();
   if (error != ERROR_NOT_SAME_DEVICE && error != ERROR_NOT_SUPPORTED) {
-    switch (error) {
-      case ERROR_FILE_EXISTS:
-      case ERROR_ALREADY_EXISTS:
-        code = "target_exists";
-        break;
-      case ERROR_FILE_NOT_FOUND:
-      case ERROR_PATH_NOT_FOUND:
-        code = "source_not_found";
-        break;
-      case ERROR_ACCESS_DENIED:
-        code = "access_denied";
-        break;
-      case ERROR_SHARING_VIOLATION:
-      case ERROR_LOCK_VIOLATION:
-        code = "file_in_use";
-        break;
-      default:
-        code = "move_failed";
-        break;
-    }
+    code = MapWin32ErrorCode(error, "move_failed");
     message = LastErrorText(error);
+    return false;
+  }
+  if (IsReparsePoint(source)) {
+    code = "reparse_point_unsupported";
+    message =
+        "symbolic links and junctions cannot be moved across volumes; only "
+        "the link itself can be renamed on the same volume";
     return false;
   }
   // Cross-volume move: copy first, then remove the source only after the copy
   // succeeded, so an interrupted move never loses data.
-  if (!CopyPathNoReplace(source, target, code, message)) {
+  if (!CopyPathNoReplace(source, target, code, message, report)) {
     return false;
   }
   std::string removeCode;
@@ -410,13 +974,116 @@ bool MovePathNoReplace(const FsPath& source, const FsPath& target,
     // Roll back the copy so the operation remains all-or-nothing.
     std::string ignoredCode;
     std::string ignoredMessage;
-    RemovePath(target, ignoredCode, ignoredMessage);
+    const bool rolledBack = RemovePath(target, ignoredCode, ignoredMessage);
     code = removeCode;
     message = "copied to target but could not remove source: " + removeMessage;
+    if (!rolledBack) {
+      message += "; could not roll back the copy: " + ignoredMessage;
+    }
     return false;
   }
   return true;
 }
+
+namespace {
+
+std::string MapRemoveError(DWORD error) {
+  const std::string mapped = MapWin32ErrorCode(error, "remove_failed");
+  if (mapped == "source_not_found") {
+    return "not_found";
+  }
+  return mapped;
+}
+
+// Removes one entry without ever following a reparse point. Read-only
+// attributes are cleared temporarily (and restored when deletion fails) so
+// undo/rollback can remove copies of read-only files.
+bool RemovePathInternal(const FsPath& path, std::string& code,
+                        std::string& message) {
+  const std::wstring extended = ToWin32Path(path);
+  DWORD attributes = GetFileAttributesW(extended.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = GetLastError();
+    code = MapRemoveError(error);
+    message = LastErrorText(error);
+    return false;
+  }
+  if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    // A symlink/junction is removed as a link only; its target is untouched.
+    const BOOL ok = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                        ? RemoveDirectoryW(extended.c_str())
+                        : DeleteFileW(extended.c_str());
+    if (!ok) {
+      const DWORD error = GetLastError();
+      code = MapRemoveError(error);
+      message = LastErrorText(error);
+      return false;
+    }
+    return true;
+  }
+  if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW(SearchPattern(extended).c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+      bool more = true;
+      while (more) {
+        const std::wstring name(data.cFileName);
+        if (name != L"." && name != L"..") {
+          if (!RemovePathInternal(path / name, code, message)) {
+            FindClose(find);
+            return false;
+          }
+        }
+        more = FindNextFileW(find, &data) != FALSE;
+      }
+      const DWORD error = GetLastError();
+      FindClose(find);
+      if (error != ERROR_NO_MORE_FILES && error != ERROR_SUCCESS) {
+        code = "remove_failed";
+        message = LastErrorText(error);
+        return false;
+      }
+    } else {
+      const DWORD error = GetLastError();
+      if (error != ERROR_FILE_NOT_FOUND && error != ERROR_NO_MORE_FILES) {
+        code = MapRemoveError(error);
+        message = LastErrorText(error);
+        return false;
+      }
+    }
+    const bool wasReadOnly = (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+      SetFileAttributesW(extended.c_str(),
+                         attributes & ~FILE_ATTRIBUTE_READONLY);
+    }
+    if (!RemoveDirectoryW(extended.c_str())) {
+      const DWORD error = GetLastError();
+      if (wasReadOnly) {
+        SetFileAttributesW(extended.c_str(), attributes);
+      }
+      code = MapRemoveError(error);
+      message = LastErrorText(error);
+      return false;
+    }
+    return true;
+  }
+  const bool wasReadOnly = (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+  if (wasReadOnly) {
+    SetFileAttributesW(extended.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+  }
+  if (!DeleteFileW(extended.c_str())) {
+    const DWORD error = GetLastError();
+    if (wasReadOnly) {
+      SetFileAttributesW(extended.c_str(), attributes);
+    }
+    code = MapRemoveError(error);
+    message = LastErrorText(error);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 bool RemovePath(const FsPath& path, std::string& code, std::string& message) {
   code.clear();
@@ -426,18 +1093,7 @@ bool RemovePath(const FsPath& path, std::string& code, std::string& message) {
     message = "path does not exist";
     return false;
   }
-  std::error_code ec;
-  if (IsDirectory(path)) {
-    std::filesystem::remove_all(path, ec);
-  } else {
-    std::filesystem::remove(path, ec);
-  }
-  if (ec) {
-    code = "remove_failed";
-    message = ec.message();
-    return false;
-  }
-  return true;
+  return RemovePathInternal(path, code, message);
 }
 
 bool ValidateFileNameUtf8(const std::string& name, std::string& reason) {
@@ -608,7 +1264,7 @@ std::optional<DirectoryPage> ListDirectoryPage(
   if (offset < 0) {
     offset = 0;
   }
-  const FsPath searchPath = directory / L"*";
+  const std::wstring searchPath = SearchPattern(ToWin32Path(directory));
   WIN32_FIND_DATAW data{};
   HANDLE find = FindFirstFileW(searchPath.c_str(), &data);
   if (find == INVALID_HANDLE_VALUE) {
@@ -679,15 +1335,21 @@ std::optional<std::vector<DirectoryEntry>> ScanDirectoryTree(
     max_entries = 50000;
   }
   std::vector<DirectoryEntry> entries;
-  std::error_code error;
-  const auto options = std::filesystem::directory_options::skip_permission_denied;
-  auto append_entry = [&](const std::filesystem::directory_entry& entry) {
-    const FsPath path = entry.path();
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
+  bool stopped = false;
+  bool rootFailed = false;
+  std::string rootError;
+  // Walk with Win32 FindFirstFileW (extended-path aware) instead of
+  // std::filesystem iterators: this handles long paths uniformly and never
+  // descends into junctions/symlinks.
+  const auto append_entry = [&](const FsPath& path,
+                                const WIN32_FIND_DATAW& data) {
+    if (stopped) {
       return;
     }
-    if ((attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) {
+    const DWORD attributes = data.dwFileAttributes;
+    if ((attributes &
+         (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+          FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
       return;
     }
     const bool isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -697,12 +1359,13 @@ std::optional<std::vector<DirectoryEntry>> ScanDirectoryTree(
     if (!isDirectory && !include_files) {
       return;
     }
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+    if (static_cast<int>(entries.size()) >= max_entries) {
+      has_more = true;
+      stopped = true;
       return;
     }
     DirectoryEntry result;
-    result.name = PathToUtf8(path.filename());
+    result.name = WideToUtf8(std::wstring(data.cFileName));
     result.path = PathToUtf8(path);
     result.is_directory = isDirectory;
     if (!isDirectory) {
@@ -713,60 +1376,49 @@ std::optional<std::vector<DirectoryEntry>> ScanDirectoryTree(
         static_cast<std::int64_t>(FileTimeToUInt64(data.ftLastWriteTime));
     entries.push_back(std::move(result));
   };
-  if (recursive) {
-    std::filesystem::recursive_directory_iterator iterator(directory, options,
-                                                           error);
-    if (error) {
-      code = "scan_failed";
-      message = error.message();
-      return std::nullopt;
+  std::function<void(const FsPath&, int)> scanDirectory;
+  scanDirectory = [&](const FsPath& current, int depth) {
+    if (stopped || depth > 512) {
+      return;
     }
-    const std::filesystem::recursive_directory_iterator end;
-    for (; iterator != end; iterator.increment(error)) {
-      if (error) {
-        error.clear();
-        continue;
+    WIN32_FIND_DATAW data{};
+    HANDLE find =
+        FindFirstFileW(SearchPattern(ToWin32Path(current)).c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      if (current == directory && error != ERROR_FILE_NOT_FOUND &&
+          error != ERROR_NO_MORE_FILES) {
+        rootFailed = true;
+        rootError = LastErrorText(error);
       }
-      const FsPath path = iterator->path();
-      const DWORD attributes = GetFileAttributesW(path.c_str());
-      if (attributes == INVALID_FILE_ATTRIBUTES) {
-        continue;
-      }
-      const bool hidden =
-          (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
-      const bool reparse = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-      if ((hidden || reparse) && iterator->is_directory(error)) {
-        iterator.disable_recursion_pending();
-        continue;
-      }
-      if (hidden || reparse) {
-        continue;
-      }
-      if (static_cast<int>(entries.size()) >= max_entries) {
-        has_more = true;
-        break;
-      }
-      append_entry(*iterator);
+      return;
     }
-  } else {
-    std::filesystem::directory_iterator iterator(directory, options, error);
-    if (error) {
-      code = "scan_failed";
-      message = error.message();
-      return std::nullopt;
-    }
-    const std::filesystem::directory_iterator end;
-    for (; iterator != end; iterator.increment(error)) {
-      if (error) {
-        error.clear();
-        continue;
+    bool more = true;
+    while (more && !stopped) {
+      const std::wstring name(data.cFileName);
+      if (name != L"." && name != L"..") {
+        const FsPath child = current / name;
+        const DWORD attributes = data.dwFileAttributes;
+        const bool hiddenOrReparse =
+            (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                           FILE_ATTRIBUTE_REPARSE_POINT)) != 0;
+        if (!hiddenOrReparse) {
+          append_entry(child, data);
+          if (recursive && !stopped &&
+              (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            scanDirectory(child, depth + 1);
+          }
+        }
       }
-      if (static_cast<int>(entries.size()) >= max_entries) {
-        has_more = true;
-        break;
-      }
-      append_entry(*iterator);
+      more = FindNextFileW(find, &data) != FALSE;
     }
+    FindClose(find);
+  };
+  scanDirectory(directory, 0);
+  if (rootFailed) {
+    code = "scan_failed";
+    message = rootError;
+    return std::nullopt;
   }
   std::sort(entries.begin(), entries.end(),
             [](const DirectoryEntry& left, const DirectoryEntry& right) {

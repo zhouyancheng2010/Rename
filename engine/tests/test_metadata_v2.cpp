@@ -1,12 +1,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "renamehub/filesystem.hpp"
@@ -194,13 +196,16 @@ std::string Mp4AudioSampleEntry(const std::string& fourcc) {
 
 std::string MakeMp4(const std::string& fourcc, std::uint16_t width,
                     std::uint16_t height, std::uint32_t durationMs,
-                    std::uint32_t fps, bool moovAtEnd) {
+                    std::uint32_t fps, bool moovAtEnd,
+                    std::uint32_t creationTime = 0,
+                    std::uint32_t modificationTime = 0,
+                    const std::string& extraMoov = "") {
   static const std::uint32_t kMatrix[9] = {0x00010000, 0,         0,
                                            0,          0x00010000, 0,
                                            0,          0,          0x40000000};
   std::string mvhdBody;
-  AppendU32BE(mvhdBody, 0);  // creation
-  AppendU32BE(mvhdBody, 0);  // modification
+  AppendU32BE(mvhdBody, creationTime);      // creation (seconds since 1904)
+  AppendU32BE(mvhdBody, modificationTime);  // modification
   AppendU32BE(mvhdBody, 1000);  // timescale
   AppendU32BE(mvhdBody, durationMs);
   AppendU32BE(mvhdBody, 0x00010000);  // rate
@@ -262,7 +267,7 @@ std::string MakeMp4(const std::string& fourcc, std::uint16_t width,
   const std::string minf = Mp4Box("minf", stbl);
   const std::string mdia = Mp4Box("mdia", mdhd + hdlr + minf);
   const std::string trak = Mp4Box("trak", tkhd + mdia);
-  const std::string moov = Mp4Box("moov", mvhd + trak);
+  const std::string moov = Mp4Box("moov", mvhd + trak + extraMoov);
 
   std::string ftypPayload = "isom";
   AppendU32BE(ftypPayload, 0);
@@ -670,6 +675,462 @@ std::string WrapPngExif(const std::string& tiff) {
   out += "IEND";
   AppendU32BE(out, 0);
   return out;
+}
+
+void AppendU64LE(std::string& out, std::uint64_t value) {
+  for (int index = 0; index < 8; ++index) {
+    out.push_back(static_cast<char>((value >> (index * 8)) & 0xFF));
+  }
+}
+
+// --- XMP / IPTC builders ---------------------------------------------------
+
+std::string XmpPacket(const std::string& descriptionAttributes,
+                      const std::string& body) {
+  std::string out =
+      "<?xpacket begin=\"\xEF\xBB\xBF\" "
+      "id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+      "<rdf:Description rdf:about=\"\" "
+      "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+      "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" "
+      "xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" "
+      "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" "
+      "xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"";
+  if (!descriptionAttributes.empty()) {
+    out += " ";
+    out += descriptionAttributes;
+  }
+  out += ">";
+  out += body;
+  out += "</rdf:Description></rdf:RDF></x:xmpmeta>"
+         "<?xpacket end=\"w\"?>";
+  return out;
+}
+
+std::string WrapJpegXmp(const std::string& xmp) {
+  std::string out;
+  out.push_back(static_cast<char>(0xFF));
+  out.push_back(static_cast<char>(0xD8));
+  out.push_back(static_cast<char>(0xFF));
+  out.push_back(static_cast<char>(0xE1));
+  AppendU16BE(out, static_cast<std::uint16_t>(2 + 29 + xmp.size()));
+  out += "http://ns.adobe.com/xap/1.0/";
+  out.push_back('\0');
+  out += xmp;
+  out.push_back(static_cast<char>(0xFF));
+  out.push_back(static_cast<char>(0xD9));
+  return out;
+}
+
+std::string IptcDataset(int record, int dataset, const std::string& value,
+                        bool extendedLength = false) {
+  std::string out;
+  out.push_back(static_cast<char>(0x1C));
+  out.push_back(static_cast<char>(record));
+  out.push_back(static_cast<char>(dataset));
+  if (extendedLength) {
+    AppendU16BE(out, 0x8001);
+    out.push_back(static_cast<char>(value.size()));
+  } else {
+    AppendU16BE(out, static_cast<std::uint16_t>(value.size()));
+  }
+  out += value;
+  return out;
+}
+
+std::string WrapJpegIptc(const std::string& iptc) {
+  std::string irb = "8BIM";
+  AppendU16BE(irb, 0x0404);
+  AppendU16BE(irb, 0);  // Empty Pascal name (length byte + pad byte).
+  AppendU32BE(irb, static_cast<std::uint32_t>(iptc.size()));
+  irb += iptc;
+  if ((iptc.size() & 1u) != 0) {
+    irb.push_back('\0');
+  }
+  std::string payload = "Photoshop 3.0";
+  payload.push_back('\0');
+  payload += irb;
+  std::string out;
+  out.push_back(static_cast<char>(0xFF));
+  out.push_back(static_cast<char>(0xD8));
+  out.push_back(static_cast<char>(0xFF));
+  out.push_back(static_cast<char>(0xED));
+  AppendU16BE(out, static_cast<std::uint16_t>(2 + payload.size()));
+  out += payload;
+  out.push_back(static_cast<char>(0xFF));
+  out.push_back(static_cast<char>(0xD9));
+  return out;
+}
+
+std::string MakeTiffWithXmpIptc(const std::string& xmp,
+                                const std::string& iptc) {
+  const std::uint16_t count = 2;
+  const std::size_t dataStart = 8 + 2 + static_cast<std::size_t>(count) * 12 + 4;
+  const std::size_t xmpOffset = dataStart;
+  const std::size_t iptcOffset = dataStart + xmp.size();
+  std::string out;
+  out += "II";
+  AppendU16LE(out, 42);
+  AppendU32LE(out, 8);
+  AppendU16LE(out, count);
+  AppendIfdEntry(out, 0x02BC, 1, static_cast<std::uint32_t>(xmp.size()),
+                 static_cast<std::uint32_t>(xmpOffset), true);
+  AppendIfdEntry(out, 0x83BB, 7, static_cast<std::uint32_t>(iptc.size()),
+                 static_cast<std::uint32_t>(iptcOffset), true);
+  AppendU32LE(out, 0);
+  out += xmp;
+  out += iptc;
+  return out;
+}
+
+std::string PngItxtPayload(const std::string& keyword, const std::string& text,
+                           bool compressed = false) {
+  std::string out = keyword;
+  out.push_back('\0');
+  out.push_back(static_cast<char>(compressed ? 1 : 0));
+  out.push_back('\0');  // compression method
+  out.push_back('\0');  // language tag
+  out.push_back('\0');  // translated keyword
+  out += text;
+  return out;
+}
+
+std::string PngTextPayload(const std::string& keyword, const std::string& text) {
+  std::string out = keyword;
+  out.push_back('\0');
+  out += text;
+  return out;
+}
+
+std::string MakePng(
+    const std::vector<std::pair<std::string, std::string>>& chunks) {
+  static const unsigned char kSignature[8] = {0x89, 'P',  'N',  'G',
+                                              0x0D, 0x0A, 0x1A, 0x0A};
+  std::string out;
+  out.append(reinterpret_cast<const char*>(kSignature), 8);
+  for (const auto& chunk : chunks) {
+    AppendU32BE(out, static_cast<std::uint32_t>(chunk.second.size()));
+    out += chunk.first;
+    out += chunk.second;
+    AppendU32BE(out, 0);  // CRC (not validated by the reader)
+  }
+  AppendU32BE(out, 0);
+  out += "IEND";
+  AppendU32BE(out, 0);
+  return out;
+}
+
+std::string WrapWebpXmp(const std::string& xmp) {
+  std::string chunk = "XMP ";
+  AppendU32LE(chunk, static_cast<std::uint32_t>(xmp.size()));
+  chunk += xmp;
+  if ((xmp.size() & 1u) != 0) {
+    chunk.push_back('\0');
+  }
+  std::string out = "RIFF";
+  AppendU32LE(out, static_cast<std::uint32_t>(4 + chunk.size()));
+  out += "WEBP";
+  out += chunk;
+  return out;
+}
+
+// --- FLAC / OGG / MP3 builders --------------------------------------------
+
+std::string FlacBlock(int type, bool last, const std::string& payload) {
+  std::string out;
+  out.push_back(static_cast<char>((last ? 0x80 : 0) | (type & 0x7F)));
+  out.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
+  out.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+  out.push_back(static_cast<char>(payload.size() & 0xFF));
+  out += payload;
+  return out;
+}
+
+std::string FlacStreamInfo(std::uint32_t sampleRate,
+                           std::uint64_t totalSamples,
+                           std::uint8_t channels = 2,
+                           std::uint8_t bitsPerSample = 16) {
+  std::string payload(34, '\0');
+  payload[0] = 0x10;
+  payload[1] = 0x00;  // min block size 4096
+  payload[2] = 0x10;
+  payload[3] = 0x00;  // max block size 4096
+  const std::uint64_t packed =
+      (static_cast<std::uint64_t>(sampleRate & 0xFFFFF) << 44) |
+      (static_cast<std::uint64_t>(channels - 1) << 41) |
+      (static_cast<std::uint64_t>(bitsPerSample - 1) << 36) |
+      (totalSamples & 0xFFFFFFFFFULL);
+  for (int index = 0; index < 8; ++index) {
+    payload[10 + index] =
+        static_cast<char>((packed >> (56 - index * 8)) & 0xFF);
+  }
+  return payload;
+}
+
+std::string VorbisCommentBlock(
+    const std::string& vendor,
+    const std::vector<std::pair<std::string, std::string>>& comments) {
+  std::string out;
+  AppendU32LE(out, static_cast<std::uint32_t>(vendor.size()));
+  out += vendor;
+  AppendU32LE(out, static_cast<std::uint32_t>(comments.size()));
+  for (const auto& comment : comments) {
+    const std::string entry = comment.first + "=" + comment.second;
+    AppendU32LE(out, static_cast<std::uint32_t>(entry.size()));
+    out += entry;
+  }
+  return out;
+}
+
+std::string OggPage(std::uint8_t headerType, std::uint64_t granule,
+                    std::uint32_t serial, std::uint32_t sequence,
+                    const std::string& packet) {
+  std::string segments;
+  std::string data;
+  std::size_t position = 0;
+  while (position < packet.size()) {
+    const std::size_t chunk = std::min<std::size_t>(255, packet.size() - position);
+    segments.push_back(static_cast<char>(chunk));
+    data.append(packet, position, chunk);
+    position += chunk;
+  }
+  if (packet.empty() || (packet.size() % 255) == 0) {
+    segments.push_back(0);
+  }
+  std::string out = "OggS";
+  out.push_back('\0');  // version
+  out.push_back(static_cast<char>(headerType));
+  AppendU64LE(out, granule);
+  AppendU32LE(out, serial);
+  AppendU32LE(out, sequence);
+  AppendU32LE(out, 0);  // CRC (not validated by the reader)
+  out.push_back(static_cast<char>(segments.size()));
+  out += segments;
+  out += data;
+  return out;
+}
+
+std::string OggVorbisIdent(std::uint32_t sampleRate, std::uint8_t channels = 2) {
+  std::string out("\x01vorbis", 7);
+  AppendU32LE(out, 0);  // vorbis version
+  out.push_back(static_cast<char>(channels));
+  AppendU32LE(out, sampleRate);
+  AppendU32LE(out, 0);       // bitrate maximum
+  AppendU32LE(out, 128000);  // bitrate nominal
+  AppendU32LE(out, 0);       // bitrate minimum
+  out.push_back(static_cast<char>(0xB8));  // blocksize
+  out.push_back(1);                        // framing flag
+  return out;
+}
+
+std::string OggVorbisComment(
+    const std::vector<std::pair<std::string, std::string>>& comments) {
+  std::string out("\x03vorbis", 7);
+  out += VorbisCommentBlock("RenameHubTest", comments);
+  return out;
+}
+
+std::string OggOpusHead(std::uint16_t preSkip = 312) {
+  std::string out = "OpusHead";
+  out.push_back(1);  // version
+  out.push_back(2);  // channels
+  AppendU16LE(out, preSkip);
+  AppendU32LE(out, 48000);  // input sample rate
+  AppendU16LE(out, 0);      // output gain
+  out.push_back(0);         // mapping family
+  return out;
+}
+
+std::string OggOpusTags(
+    const std::vector<std::pair<std::string, std::string>>& comments) {
+  std::string out = "OpusTags";
+  out += VorbisCommentBlock("RenameHubTest", comments);
+  return out;
+}
+
+std::string Mp3Frame(std::uint32_t header, std::size_t frameSize) {
+  std::string out;
+  AppendU32BE(out, header);
+  out.resize(frameSize, '\0');
+  return out;
+}
+
+std::string Mp3Frames(std::uint32_t header, std::size_t frameSize, int count) {
+  std::string out;
+  for (int index = 0; index < count; ++index) {
+    out += Mp3Frame(header, frameSize);
+  }
+  return out;
+}
+
+std::string Mp3XingFirstFrame(std::uint32_t header, std::size_t frameSize,
+                              std::uint32_t frameCount) {
+  std::string frame = Mp3Frame(header, frameSize);
+  frame.replace(36, 4, "Xing");
+  std::string fields;
+  AppendU32BE(fields, 1);  // flags: frames field present
+  AppendU32BE(fields, frameCount);
+  frame.replace(40, 8, fields);
+  return frame;
+}
+
+std::string Mp3VbriFirstFrame(std::uint32_t header, std::size_t frameSize,
+                              std::uint32_t frameCount) {
+  std::string frame = Mp3Frame(header, frameSize);
+  frame.replace(36, 4, "VBRI");
+  std::string fields;
+  AppendU16BE(fields, 1);  // version
+  AppendU16BE(fields, 0);  // delay
+  AppendU16BE(fields, 0);  // quality
+  AppendU32BE(fields, 0);  // bytes
+  AppendU32BE(fields, frameCount);
+  frame.replace(40, 14, fields);
+  return frame;
+}
+
+std::string Mp3Id3v1(const std::string& title, const std::string& artist) {
+  std::string tag(128, '\0');
+  std::memcpy(tag.data(), "TAG", 3);
+  std::memcpy(tag.data() + 3, title.data(), std::min<std::size_t>(title.size(), 30));
+  std::memcpy(tag.data() + 33, artist.data(),
+              std::min<std::size_t>(artist.size(), 30));
+  return tag;
+}
+
+// --- MP4 / MKV metadata builders ------------------------------------------
+
+constexpr std::uint32_t kMp4Creation20240501 = 3797403630u;  // 2024-05-01 10:20:30Z
+constexpr std::uint32_t kMp4Modification20240502 = 3797493691u;  // 2024-05-02 11:21:31Z
+constexpr std::int64_t kMkvDate20240501Ns = 736251630000000000LL;
+
+const std::string kMp4TitleType = std::string("\xA9" "nam", 4);
+const std::string kMp4ArtistType = std::string("\xA9" "ART", 4);
+const std::string kMp4AlbumType = std::string("\xA9" "alb", 4);
+const std::string kMp4DayType = std::string("\xA9" "day", 4);
+const std::string kMp4CommentType = std::string("\xA9" "cmt", 4);
+
+std::string Mp4DataBox(std::uint32_t dataType, const std::string& value) {
+  std::string payload;
+  AppendU32BE(payload, dataType);
+  AppendU32BE(payload, 0);  // locale
+  payload += value;
+  return Mp4Box("data", payload);
+}
+
+std::string Mp4ItunesItem(const std::string& type, const std::string& value) {
+  return Mp4Box(type, Mp4DataBox(1, value));
+}
+
+std::string Mp4TrknItem(std::uint16_t track, std::uint16_t total) {
+  std::string value;
+  AppendU16BE(value, 0);
+  AppendU16BE(value, track);
+  AppendU16BE(value, total);
+  AppendU16BE(value, 0);
+  return Mp4Box("trkn", Mp4DataBox(0, value));
+}
+
+std::string Mp4ItunesUdta() {
+  std::string hdlrBody;
+  AppendU32BE(hdlrBody, 0);
+  hdlrBody += "mdir";
+  hdlrBody.append(12, '\0');
+  hdlrBody.push_back('\0');
+  const std::string hdlr = Mp4FullBox("hdlr", 0, 0, hdlrBody);
+  std::string ilst;
+  ilst += Mp4ItunesItem(kMp4TitleType, "MP4 Title");
+  ilst += Mp4ItunesItem(kMp4ArtistType, "MP4 Artist");
+  ilst += Mp4ItunesItem(kMp4AlbumType, "MP4 Album");
+  ilst += Mp4ItunesItem(kMp4DayType, "2024-05-01T10:20:30Z");
+  ilst += Mp4ItunesItem(kMp4CommentType, "MP4 Comment");
+  ilst += Mp4ItunesItem("cprt", "MP4 (c)");
+  ilst += Mp4TrknItem(3, 12);
+  const std::string meta =
+      Mp4FullBox("meta", 0, 0, hdlr + Mp4Box("ilst", ilst));
+  return Mp4Box("udta", meta);
+}
+
+std::string Mp4QuickTimeTextAtom(const std::string& type,
+                                 const std::string& text) {
+  std::string payload;
+  AppendU16BE(payload, static_cast<std::uint16_t>(text.size()));
+  AppendU16BE(payload, 0);  // language
+  payload += text;
+  return Mp4Box(type, payload);
+}
+
+std::string Mp4MovUdta() {
+  std::string udta;
+  udta += Mp4QuickTimeTextAtom(kMp4TitleType, "MOV Title");
+  udta += Mp4QuickTimeTextAtom(kMp4ArtistType, "MOV Author");
+  udta += Mp4QuickTimeTextAtom(kMp4DayType, "2019-03-04");
+  udta += Mp4QuickTimeTextAtom(kMp4CommentType, "MOV Comment");
+  udta += Mp4QuickTimeTextAtom("cprt", "MOV (c)");
+  return Mp4Box("udta", udta);
+}
+
+std::string MkvSimpleTag(const std::string& name, const std::string& value) {
+  return EbmlElement(
+      0x67C8, EbmlElement(0x45A3, name) + EbmlElement(0x4487, value));
+}
+
+std::string MkvTagsElement(
+    const std::vector<std::pair<std::string, std::string>>& tags) {
+  std::string body;
+  for (const auto& tag : tags) {
+    body += MkvSimpleTag(tag.first, tag.second);
+  }
+  return EbmlElement(0x1254C367, EbmlElement(0x7373, body));
+}
+
+std::string MakeMkvWithMetadata(
+    std::uint32_t width, std::uint32_t height, double durationSeconds,
+    std::uint64_t defaultDurationNs, const std::string& codecId,
+    const std::string& infoTitle, bool includeDate, std::int64_t dateUtcNs,
+    const std::vector<std::pair<std::string, std::string>>& tags,
+    bool includeCluster = true) {
+  const std::string ebmlHeader = EbmlElement(
+      0x1A45DFA3,
+      EbmlElement(0x4286, EbmlUInt(1)) + EbmlElement(0x42F7, EbmlUInt(1)) +
+          EbmlElement(0x42F2, EbmlUInt(4)) + EbmlElement(0x42F3, EbmlUInt(8)) +
+          EbmlElement(0x4282, "matroska") + EbmlElement(0x4287, EbmlUInt(4)) +
+          EbmlElement(0x4285, EbmlUInt(2)));
+  std::string infoBody =
+      EbmlElement(0x2AD7B1, EbmlUInt(1000000)) +
+      EbmlElement(0x4489, EbmlFloat64(durationSeconds * 1000.0));
+  if (!infoTitle.empty()) {
+    infoBody += EbmlElement(0x7BA9, infoTitle);
+  }
+  if (includeDate) {
+    infoBody +=
+        EbmlElement(0x4461, EbmlUInt(static_cast<std::uint64_t>(dateUtcNs)));
+  }
+  infoBody += EbmlElement(0x4D80, "RenameHubTest") +
+              EbmlElement(0x5741, "RenameHubTest");
+  const std::string info = EbmlElement(0x1549A966, infoBody);
+  std::string trackEntryBody;
+  trackEntryBody += EbmlElement(0xD7, EbmlUInt(1));
+  trackEntryBody += EbmlElement(0x73C5, EbmlUInt(1));
+  trackEntryBody += EbmlElement(0x83, EbmlUInt(1));
+  trackEntryBody += EbmlElement(0x86, codecId);
+  if (defaultDurationNs > 0) {
+    trackEntryBody += EbmlElement(0x23E383, EbmlUInt(defaultDurationNs));
+  }
+  trackEntryBody += EbmlElement(
+      0xE0, EbmlElement(0xB0, EbmlUInt(width)) +
+                EbmlElement(0xBA, EbmlUInt(height)));
+  const std::string tracks =
+      EbmlElement(0x1654AE6B, EbmlElement(0xAE, trackEntryBody));
+  std::string segmentPayload = info + tracks;
+  if (!tags.empty()) {
+    segmentPayload += MkvTagsElement(tags);
+  }
+  if (includeCluster) {
+    segmentPayload += EbmlElement(0x1F43B675, std::string(32, '\xAB'));
+  }
+  return ebmlHeader + EbmlElement(0x18538067, segmentPayload);
 }
 
 }  // namespace
@@ -1090,4 +1551,650 @@ TEST_CASE("system font names are readable when available") {
   CHECK(info.font_family == "Arial");
   CHECK(info.font_subfamily == "Regular");
   CHECK(info.font_full_name == "Arial");
+}
+
+TEST_CASE("XMP in JPEG APP1: descriptive tags, dates and GPS reverse lookup") {
+  TempDirectory temp;
+  const std::string body =
+      "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">XMP 标题 &amp; "
+      "测试</rdf:li></rdf:Alt></dc:title>"
+      "<dc:creator><rdf:Seq><rdf:li>Alice Zhang</rdf:li></rdf:Seq>"
+      "</dc:creator>"
+      "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">XMP "
+      "description &lt;demo&gt;</rdf:li></rdf:Alt></dc:description>"
+      "<dc:subject><rdf:Bag><rdf:li>alpha</rdf:li><rdf:li>beta</rdf:li>"
+      "</rdf:Bag></dc:subject>"
+      "<dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">\xC2\xA9 2024 "
+      "Example</rdf:li></rdf:Alt></dc:rights>";
+  const std::string attrs =
+      "xmp:CreateDate=\"2024-05-01T10:20:30+08:00\" "
+      "xmp:ModifyDate=\"2024-05-02T11:21:31+08:00\" "
+      "photoshop:DateCreated=\"2024-04-30T09:08:07+08:00\" "
+      "tiff:Make=\"XMPCam\" tiff:Model=\"XMP Model 1\" "
+      "exif:GPSLatitude=\"39,54.44N\" exif:GPSLongitude=\"116,24.44E\"";
+  const std::string packet = XmpPacket(attrs, body);
+  const auto path = WriteBytes(temp.path, "xmp.jpg", WrapJpegXmp(packet));
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(path, info));
+  CHECK(info.title == "XMP 标题 & 测试");
+  CHECK(info.author == "Alice Zhang");
+  CHECK(info.description == "XMP description <demo>");
+  CHECK(info.subject == "XMP description <demo>");
+  CHECK(info.keywords == "alpha; beta");
+  CHECK(info.copyright == "\xC2\xA9 2024 Example");
+  CHECK(info.created == "20240501102030");
+  CHECK(info.modified == "20240502112131");
+  CHECK(info.taken == "20240430090807");
+  CHECK(info.make == "XMPCam");
+  CHECK(info.model == "XMP Model 1");
+  CHECK(info.has_gps);
+  CHECK(info.gps_latitude == doctest::Approx(39.9073333333).epsilon(1e-6));
+  CHECK(info.gps_longitude == doctest::Approx(116.4073333333).epsilon(1e-6));
+  CHECK(info.gps == "39.907333,116.407333");
+  CHECK(info.gps_city == "Beijing");
+  CHECK(info.gps_region == "Beijing");
+  CHECK(info.gps_country == "China");
+}
+
+TEST_CASE("XMP attribute forms, numeric entities and truncated packets") {
+  TempDirectory temp;
+  // Attribute-only rdf:Description; Headline is used as title fallback.
+  const std::string attrs =
+      "photoshop:Headline=\"Attr Headline\" dc:creator=\"Bob\" "
+      "dc:subject=\"one; two\" xmp:CreateDate=\"2024-01-02T03:04:05Z\" "
+      "tiff:Make=\"M\" exif:GPSLatitude=\"39.5N\" "
+      "exif:GPSLongitude=\"116.0E\"";
+  const auto attrPath = WriteBytes(temp.path, "xmp-attr.jpg",
+                                   WrapJpegXmp(XmpPacket(attrs, "")));
+  MetadataInfo attrInfo;
+  REQUIRE(ReadMetadata(attrPath, attrInfo));
+  CHECK(attrInfo.title == "Attr Headline");
+  CHECK(attrInfo.author == "Bob");
+  CHECK(attrInfo.keywords == "one; two");
+  CHECK(attrInfo.created == "20240102030405");
+  CHECK(attrInfo.make == "M");
+  CHECK(attrInfo.has_gps);
+  CHECK(attrInfo.gps_latitude == doctest::Approx(39.5).epsilon(1e-6));
+  CHECK(attrInfo.gps_longitude == doctest::Approx(116.0).epsilon(1e-6));
+  CHECK(attrInfo.gps_city == "Beijing");
+  CHECK(attrInfo.gps_country == "China");
+
+  // Numeric character references.
+  const std::string entityBody =
+      "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">&#x4E2D;&#25991; "
+      "&#38; ok</rdf:li></rdf:Alt></dc:title>";
+  const auto entityPath = WriteBytes(
+      temp.path, "xmp-entity.jpg", WrapJpegXmp(XmpPacket("", entityBody)));
+  MetadataInfo entityInfo;
+  REQUIRE(ReadMetadata(entityPath, entityInfo));
+  CHECK(entityInfo.title == "中文 & ok");
+
+  // Truncated packet: no closing tags, so nothing should be applied.
+  const std::string truncated =
+      "<x:xmpmeta><rdf:RDF><rdf:Description><dc:title><rdf:Alt><rdf:li>"
+      "Broken";
+  const auto truncatedPath =
+      WriteBytes(temp.path, "xmp-truncated.jpg", WrapJpegXmp(truncated));
+  MetadataInfo truncatedInfo;
+  truncatedInfo.title = "sentinel";
+  REQUIRE(ReadMetadata(truncatedPath, truncatedInfo));
+  CHECK(truncatedInfo.title.empty());
+  CHECK(truncatedInfo.description.empty());
+
+  // Unterminated attribute quote: parsing stops safely.
+  const std::string badAttr =
+      "<rdf:Description xmp:CreateDate=\"2024-01-02T03:04:05Z>"
+      "<dc:title>Bad</dc:title></rdf:Description>";
+  const auto badAttrPath =
+      WriteBytes(temp.path, "xmp-bad-attr.jpg", WrapJpegXmp(badAttr));
+  MetadataInfo badAttrInfo;
+  REQUIRE(ReadMetadata(badAttrPath, badAttrInfo));
+  CHECK(badAttrInfo.title.empty());
+  CHECK(badAttrInfo.make.empty());
+}
+
+TEST_CASE("PNG iTXt/tEXt text and XMP metadata") {
+  TempDirectory temp;
+  const std::string pngText = MakePng({
+      {"iTXt", PngItxtPayload("Title", "PNG Title")},
+      {"iTXt", PngItxtPayload("Author", "PNG Author")},
+      {"iTXt", PngItxtPayload("Description", "PNG Description")},
+      {"tEXt", PngTextPayload("Copyright", "PNG (c)")},
+      {"iTXt", PngItxtPayload("Keywords", "red; green; blue")},
+      {"iTXt", PngItxtPayload("Creation Time", "2024-06-07T08:09:10")},
+      {"iTXt", PngItxtPayload("Software", "RenameHubTest")},
+  });
+  const auto textPath = WriteBytes(temp.path, "text.png", pngText);
+  MetadataInfo textInfo;
+  REQUIRE(ReadMetadata(textPath, textInfo));
+  CHECK(textInfo.title == "PNG Title");
+  CHECK(textInfo.author == "PNG Author");
+  CHECK(textInfo.description == "PNG Description");
+  CHECK(textInfo.subject == "PNG Description");
+  CHECK(textInfo.copyright == "PNG (c)");
+  CHECK(textInfo.keywords == "red; green; blue");
+  CHECK(textInfo.created == "20240607080910");
+
+  // XMP inside iTXt with Sydney GPS coordinates.
+  const std::string body =
+      "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">PNG XMP "
+      "Title</rdf:li></rdf:Alt></dc:title>"
+      "<dc:creator><rdf:Seq><rdf:li>Carol</rdf:li></rdf:Seq></dc:creator>"
+      "<dc:subject><rdf:Bag><rdf:li>x</rdf:li><rdf:li>y</rdf:li></rdf:Bag>"
+      "</dc:subject>";
+  const std::string attrs =
+      "exif:GPSLatitude=\"-33,52.128S\" "
+      "exif:GPSLongitude=\"151,12.558E\"";
+  const std::string xmp = XmpPacket(attrs, body);
+  const std::string pngXmp = MakePng({
+      {"iTXt", PngItxtPayload("XML:com.adobe.xmp", xmp)},
+  });
+  const auto xmpPath = WriteBytes(temp.path, "xmp.png", pngXmp);
+  MetadataInfo xmpInfo;
+  REQUIRE(ReadMetadata(xmpPath, xmpInfo));
+  CHECK(xmpInfo.title == "PNG XMP Title");
+  CHECK(xmpInfo.author == "Carol");
+  CHECK(xmpInfo.keywords == "x; y");
+  CHECK(xmpInfo.has_gps);
+  CHECK(xmpInfo.gps_latitude == doctest::Approx(-33.8688).epsilon(1e-6));
+  CHECK(xmpInfo.gps_longitude == doctest::Approx(151.2093).epsilon(1e-6));
+  CHECK(xmpInfo.gps_city == "Sydney");
+  CHECK(xmpInfo.gps_region == "New South Wales");
+  CHECK(xmpInfo.gps_country == "Australia");
+}
+
+TEST_CASE("WebP XMP chunk metadata and Tokyo reverse lookup") {
+  TempDirectory temp;
+  const std::string body =
+      "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">WebP "
+      "Title</rdf:li></rdf:Alt></dc:title>"
+      "<dc:creator><rdf:Seq><rdf:li>Dave</rdf:li></rdf:Seq></dc:creator>"
+      "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">WebP "
+      "Desc</rdf:li></rdf:Alt></dc:description>"
+      "<dc:subject><rdf:Bag><rdf:li>w1</rdf:li><rdf:li>w2</rdf:li></rdf:Bag>"
+      "</dc:subject>"
+      "<dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">WebP (c)</rdf:li>"
+      "</rdf:Alt></dc:rights>";
+  const std::string attrs =
+      "xmp:CreateDate=\"2023-12-31T23:59:58Z\" "
+      "exif:GPSLatitude=\"35,41.772N\" "
+      "exif:GPSLongitude=\"139,41.178E\"";
+  const auto path = WriteBytes(temp.path, "meta.webp",
+                               WrapWebpXmp(XmpPacket(attrs, body)));
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(path, info));
+  CHECK(info.title == "WebP Title");
+  CHECK(info.author == "Dave");
+  CHECK(info.description == "WebP Desc");
+  CHECK(info.subject == "WebP Desc");
+  CHECK(info.keywords == "w1; w2");
+  CHECK(info.copyright == "WebP (c)");
+  CHECK(info.created == "20231231235958");
+  CHECK(info.has_gps);
+  CHECK(info.gps_latitude == doctest::Approx(35.6962).epsilon(1e-4));
+  CHECK(info.gps_longitude == doctest::Approx(139.6863).epsilon(1e-4));
+  CHECK(info.gps_city == "Tokyo");
+  CHECK(info.gps_region == "Tokyo");
+  CHECK(info.gps_country == "Japan");
+}
+
+TEST_CASE("JPEG IPTC-IIM metadata in APP13 Photoshop IRB") {
+  TempDirectory temp;
+  std::string iptc;
+  iptc += IptcDataset(1, 90, "\x1B%G");
+  iptc += IptcDataset(2, 5, "IPTC 标题");
+  iptc += IptcDataset(2, 80, "IPTC Author");
+  iptc += IptcDataset(2, 120, "IPTC caption", true);
+  iptc += IptcDataset(2, 25, "alpha");
+  iptc += IptcDataset(2, 25, "beta");
+  iptc += IptcDataset(2, 116, "IPTC (c)");
+  iptc += IptcDataset(2, 55, "20240501");
+  iptc += IptcDataset(2, 60, "102030+0800");
+  const auto path = WriteBytes(temp.path, "iptc.jpg", WrapJpegIptc(iptc));
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(path, info));
+  CHECK(info.title == "IPTC 标题");
+  CHECK(info.author == "IPTC Author");
+  CHECK(info.description == "IPTC caption");
+  CHECK(info.subject == "IPTC caption");
+  CHECK(info.keywords == "alpha; beta");
+  CHECK(info.copyright == "IPTC (c)");
+  CHECK(info.created == "20240501102030");
+
+  // Headline is used as a title fallback when ObjectName is absent.
+  std::string headlineIptc;
+  headlineIptc += IptcDataset(2, 105, "IPTC Headline");
+  const auto headlinePath =
+      WriteBytes(temp.path, "iptc-headline.jpg", WrapJpegIptc(headlineIptc));
+  MetadataInfo headlineInfo;
+  REQUIRE(ReadMetadata(headlinePath, headlineInfo));
+  CHECK(headlineInfo.title == "IPTC Headline");
+  CHECK(headlineInfo.description.empty());
+}
+
+TEST_CASE("TIFF XMP and IPTC tags") {
+  TempDirectory temp;
+  const std::string body =
+      "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">TIFF XMP "
+      "Title</rdf:li></rdf:Alt></dc:title>"
+      "<dc:subject><rdf:Bag><rdf:li>t1</rdf:li><rdf:li>t2</rdf:li></rdf:Bag>"
+      "</dc:subject>";
+  const std::string xmp = XmpPacket("", body);
+  std::string iptc;
+  iptc += IptcDataset(2, 80, "TIFF Author");
+  iptc += IptcDataset(2, 116, "TIFF (c)");
+  const auto path =
+      WriteBytes(temp.path, "meta.tif", MakeTiffWithXmpIptc(xmp, iptc));
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(path, info));
+  CHECK(info.title == "TIFF XMP Title");
+  CHECK(info.author == "TIFF Author");
+  CHECK(info.keywords == "t1; t2");
+  CHECK(info.copyright == "TIFF (c)");
+}
+
+TEST_CASE("FLAC Vorbis comments and stream duration") {
+  TempDirectory temp;
+  const std::vector<std::pair<std::string, std::string>> comments = {
+      {"TITLE", "FLAC 标题"},
+      {"ARTIST", "Artist One"},
+      {"ARTIST", "Artist Two"},
+      {"ALBUM", "FLAC Album"},
+      {"TRACKNUMBER", "3/12"},
+      {"DATE", "2024-05-01"},
+      {"COPYRIGHT", "(c) 2024 FLAC"},
+      {"COMMENT", "FLAC comment"},
+  };
+  std::string flac = "fLaC";
+  flac += FlacBlock(0, false, FlacStreamInfo(44100, 110250));
+  flac += FlacBlock(4, true, VorbisCommentBlock("RenameHubTest", comments));
+  flac += std::string("\xFF\xF8\x00\x00", 4);  // Fake audio bytes.
+  const auto path = WriteBytes(temp.path, "song.flac", flac);
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(path, info));
+  CHECK(info.title == "FLAC 标题");
+  CHECK(info.artist == "Artist One/Artist Two");
+  CHECK(info.author == "Artist One/Artist Two");
+  CHECK(info.album == "FLAC Album");
+  CHECK(info.track == "3/12");
+  CHECK(info.year == "2024");
+  CHECK(info.copyright == "(c) 2024 FLAC");
+  CHECK(info.description == "FLAC comment");
+  CHECK(info.duration == doctest::Approx(2.5).epsilon(1e-6));
+  CHECK(info.codec == "flac");
+}
+
+TEST_CASE("OGG Vorbis and Opus comments and granule duration") {
+  TempDirectory temp;
+  const std::string longComment(280, 'z');
+  const std::vector<std::pair<std::string, std::string>> vorbisComments = {
+      {"TITLE", "OGG 标题"},
+      {"ARTIST", "Ogg Artist"},
+      {"ALBUM", "Ogg Album"},
+      {"TRACKNUMBER", "7"},
+      {"DATE", "2023-01-02"},
+      {"COPYRIGHT", "Ogg (c)"},
+      {"COMMENT", longComment},
+  };
+  std::string ogg;
+  ogg += OggPage(0x02, 0, 1, 0, OggVorbisIdent(44100));
+  ogg += OggPage(0x00, 0, 1, 1, OggVorbisComment(vorbisComments));
+  ogg += OggPage(0x04, 110250, 1, 2, std::string("\x00\x01\x02\x03", 4));
+  const auto vorbisPath = WriteBytes(temp.path, "song.ogg", ogg);
+  MetadataInfo vorbisInfo;
+  REQUIRE(ReadMetadata(vorbisPath, vorbisInfo));
+  CHECK(vorbisInfo.title == "OGG 标题");
+  CHECK(vorbisInfo.artist == "Ogg Artist");
+  CHECK(vorbisInfo.author == "Ogg Artist");
+  CHECK(vorbisInfo.album == "Ogg Album");
+  CHECK(vorbisInfo.track == "7");
+  CHECK(vorbisInfo.year == "2023");
+  CHECK(vorbisInfo.copyright == "Ogg (c)");
+  CHECK(vorbisInfo.description == longComment);
+  CHECK(vorbisInfo.duration == doctest::Approx(2.5).epsilon(1e-6));
+  CHECK(vorbisInfo.codec == "vorbis");
+
+  const std::vector<std::pair<std::string, std::string>> opusComments = {
+      {"TITLE", "Opus Title"},
+      {"ARTIST", "Opus Artist"},
+      {"DATE", "2022-02-02"},
+  };
+  std::string opus;
+  opus += OggPage(0x02, 0, 2, 0, OggOpusHead(312));
+  opus += OggPage(0x00, 0, 2, 1, OggOpusTags(opusComments));
+  opus += OggPage(0x04, 96312, 2, 2, std::string("\x00\x01\x02\x03", 4));
+  const auto opusPath = WriteBytes(temp.path, "song.opus", opus);
+  MetadataInfo opusInfo;
+  REQUIRE(ReadMetadata(opusPath, opusInfo));
+  CHECK(opusInfo.title == "Opus Title");
+  CHECK(opusInfo.artist == "Opus Artist");
+  CHECK(opusInfo.year == "2022");
+  CHECK(opusInfo.duration == doctest::Approx(2.0).epsilon(1e-6));
+  CHECK(opusInfo.codec == "opus");
+}
+
+TEST_CASE("MP3 duration: CBR, ID3v1, ID3v2 offset, Xing and VBRI") {
+  TempDirectory temp;
+  const std::uint32_t kCbr48k = 0xFFFB9400u;  // MPEG1 L3 128kbps 48kHz stereo
+  const std::size_t kFrame48k = 384;
+  // 100 CBR frames = 38400 bytes -> 2.4 s.
+  const auto cbrPath =
+      WriteBytes(temp.path, "cbr.mp3", Mp3Frames(kCbr48k, kFrame48k, 100));
+  MetadataInfo cbrInfo;
+  REQUIRE(ReadMetadata(cbrPath, cbrInfo));
+  CHECK(cbrInfo.duration == doctest::Approx(2.4).epsilon(1e-6));
+  CHECK(cbrInfo.codec == "mp3");
+
+  // ID3v1 tag at the end must not be counted as audio.
+  const auto id3v1Path = WriteBytes(
+      temp.path, "cbr-id3v1.mp3",
+      Mp3Frames(kCbr48k, kFrame48k, 100) + Mp3Id3v1("Title", "Artist"));
+  MetadataInfo id3v1Info;
+  REQUIRE(ReadMetadata(id3v1Path, id3v1Info));
+  CHECK(id3v1Info.duration == doctest::Approx(2.4).epsilon(1e-6));
+  CHECK(id3v1Info.title == "Title");
+
+  // ID3v2.3 header must be skipped before locating the first frame.
+  std::string id3Frames;
+  id3Frames += Id3FrameV23("TIT2", std::string(1, '\x03') + "MP3 With Tag");
+  const auto taggedPath = WriteBytes(
+      temp.path, "tagged.mp3",
+      Id3Tag(3, id3Frames) + Mp3Frames(kCbr48k, kFrame48k, 50));
+  MetadataInfo taggedInfo;
+  REQUIRE(ReadMetadata(taggedPath, taggedInfo));
+  CHECK(taggedInfo.title == "MP3 With Tag");
+  CHECK(taggedInfo.duration == doctest::Approx(1.2).epsilon(1e-6));
+  CHECK(taggedInfo.codec == "mp3");
+
+  // Xing header: 100 frames at 44.1 kHz -> 100 * 1152 / 44100.
+  const std::uint32_t kCbr44k = 0xFFFB9000u;  // MPEG1 L3 128kbps 44.1kHz stereo
+  const std::size_t kFrame44k = 417;
+  std::string xing = Mp3XingFirstFrame(kCbr44k, kFrame44k, 100);
+  for (int index = 1; index < 100; ++index) {
+    xing += Mp3Frame(kCbr44k, kFrame44k);
+  }
+  const auto xingPath = WriteBytes(temp.path, "xing.mp3", xing);
+  MetadataInfo xingInfo;
+  REQUIRE(ReadMetadata(xingPath, xingInfo));
+  CHECK(xingInfo.duration ==
+        doctest::Approx(100.0 * 1152.0 / 44100.0).epsilon(1e-6));
+  CHECK(xingInfo.codec == "mp3");
+
+  // VBRI header: 50 frames at 44.1 kHz.
+  std::string vbri = Mp3VbriFirstFrame(kCbr44k, kFrame44k, 50);
+  for (int index = 1; index < 50; ++index) {
+    vbri += Mp3Frame(kCbr44k, kFrame44k);
+  }
+  const auto vbriPath = WriteBytes(temp.path, "vbri.mp3", vbri);
+  MetadataInfo vbriInfo;
+  REQUIRE(ReadMetadata(vbriPath, vbriInfo));
+  CHECK(vbriInfo.duration ==
+        doctest::Approx(50.0 * 1152.0 / 44100.0).epsilon(1e-6));
+  CHECK(vbriInfo.codec == "mp3");
+}
+
+TEST_CASE("MP4/MOV metadata: movie dates, iTunes ilst and QuickTime user data") {
+  TempDirectory temp;
+  const auto mp4 = WriteBytes(
+      temp.path, "meta.mp4",
+      MakeMp4("avc1", 1920, 1080, 12500, 30, false, kMp4Creation20240501,
+              kMp4Modification20240502, Mp4ItunesUdta()));
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(mp4, info));
+  CHECK(info.title == "MP4 Title");
+  CHECK(info.artist == "MP4 Artist");
+  CHECK(info.author == "MP4 Artist");
+  CHECK(info.album == "MP4 Album");
+  CHECK(info.year == "2024");
+  CHECK(info.description == "MP4 Comment");
+  CHECK(info.copyright == "MP4 (c)");
+  CHECK(info.track == "3/12");
+  CHECK(info.created == "20240501102030");
+  CHECK(info.modified == "20240502112131");
+  CHECK(info.width == 1920);
+  CHECK(info.height == 1080);
+  CHECK(info.duration == doctest::Approx(12.5).epsilon(1e-6));
+  CHECK(info.codec == "avc1");
+  CHECK(info.frame_rate == doctest::Approx(30.0).epsilon(1e-6));
+
+  const auto mov = WriteBytes(
+      temp.path, "meta.mov",
+      MakeMp4("hvc1", 1280, 720, 5000, 25, true, kMp4Creation20240501, 0,
+              Mp4MovUdta()));
+  MetadataInfo movInfo;
+  REQUIRE(ReadMetadata(mov, movInfo));
+  CHECK(movInfo.title == "MOV Title");
+  CHECK(movInfo.artist == "MOV Author");
+  CHECK(movInfo.author == "MOV Author");
+  CHECK(movInfo.album.empty());
+  CHECK(movInfo.year == "2019");
+  CHECK(movInfo.description == "MOV Comment");
+  CHECK(movInfo.copyright == "MOV (c)");
+  CHECK(movInfo.created == "20240501102030");
+  CHECK(movInfo.width == 1280);
+  CHECK(movInfo.height == 720);
+  CHECK(movInfo.duration == doctest::Approx(5.0).epsilon(1e-6));
+  CHECK(movInfo.codec == "hevc");
+  CHECK(movInfo.frame_rate == doctest::Approx(25.0).epsilon(1e-6));
+}
+
+TEST_CASE("Matroska tags and DateUTC") {
+  TempDirectory temp;
+  const std::vector<std::pair<std::string, std::string>> tags = {
+      {"ARTIST", "MKV Artist"},
+      {"ALBUM", "MKV Album"},
+      {"TRACKNUMBER", "5/9"},
+      {"DATE_RELEASED", "2021-07-08"},
+      {"COPYRIGHT", "MKV (c)"},
+      {"COMMENT", "MKV comment"},
+  };
+  const auto mkv = WriteBytes(
+      temp.path, "meta.mkv",
+      MakeMkvWithMetadata(1280, 720, 12.5, 33333333, "V_MPEG4/ISO/AVC",
+                          "MKV Info Title", true, kMkvDate20240501Ns, tags));
+  MetadataInfo info;
+  REQUIRE(ReadMetadata(mkv, info));
+  CHECK(info.title == "MKV Info Title");
+  CHECK(info.artist == "MKV Artist");
+  CHECK(info.author == "MKV Artist");
+  CHECK(info.album == "MKV Album");
+  CHECK(info.track == "5/9");
+  CHECK(info.year == "2021");
+  CHECK(info.copyright == "MKV (c)");
+  CHECK(info.description == "MKV comment");
+  CHECK(info.created == "20240501102030");
+  CHECK(info.width == 1280);
+  CHECK(info.height == 720);
+  CHECK(info.duration == doctest::Approx(12.5).epsilon(1e-6));
+  CHECK(info.codec == "avc1");
+  CHECK(info.frame_rate == doctest::Approx(30.0).epsilon(1e-3));
+
+  // Tags TITLE is used when the Info Title element is absent.
+  const auto tagTitle = WriteBytes(
+      temp.path, "tag-title.mkv",
+      MakeMkvWithMetadata(640, 360, 2.0, 0, "V_VP9", "", false, 0,
+                          {{"TITLE", "MKV Tag Title"},
+                           {"ARTIST", "Tag Artist"}}));
+  MetadataInfo tagTitleInfo;
+  REQUIRE(ReadMetadata(tagTitle, tagTitleInfo));
+  CHECK(tagTitleInfo.title == "MKV Tag Title");
+  CHECK(tagTitleInfo.artist == "Tag Artist");
+  CHECK(tagTitleInfo.codec == "vp09");
+  CHECK(tagTitleInfo.duration == doctest::Approx(2.0).epsilon(1e-6));
+}
+
+TEST_CASE("offline GPS reverse lookup: matches, radius and empty results") {
+  TempDirectory temp;
+  // Beijing (39.907333, 116.407333) -> Beijing, China.
+  const std::uint32_t beijingLat[3][2] = {{39, 1}, {54, 1}, {264, 10}};
+  const std::uint32_t beijingLon[3][2] = {{116, 1}, {24, 1}, {264, 10}};
+  const std::string beijingTiff =
+      MakeExifTiff("N", "E", beijingLat, beijingLon);
+  const auto beijing =
+      WriteBytes(temp.path, "beijing.jpg", WrapJpegExif(beijingTiff));
+  MetadataInfo beijingInfo;
+  REQUIRE(ReadMetadata(beijing, beijingInfo));
+  CHECK(beijingInfo.has_gps);
+  CHECK(beijingInfo.gps_city == "Beijing");
+  CHECK(beijingInfo.gps_region == "Beijing");
+  CHECK(beijingInfo.gps_country == "China");
+
+  // 39.5N, 116.0E is about 63 km from Beijing and still inside the radius.
+  const std::uint32_t nearLat[3][2] = {{39, 1}, {30, 1}, {0, 1}};
+  const std::uint32_t nearLon[3][2] = {{116, 1}, {0, 1}, {0, 1}};
+  const std::string nearTiff = MakeExifTiff("N", "E", nearLat, nearLon);
+  const auto nearBeijing =
+      WriteBytes(temp.path, "near-beijing.jpg", WrapJpegExif(nearTiff));
+  MetadataInfo nearInfo;
+  REQUIRE(ReadMetadata(nearBeijing, nearInfo));
+  CHECK(nearInfo.has_gps);
+  CHECK(nearInfo.gps_city == "Beijing");
+  CHECK(nearInfo.gps_country == "China");
+
+  // Guangzhou: region is Guangdong.
+  const std::uint32_t gzLat[3][2] = {{23, 1}, {7, 1}, {4460, 100}};
+  const std::uint32_t gzLon[3][2] = {{113, 1}, {15, 1}, {5184, 100}};
+  const std::string gzTiff = MakeExifTiff("N", "E", gzLat, gzLon);
+  const auto gz =
+      WriteBytes(temp.path, "guangzhou.jpg", WrapJpegExif(gzTiff));
+  MetadataInfo gzInfo;
+  REQUIRE(ReadMetadata(gz, gzInfo));
+  CHECK(gzInfo.has_gps);
+  CHECK(gzInfo.gps_city == "Guangzhou");
+  CHECK(gzInfo.gps_region == "Guangdong");
+  CHECK(gzInfo.gps_country == "China");
+
+  // Middle of the Pacific: GPS is kept, lookup fields stay empty.
+  const std::uint32_t zeroLat[3][2] = {{0, 1}, {0, 1}, {0, 1}};
+  const std::uint32_t oceanLon[3][2] = {{150, 1}, {0, 1}, {0, 1}};
+  const std::string oceanTiff = MakeExifTiff("N", "W", zeroLat, oceanLon);
+  const auto ocean =
+      WriteBytes(temp.path, "ocean.jpg", WrapJpegExif(oceanTiff));
+  MetadataInfo oceanInfo;
+  REQUIRE(ReadMetadata(ocean, oceanInfo));
+  CHECK(oceanInfo.has_gps);
+  CHECK(oceanInfo.gps == "0.000000,-150.000000");
+  CHECK(oceanInfo.gps_city.empty());
+  CHECK(oceanInfo.gps_region.empty());
+  CHECK(oceanInfo.gps_country.empty());
+
+  // No GPS -> no lookup fields.
+  const auto plain =
+      WriteBytes(temp.path, "plain.jpg", std::string("\xFF\xD8\xFF\xD9", 4));
+  MetadataInfo plainInfo;
+  REQUIRE(ReadMetadata(plain, plainInfo));
+  CHECK_FALSE(plainInfo.has_gps);
+  CHECK(plainInfo.gps_city.empty());
+  CHECK(plainInfo.gps_country.empty());
+}
+
+TEST_CASE("advanced metadata parsers fail safely on corrupt or truncated input") {
+  TempDirectory temp;
+  // Truncated IPTC dataset length inside APP13.
+  std::string badIptc;
+  badIptc += IptcDataset(2, 5, "IPTC Title");
+  badIptc += std::string("\x1C\x02\x78\x01\x00", 5);  // Claims 256 bytes.
+  const auto badIptcPath =
+      WriteBytes(temp.path, "bad-iptc.jpg", WrapJpegIptc(badIptc));
+  MetadataInfo badIptcInfo;
+  REQUIRE(ReadMetadata(badIptcPath, badIptcInfo));
+  CHECK(badIptcInfo.title == "IPTC Title");
+  CHECK(badIptcInfo.description.empty());
+
+  // Compressed iTXt is skipped (zlib is not linked), no crash.
+  const std::string compressedPng = MakePng({
+      {"iTXt", PngItxtPayload("XML:com.adobe.xmp", "not-zlib", true)},
+  });
+  const auto compressedPath =
+      WriteBytes(temp.path, "compressed.png", compressedPng);
+  MetadataInfo compressedInfo;
+  REQUIRE(ReadMetadata(compressedPath, compressedInfo));
+  CHECK(compressedInfo.title.empty());
+
+  // Truncated FLAC comment block: STREAMINFO still yields duration/codec.
+  std::string badFlac = "fLaC";
+  badFlac += FlacBlock(0, false, FlacStreamInfo(44100, 110250));
+  badFlac += std::string("\x84\x00\x00\x40", 4);  // 64 bytes claimed.
+  badFlac += "TITLE=Broken";
+  const auto badFlacPath = WriteBytes(temp.path, "bad.flac", badFlac);
+  MetadataInfo badFlacInfo;
+  badFlacInfo.title = "sentinel";
+  REQUIRE(ReadMetadata(badFlacPath, badFlacInfo));
+  CHECK(badFlacInfo.title.empty());
+  CHECK(badFlacInfo.duration == doctest::Approx(2.5).epsilon(1e-6));
+  CHECK(badFlacInfo.codec == "flac");
+
+  // Truncated OGG comment page: identification parsed, comment skipped.
+  std::string badOgg;
+  badOgg += OggPage(0x02, 0, 1, 0, OggVorbisIdent(44100));
+  badOgg += OggPage(0x00, 0, 1, 1, OggVorbisComment({{"TITLE", "OGG Title"}}));
+  badOgg = badOgg.substr(0, badOgg.size() - 10);
+  const auto badOggPath = WriteBytes(temp.path, "bad.ogg", badOgg);
+  MetadataInfo badOggInfo;
+  REQUIRE(ReadMetadata(badOggPath, badOggInfo));
+  CHECK(badOggInfo.codec == "vorbis");
+  CHECK(badOggInfo.title.empty());
+  CHECK(badOggInfo.duration == 0.0);
+
+  // Garbage and truncated MP3 frames.
+  const auto garbageMp3 =
+      WriteBytes(temp.path, "garbage.mp3", std::string(2048, '\x55'));
+  MetadataInfo garbageMp3Info;
+  REQUIRE(ReadMetadata(garbageMp3, garbageMp3Info));
+  CHECK(garbageMp3Info.duration == 0.0);
+  CHECK(garbageMp3Info.codec.empty());
+
+  const auto shortMp3 = WriteBytes(
+      temp.path, "short.mp3", Mp3Frame(0xFFFB9400u, 384).substr(0, 100));
+  MetadataInfo shortMp3Info;
+  REQUIRE(ReadMetadata(shortMp3, shortMp3Info));
+  CHECK(shortMp3Info.duration == 0.0);
+  CHECK(shortMp3Info.codec.empty());
+
+  // Malformed iTunes ilst inside an otherwise valid MP4.
+  const std::string brokenIlst =
+      Mp4Box("ilst", Mp4Box(kMp4TitleType, std::string(3, '\0')));
+  const std::string brokenUdta =
+      Mp4Box("udta", Mp4FullBox("meta", 0, 0, brokenIlst));
+  const auto badMp4 = WriteBytes(
+      temp.path, "bad-meta.mp4",
+      MakeMp4("avc1", 1920, 1080, 12500, 30, false, kMp4Creation20240501, 0,
+              brokenUdta));
+  MetadataInfo badMp4Info;
+  REQUIRE(ReadMetadata(badMp4, badMp4Info));
+  CHECK(badMp4Info.title.empty());
+  CHECK(badMp4Info.width == 1920);
+  CHECK(badMp4Info.duration == doctest::Approx(12.5).epsilon(1e-6));
+  CHECK(badMp4Info.created == "20240501102030");
+
+  // Truncated Matroska Tags: Info/Tracks still parse, tags are ignored.
+  std::string badMkv = MakeMkvWithMetadata(
+      1280, 720, 5.0, 33333333, "V_MPEG4/ISO/AVC", "MKV Safe Title", false, 0,
+      {{"ARTIST", "Should Not Appear"}}, false);
+  badMkv = badMkv.substr(0, badMkv.size() - 8);
+  const auto badMkvPath = WriteBytes(temp.path, "bad-tags.mkv", badMkv);
+  MetadataInfo badMkvInfo;
+  REQUIRE(ReadMetadata(badMkvPath, badMkvInfo));
+  CHECK(badMkvInfo.title == "MKV Safe Title");
+  CHECK(badMkvInfo.artist.empty());
+  CHECK(badMkvInfo.width == 1280);
+  CHECK(badMkvInfo.duration == doctest::Approx(5.0).epsilon(1e-6));
+
+  // Truncated TIFF: IFD0 cannot be parsed, so no fields are read.
+  std::string badTiff = MakeTiffWithXmpIptc("xmp-data", "iptc-data");
+  badTiff = badTiff.substr(0, 30);
+  const auto badTiffPath = WriteBytes(temp.path, "bad-meta.tif", badTiff);
+  MetadataInfo badTiffInfo;
+  REQUIRE(ReadMetadata(badTiffPath, badTiffInfo));
+  CHECK(badTiffInfo.title.empty());
+  CHECK(badTiffInfo.author.empty());
+
+  // Empty files for the new audio containers.
+  for (const char* name : {"empty.flac", "empty.ogg", "empty.opus"}) {
+    const auto emptyPath = WriteBytes(temp.path, name, "");
+    MetadataInfo emptyInfo;
+    REQUIRE(ReadMetadata(emptyPath, emptyInfo));
+    CHECK(emptyInfo.title.empty());
+    CHECK(emptyInfo.duration == 0.0);
+  }
 }

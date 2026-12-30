@@ -22,7 +22,7 @@ configure_file(
 target_include_directories(rh_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
 
 if(WIN32)
-  target_link_libraries(rh_core PUBLIC bcrypt ws2_32 winsqlite3 shell32 ole32 propsys)
+  target_link_libraries(rh_core PUBLIC bcrypt ws2_32 winhttp winsqlite3 shell32 ole32 propsys)
 endif()
 
 add_executable(rh-hub src/main.cpp)

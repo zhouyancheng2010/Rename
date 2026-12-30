@@ -61,6 +61,10 @@ try {
   await page.goto(`${baseUrl}/#/files`, { waitUntil: "load", timeout: 60000 });
   await page.locator(".tool-rail").waitFor({ timeout: 20000 });
   await page.getByText("点击添加 / 拖拽文件到此区域").waitFor({ timeout: 20000 });
+  const automationNav = page.locator(".rail-item").filter({ hasText: "自动化" });
+  if ((await automationNav.count()) === 0) {
+    throw new Error("自动化导航入口缺失");
+  }
   if (await page.locator("html.dark").count()) {
     throw new Error("default theme must be light");
   }

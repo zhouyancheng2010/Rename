@@ -37,6 +37,19 @@ func integrationDatabaseURL(t *testing.T) string {
 func resetIntegrationSchema(t *testing.T, ctx context.Context, s *Store) {
 	t.Helper()
 	statements := []string{
+		`DROP TABLE IF EXISTS catalog_versions CASCADE`,
+		`DROP TABLE IF EXISTS catalog_items CASCADE`,
+		`DROP TABLE IF EXISTS approvals CASCADE`,
+		`DROP TABLE IF EXISTS tasks CASCADE`,
+		`DROP TABLE IF EXISTS backups CASCADE`,
+		`DROP TABLE IF EXISTS retention_settings CASCADE`,
+		`DROP TABLE IF EXISTS mfa_challenges CASCADE`,
+		`DROP TABLE IF EXISTS mfa_credentials CASCADE`,
+		`DROP TABLE IF EXISTS auth_providers CASCADE`,
+		`DROP TABLE IF EXISTS license_state CASCADE`,
+		`DROP TABLE IF EXISTS organization_members CASCADE`,
+		`DROP TABLE IF EXISTS organizations CASCADE`,
+		`DROP TABLE IF EXISTS user_path_scopes CASCADE`,
 		`DROP TABLE IF EXISTS agents CASCADE`,
 		`DROP TABLE IF EXISTS login_attempts CASCADE`,
 		`DROP TABLE IF EXISTS login_events CASCADE`,

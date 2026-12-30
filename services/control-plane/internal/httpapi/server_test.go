@@ -25,6 +25,29 @@ type fakeStore struct {
 	agentOrder []string
 	pingErr    error
 	now        func() time.Time
+
+	// Enterprise state used by the round-1 handler tests (see
+	// enterprise_fake_test.go). Maps are lazily initialised.
+	orgs            map[string]store.Organization
+	orgOrder        []string
+	orgMembers      map[string]map[string]store.OrganizationMember
+	scopes          map[string][]string
+	approvals       map[string]*store.Approval
+	approvalOrder   []string
+	license         *store.StoredLicense
+	catalog         map[string]store.CatalogItem
+	catalogOrder    []string
+	catalogVersions map[string][]store.CatalogVersion
+	tasks           map[string]*store.Task
+	taskOrder       []string
+	backups         map[string]store.BackupRecord
+	backupOrder     []string
+	retention       *store.RetentionSettings
+	cleanupCounts   store.CleanupCounts
+	cleanupBackups  []store.BackupRecord
+	mfa             map[string]store.MFACredential
+	mfaChallenges   map[string]store.MFAChallenge
+	providers       map[string]store.AuthProvider
 }
 
 type fakeSession struct {
@@ -34,6 +57,7 @@ type fakeSession struct {
 	lastSeen  time.Time
 	ip        string
 	userAgent string
+	organizationID string
 }
 
 type fakeAttempt struct {
@@ -166,6 +190,7 @@ func (s *fakeStore) ListSessions(context.Context) ([]store.SessionInfo, error) {
 			LastSeenAt: session.lastSeen,
 			IP:         session.ip,
 			UserAgent:  session.userAgent,
+			OrganizationID: session.organizationID,
 		}
 		for _, user := range s.users {
 			if user.ID == session.userID {
@@ -189,13 +214,14 @@ func (s *fakeStore) RecordAuditEvent(_ context.Context, input store.AuditEventIn
 	hash := store.ComputeAuditHash(prev, createdAt, input.UserName, input.Event, input.Target, input.IP)
 	event := store.AuditEvent{
 		ID:        int64(len(s.events) + 1),
-		UserName:  input.UserName,
-		Event:     input.Event,
-		Target:    input.Target,
-		IP:        input.IP,
-		PrevHash:  prev,
-		Hash:      hash,
-		CreatedAt: createdAt,
+		UserName:       input.UserName,
+		Event:          input.Event,
+		Target:         input.Target,
+		IP:             input.IP,
+		OrganizationID: input.OrganizationID,
+		PrevHash:       prev,
+		Hash:           hash,
+		CreatedAt:      createdAt,
 	}
 	s.events = append(s.events, event)
 	return event, nil

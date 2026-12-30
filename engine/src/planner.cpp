@@ -89,9 +89,18 @@ bool GlobMatch(const std::string& pattern, const std::string& text) {
   return patternIndex == patternChars.size();
 }
 
-bool MatchesFilters(const FsPath& source, const std::string& name,
-                    bool isDirectory, const FileIdentity& identity,
-                    const Filters& filters) {
+enum class FilterMatch {
+  Matched,
+  NotMatched,
+  Error,
+};
+
+FilterMatch MatchesFilters(const FsPath& source, const std::string& name,
+                           bool isDirectory, const FileIdentity& identity,
+                           const Filters& filters, std::string& errorCode,
+                           std::string& errorMessage) {
+  errorCode.clear();
+  errorMessage.clear();
   if (!filters.include.empty()) {
     bool included = false;
     for (const std::string& pattern : filters.include) {
@@ -101,26 +110,31 @@ bool MatchesFilters(const FsPath& source, const std::string& name,
       }
     }
     if (!included) {
-      return false;
+      return FilterMatch::NotMatched;
     }
   }
   for (const std::string& pattern : filters.exclude) {
     if (GlobMatch(pattern, name)) {
-      return false;
+      return FilterMatch::NotMatched;
     }
   }
   if (!filters.include_regex.empty() || !filters.exclude_regex.empty()) {
     bool included = true;
     std::string regexMessage;
+    std::string regexCode;
     if (!MatchesRegexFilters(name, filters.include_regex,
                              filters.exclude_regex, included,
-                             regexMessage) ||
-        !included) {
-      return false;
+                             regexMessage, &regexCode)) {
+      errorCode = regexCode.empty() ? "invalid_filters" : regexCode;
+      errorMessage = regexMessage;
+      return FilterMatch::Error;
+    }
+    if (!included) {
+      return FilterMatch::NotMatched;
     }
   }
   if (isDirectory) {
-    return true;
+    return FilterMatch::Matched;
   }
   if (!filters.extensions.empty()) {
     const std::string extension =
@@ -141,39 +155,54 @@ bool MatchesFilters(const FsPath& source, const std::string& name,
       }
     }
     if (!matched) {
-      return false;
+      return FilterMatch::NotMatched;
     }
   }
   if (filters.min_size > 0 && identity.size < filters.min_size) {
-    return false;
+    return FilterMatch::NotMatched;
   }
   if (filters.max_size > 0 && identity.size > filters.max_size) {
-    return false;
+    return FilterMatch::NotMatched;
   }
   if (filters.modified_after > 0 || filters.modified_before > 0) {
     if (identity.last_write_filetime <= 0) {
-      return false;
+      return FilterMatch::NotMatched;
     }
     const std::int64_t unixSeconds =
         identity.last_write_filetime / 10000000LL - 11644473600LL;
     if (filters.modified_after > 0 && unixSeconds < filters.modified_after) {
-      return false;
+      return FilterMatch::NotMatched;
     }
     if (filters.modified_before > 0 && unixSeconds > filters.modified_before) {
-      return false;
+      return FilterMatch::NotMatched;
     }
   }
   if (filters.only_readonly && (identity.attributes & 0x1) == 0) {
-    return false;
+    return FilterMatch::NotMatched;
   }
   if (filters.only_hidden && (identity.attributes & 0x2) == 0) {
-    return false;
+    return FilterMatch::NotMatched;
   }
-  return true;
+  return FilterMatch::Matched;
 }
 
 std::string NormalizePathKey(const FsPath& path) {
-  std::string key = LowerAscii(PathToUtf8(path.lexically_normal()));
+  std::string key = PathToUtf8(path.lexically_normal());
+  // Treat \\?\C:\x and C:\x (and \\?\UNC\server\share and \\server\share) as
+  // the same key so lexical containment checks work across long-path forms.
+  if (key.rfind("\\\\?\\UNC\\", 0) == 0) {
+    key = "\\\\" + key.substr(8);
+  } else if (key.rfind("\\\\?\\", 0) == 0) {
+    key = key.substr(4);
+  }
+  for (char& ch : key) {
+    if (ch == '/') {
+      ch = '\\';
+    }
+  }
+  // Windows paths are case-insensitive; fold with the same Unicode-aware
+  // mapping NTFS uses instead of ASCII-only lowercasing.
+  key = FoldCaseKey(key);
   while (key.size() > 3 && (key.back() == '\\' || key.back() == '/')) {
     key.pop_back();
   }
@@ -248,6 +277,15 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       plan.items.push_back(std::move(item));
       continue;
     }
+    std::string pathReason;
+    if (!ValidatePathLengthUtf8(item.source, pathReason)) {
+      item.state = PlanState::Error;
+      item.code =
+          pathReason == "path_too_long" ? "path_too_long" : "invalid_path";
+      item.message = pathReason;
+      plan.items.push_back(std::move(item));
+      continue;
+    }
     const FsPath sourcePath = Utf8ToPath(item.source);
     if (!PathExists(sourcePath)) {
       item.state = PlanState::Error;
@@ -285,13 +323,44 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       plan.items.push_back(std::move(item));
       continue;
     }
-    if (isDirectory && toDirectory &&
-        IsInsideDirectory(outputDir, sourcePath)) {
-      item.state = PlanState::Error;
-      item.code = "output_inside_source";
-      item.message = "output directory cannot be inside the folder itself";
-      plan.items.push_back(std::move(item));
-      continue;
+    // Reparse points are safe to rename in place (only the link entry moves).
+    // Copying them would follow or duplicate the link target, and moving them
+    // across volumes would fall back to copying, so refuse both explicitly.
+    if (IsReparsePoint(sourcePath)) {
+      const bool crossVolumeMove =
+          output.mode == "move" && !SameVolume(sourcePath, outputDir);
+      if (output.mode == "copy" || crossVolumeMove) {
+        item.state = PlanState::Error;
+        item.code = "reparse_point_unsupported";
+        item.message =
+            output.mode == "copy"
+                ? "symbolic links and junctions cannot be copied; rename the "
+                  "link in place instead"
+                : "symbolic links and junctions cannot be moved across "
+                  "volumes";
+        plan.items.push_back(std::move(item));
+        continue;
+      }
+    }
+    if (isDirectory && toDirectory) {
+      bool insideSource = IsInsideDirectory(outputDir, sourcePath);
+      if (!insideSource) {
+        // A junction can make the output directory physically sit inside the
+        // source folder even when the lexical paths look unrelated.
+        const auto finalSource = GetFinalPathUtf8(sourcePath);
+        const auto finalOutput = GetFinalPathUtf8(outputDir);
+        if (finalSource.has_value() && finalOutput.has_value()) {
+          insideSource = IsInsideDirectory(Utf8ToPath(*finalOutput),
+                                           Utf8ToPath(*finalSource));
+        }
+      }
+      if (insideSource) {
+        item.state = PlanState::Error;
+        item.code = "output_inside_source";
+        item.message = "output directory cannot be inside the folder itself";
+        plan.items.push_back(std::move(item));
+        continue;
+      }
     }
     const std::optional<FileIdentity> identity = GetFileIdentity(sourcePath);
     if (!identity.has_value()) {
@@ -305,8 +374,19 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
     item.has_identity = true;
     item.old_name = PathToUtf8(sourcePath.filename());
 
-    if (!MatchesFilters(sourcePath, item.old_name, isDirectory, *identity,
-                        filters)) {
+    std::string filterCode;
+    std::string filterMessage;
+    const FilterMatch filterMatch =
+        MatchesFilters(sourcePath, item.old_name, isDirectory, *identity,
+                       filters, filterCode, filterMessage);
+    if (filterMatch == FilterMatch::Error) {
+      item.state = PlanState::Error;
+      item.code = filterCode.empty() ? "invalid_filters" : filterCode;
+      item.message = filterMessage;
+      plan.items.push_back(std::move(item));
+      continue;
+    }
+    if (filterMatch == FilterMatch::NotMatched) {
       item.state = PlanState::Skipped;
       item.code = "filtered_out";
       item.message = "file did not match the include/exclude filters";
@@ -356,6 +436,15 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       continue;
     }
     item.target = PathToUtf8(targetPath);
+    std::string targetLengthReason;
+    if (!ValidatePathLengthUtf8(item.target, targetLengthReason)) {
+      item.state = PlanState::Error;
+      item.code = targetLengthReason == "path_too_long" ? "path_too_long"
+                                                         : "invalid_path";
+      item.message = targetLengthReason;
+      plan.items.push_back(std::move(item));
+      continue;
+    }
     if (!PathExists(targetParent) || !IsDirectory(targetParent)) {
       item.state = PlanState::Error;
       item.code = "target_parent_missing";
@@ -364,10 +453,23 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       continue;
     }
     const std::string targetKey = NormalizePathKey(targetPath);
+    const std::string sourceKey = NormalizePathKey(sourcePath);
+    const bool targetExists = PathExists(targetPath);
+    // Case-only rename: on a case-insensitive volume the target "exists" but
+    // it is the very same directory entry. Detect it via identity so it is
+    // planned as a rename instead of a target_exists conflict.
+    bool caseOnlyRename = false;
+    if (targetExists && targetKey == sourceKey && item.target != item.source) {
+      const auto targetIdentity = GetFileIdentity(targetPath);
+      if (targetIdentity.has_value() &&
+          SameIdentity(*identity, *targetIdentity)) {
+        caseOnlyRename = true;
+      }
+    }
     const bool reserved =
         reservedTargets.find(targetKey) != reservedTargets.end();
     const bool targetTaken =
-        PathExists(targetPath) ||
+        (targetExists && !caseOnlyRename) ||
         (reserved && (policy == "suffix" || policy == "skip"));
     if (targetTaken) {
       if (policy == "skip") {
@@ -387,7 +489,10 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
               stem + " (" + std::to_string(attempt) + ")" + extension;
           const FsPath candidatePath = targetParent / Utf8ToPath(candidate);
           const std::string candidateKey = NormalizePathKey(candidatePath);
+          std::string candidateLengthReason;
           if (!PathExists(candidatePath) &&
+              ValidatePathLengthUtf8(PathToUtf8(candidatePath),
+                                     candidateLengthReason) &&
               reservedTargets.find(candidateKey) == reservedTargets.end()) {
             item.new_name = candidate;
             item.target = PathToUtf8(candidatePath);
@@ -426,6 +531,10 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
     }
     reservedTargets.insert(targetKey);
     item.state = PlanState::Ready;
+    if (caseOnlyRename) {
+      item.code = "case_only_rename";
+      item.message = "rename changes letter case only";
+    }
     plan.items.push_back(std::move(item));
   }
 
@@ -434,7 +543,8 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
     if (plan.items[index].target.empty()) {
       continue;
     }
-    targetBuckets[LowerAscii(plan.items[index].target)].push_back(index);
+    targetBuckets[NormalizePathKey(Utf8ToPath(plan.items[index].target))]
+        .push_back(index);
   }
   for (const auto& [target, indices] : targetBuckets) {
     (void)target;

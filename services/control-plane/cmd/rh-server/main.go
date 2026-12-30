@@ -202,6 +202,10 @@ func run() int {
 	if _, statErr := os.Stat(filepath.Join(webRoot, "index.html")); statErr != nil {
 		logger.Warn("web root does not contain index.html", "web_root", webRoot)
 	}
+	backupDir := cfg.BackupDir
+	if absoluteBackupDir, absErr := filepath.Abs(backupDir); absErr == nil {
+		backupDir = absoluteBackupDir
+	}
 
 	api := httpapi.New(database, httpapi.Config{
 		WebRoot:               webRoot,
@@ -212,6 +216,11 @@ func run() int {
 		LoginLockDuration:     cfg.LoginLockDuration,
 		AgentRegistrationTTL:  cfg.AgentRegistrationTTL,
 		AllowSelfRegistration: cfg.AllowSelfRegistration,
+		BackupDir:             backupDir,
+		LicenseHMACSecret:     cfg.LicenseHMACSecret,
+		LicenseEd25519PublicKey: cfg.LicenseEd25519PublicKey,
+		MFAIssuer:             cfg.MFAIssuer,
+		MFAChallengeTTL:       cfg.MFAChallengeTTL,
 	})
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -228,7 +237,9 @@ func run() int {
 			"build_id", buildID, "login_max_failures", cfg.LoginMaxFailures,
 			"login_lock_minutes", int(cfg.LoginLockDuration.Minutes()),
 			"agent_registration_ttl_hours", int(cfg.AgentRegistrationTTL.Hours()),
-			"registration_enabled", cfg.AllowSelfRegistration)
+			"registration_enabled", cfg.AllowSelfRegistration,
+			"backup_dir", backupDir,
+			"license_verification_configured", cfg.LicenseHMACSecret != "" || cfg.LicenseEd25519PublicKey != "")
 		errorChannel <- server.ListenAndServe()
 	}()
 

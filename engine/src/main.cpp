@@ -890,14 +890,65 @@ int main() {
       return;
     }
     bool ok = false;
-    const json body = ParseBodyOrError(request, response, ok);
+    json body = ParseBodyOrError(request, response, ok);
     if (!ok) {
       return;
+    }
+    if (!body.is_object()) {
+      SendApiError(response, 422, "invalid_request",
+                   "request body must be a JSON object");
+      return;
+    }
+    if (request.has_param("async")) {
+      const std::string value = request.get_param_value("async");
+      if (value == "1" || value == "true" || value == "yes") {
+        body["async"] = true;
+      }
+    }
+    const std::string idempotencyHeader =
+        request.get_header_value("Idempotency-Key");
+    if (!idempotencyHeader.empty() && !body.contains("idempotency_key")) {
+      body["idempotency_key"] = idempotencyHeader;
     }
     int status = 200;
     std::string errorCode;
     std::string errorMessage;
-    const json result = hub.Apply(body, status, errorCode, errorMessage);
+    const bool asyncRequested = body.contains("async") &&
+                                body["async"].is_boolean() &&
+                                body["async"].get<bool>();
+    const json result = asyncRequested
+                            ? hub.ApplyAsync(body, status, errorCode,
+                                             errorMessage)
+                            : hub.Apply(body, status, errorCode, errorMessage);
+    SendJson(response, status, result);
+  });
+
+  server.Post("/api/v1/jobs/queue", [&](const httplib::Request& request,
+                                        httplib::Response& response) {
+    if (!requireAuth(request, response)) {
+      return;
+    }
+    bool ok = false;
+    json body = ParseBodyOrError(request, response, ok);
+    if (!ok) {
+      return;
+    }
+    if (!body.is_object()) {
+      SendApiError(response, 422, "invalid_request",
+                   "request body must be a JSON object");
+      return;
+    }
+    body["async"] = true;
+    const std::string idempotencyHeader =
+        request.get_header_value("Idempotency-Key");
+    if (!idempotencyHeader.empty() && !body.contains("idempotency_key")) {
+      body["idempotency_key"] = idempotencyHeader;
+    }
+    int status = 200;
+    std::string errorCode;
+    std::string errorMessage;
+    const json result =
+        hub.ApplyAsync(body, status, errorCode, errorMessage);
     SendJson(response, status, result);
   });
 
@@ -906,15 +957,49 @@ int main() {
     if (!requireAuth(request, response)) {
       return;
     }
-    int limit = 50;
-    if (!ParseInteger(request.get_param_value("limit"), 50, limit)) {
+    rh::JobListQuery query;
+    if (!ParseInteger(request.get_param_value("limit"), 50, query.limit)) {
       SendApiError(response, 422, "invalid_query", "limit must be an integer");
       return;
+    }
+    if (request.has_param("state")) {
+      query.state = request.get_param_value("state");
+    }
+    if (request.has_param("origin")) {
+      query.origin = request.get_param_value("origin");
+    }
+    if (request.has_param("order")) {
+      query.order = request.get_param_value("order");
+      if (query.order != "created_desc" && query.order != "created_asc" &&
+          query.order != "priority") {
+        SendApiError(response, 422, "invalid_query",
+                     "order must be created_desc, created_asc or priority");
+        return;
+      }
+    }
+    if (request.has_param("priority")) {
+      int priority = 0;
+      if (!ParseInteger(request.get_param_value("priority"), 0, priority)) {
+        SendApiError(response, 422, "invalid_query",
+                     "priority must be an integer");
+        return;
+      }
+      query.priority = priority;
+    }
+    if (request.has_param("min_priority")) {
+      int minPriority = 0;
+      if (!ParseInteger(request.get_param_value("min_priority"), 0,
+                        minPriority)) {
+        SendApiError(response, 422, "invalid_query",
+                     "min_priority must be an integer");
+        return;
+      }
+      query.min_priority = minPriority;
     }
     int status = 200;
     std::string errorCode;
     std::string errorMessage;
-    const json result = hub.Jobs(limit, status, errorCode, errorMessage);
+    const json result = hub.Jobs(query, status, errorCode, errorMessage);
     SendJson(response, status, result);
   });
 
@@ -945,6 +1030,103 @@ int main() {
                    hub.Job(jobId, status, errorCode, errorMessage);
                SendJson(response, status, result);
              });
+
+  server.Post(R"(/api/v1/jobs/([0-9a-f]+)/pause)",
+              [&](const httplib::Request& request, httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const std::string jobId = request.matches[1].str();
+                const json result =
+                    hub.PauseJob(jobId, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post(R"(/api/v1/jobs/([0-9a-f]+)/resume)",
+              [&](const httplib::Request& request, httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const std::string jobId = request.matches[1].str();
+                const json result =
+                    hub.ResumeJob(jobId, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post(R"(/api/v1/jobs/([0-9a-f]+)/cancel)",
+              [&](const httplib::Request& request, httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const std::string jobId = request.matches[1].str();
+                const json result =
+                    hub.CancelJob(jobId, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post(R"(/api/v1/jobs/([0-9a-f]+)/retry)",
+              [&](const httplib::Request& request, httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const std::string jobId = request.matches[1].str();
+                const json result =
+                    hub.RetryJob(jobId, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post(R"(/api/v1/jobs/([0-9a-f]+)/priority)",
+              [&](const httplib::Request& request, httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                if (!body.is_object() || !body.contains("priority") ||
+                    (!body["priority"].is_number_integer() &&
+                     !body["priority"].is_number_unsigned())) {
+                  SendApiError(response, 422, "invalid_request",
+                               "priority must be an integer");
+                  return;
+                }
+                long long priorityValue = 0;
+                if (body["priority"].is_number_unsigned()) {
+                  const unsigned long long raw =
+                      body["priority"].get<unsigned long long>();
+                  priorityValue =
+                      raw > 100000ULL ? 100000LL : static_cast<long long>(raw);
+                } else {
+                  priorityValue = body["priority"].get<long long>();
+                }
+                if (priorityValue < -100000LL) {
+                  priorityValue = -100000LL;
+                } else if (priorityValue > 100000LL) {
+                  priorityValue = 100000LL;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const std::string jobId = request.matches[1].str();
+                const json result = hub.SetJobPriority(
+                    jobId, static_cast<int>(priorityValue), status, errorCode,
+                    errorMessage);
+                SendJson(response, status, result);
+              });
 
   server.Post(R"(/api/v1/jobs/([0-9a-f]+)/undo)",
               [&](const httplib::Request& request, httplib::Response& response) {
@@ -1015,6 +1197,144 @@ int main() {
                   return;
                 }
                 SendJson(response, 200, hub.ClearSelection());
+              });
+
+  // ---------------------------------------------------------------------
+  // Automation runtime (AUTO-002/003/004/006)
+  // ---------------------------------------------------------------------
+  server.Get("/api/v1/automation/status",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               SendJson(response, 200, hub.AutomationStatus());
+             });
+
+  server.Get("/api/v1/automation/config",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               SendJson(response, 200, hub.AutomationConfig());
+             });
+
+  server.Put("/api/v1/automation/config",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               bool ok = false;
+               const json body = ParseBodyOrError(request, response, ok);
+               if (!ok) {
+                 return;
+               }
+               int status = 200;
+               std::string errorCode;
+               std::string errorMessage;
+               const json result = hub.AutomationSaveConfig(
+                   body, status, errorCode, errorMessage);
+               SendJson(response, status, result);
+             });
+
+  server.Post("/api/v1/automation/start",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.AutomationStart(status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post("/api/v1/automation/stop",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.AutomationStop(status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Post("/api/v1/automation/run",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result =
+                    hub.AutomationRun(body, status, errorCode, errorMessage);
+                SendJson(response, status, result);
+              });
+
+  server.Get("/api/v1/automation/events",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               int limit = 50;
+               if (!ParseInteger(request.get_param_value("limit"), 50, limit)) {
+                 SendApiError(response, 422, "invalid_query",
+                              "limit must be an integer");
+                 return;
+               }
+               int status = 200;
+               std::string errorCode;
+               std::string errorMessage;
+               const json result = hub.AutomationEvents(
+                   limit, status, errorCode, errorMessage);
+               SendJson(response, status, result);
+             });
+
+  server.Delete("/api/v1/automation/events",
+                [&](const httplib::Request& request,
+                    httplib::Response& response) {
+                  if (!requireAuth(request, response)) {
+                    return;
+                  }
+                  int status = 200;
+                  std::string errorCode;
+                  std::string errorMessage;
+                  const json result = hub.AutomationClearEvents(
+                      status, errorCode, errorMessage);
+                  SendJson(response, status, result);
+                });
+
+  server.Post(R"(/api/v1/automation/watches/([^/]+)/(pause|resume))",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                const std::string watchId = request.matches[1].str();
+                const std::string action = request.matches[2].str();
+                int status = 200;
+                std::string errorCode;
+                std::string errorMessage;
+                const json result = hub.AutomationWatchControl(
+                    watchId, action == "pause", status, errorCode,
+                    errorMessage);
+                SendJson(response, status, result);
               });
 
   auto serveIndex = [&](const httplib::Request&, httplib::Response& response) {

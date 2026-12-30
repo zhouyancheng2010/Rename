@@ -22,6 +22,7 @@ const routes = [
   { name: "collect", url: `${baseUrl}/#/collect` },
   { name: "flatten", url: `${baseUrl}/#/flatten` },
   { name: "move-copy", url: `${baseUrl}/#/move-copy` },
+  { name: "automation", url: `${baseUrl}/#/automation` },
   { name: "jobs", url: `${baseUrl}/#/jobs` },
   { name: "templates-tab", url: `${baseUrl}/#/files?templates=1` },
 ];
@@ -56,6 +57,10 @@ for (const viewport of viewports) {
       await page.locator(".template-item").first().waitFor({ timeout: 20000 });
     } else if (route.name === "jobs") {
       await page.getByText("任务列表").waitFor({ timeout: 20000 });
+    } else if (route.name === "automation") {
+      await page.locator(".automation-page").waitFor({ timeout: 20000 });
+      await page.locator(".automation-card").waitFor({ timeout: 20000 });
+      await page.waitForTimeout(700);
     } else {
       await page.locator(".tool-panel").waitFor({ timeout: 20000 });
       await page.waitForTimeout(300);

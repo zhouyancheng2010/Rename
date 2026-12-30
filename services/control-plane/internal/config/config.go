@@ -22,6 +22,17 @@ type Config struct {
 	LoginLockDuration      time.Duration
 	AgentRegistrationTTL   time.Duration
 	AllowSelfRegistration  bool
+	// BackupDir is the directory where metadata consistency backups are written.
+	BackupDir string
+	// LicenseHMACSecret / LicenseEd25519PublicKey configure offline license
+	// verification. Both are optional; without a key license activation is
+	// rejected while the rest of the control plane keeps working.
+	LicenseHMACSecret       string
+	LicenseEd25519PublicKey string
+	// MFAIssuer is the issuer label shown in authenticator apps.
+	MFAIssuer string
+	// MFAChallengeTTL is how long a password-verified MFA challenge stays valid.
+	MFAChallengeTTL time.Duration
 }
 
 func envOrDefault(name, fallback string) string {
@@ -41,6 +52,10 @@ func Load() (Config, error) {
 		BootstrapAdminName:     envOrDefault("RH_BOOTSTRAP_ADMIN_NAME", "admin"),
 		BootstrapAdminDisplay:  envOrDefault("RH_BOOTSTRAP_ADMIN_DISPLAY", "Administrator"),
 		BootstrapAdminPassword: os.Getenv("RH_BOOTSTRAP_ADMIN_PASSWORD"),
+		BackupDir:              envOrDefault("RH_BACKUP_DIR", "./backups"),
+		LicenseHMACSecret:      strings.TrimSpace(os.Getenv("RH_LICENSE_HMAC_SECRET")),
+		LicenseEd25519PublicKey: strings.TrimSpace(os.Getenv("RH_LICENSE_ED25519_PUBLIC_KEY")),
+		MFAIssuer:              envOrDefault("RH_MFA_ISSUER", "RenameHub"),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("RH_DATABASE_URL is required")
@@ -70,6 +85,12 @@ func Load() (Config, error) {
 	}
 	cfg.AgentRegistrationTTL = time.Duration(agentTTLHours) * time.Hour
 	cfg.AllowSelfRegistration = envBool("RH_ALLOW_SELF_REGISTRATION", false)
+
+	mfaChallengeSeconds, err := envInt("RH_MFA_CHALLENGE_TTL_SECONDS", 300, 30, 1800)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.MFAChallengeTTL = time.Duration(mfaChallengeSeconds) * time.Second
 	return cfg, nil
 }
 

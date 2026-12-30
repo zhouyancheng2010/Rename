@@ -13,6 +13,7 @@ import {
   FolderOpened,
   FolderChecked,
   Moon,
+  Operation,
   Setting,
   Sunny,
   Tickets,
@@ -56,12 +57,14 @@ const usesWorkbenchLayout = computed(() => Boolean(route.meta.tool) || Boolean(r
 const pageTitle = computed(() => {
   if (route.name === "jobs") return t("page.jobs.title");
   if (route.name === "settings") return t("page.settings.title");
+  if (route.name === "automation") return t("page.automation.title");
   return route.meta.title;
 });
 
 const pageSubtitle = computed(() => {
   if (route.name === "jobs") return t("page.jobs.subtitle");
   if (route.name === "settings") return t("page.settings.subtitle");
+  if (route.name === "automation") return t("page.automation.subtitle");
   return route.meta.subtitle;
 });
 
@@ -159,6 +162,10 @@ watch(
         </nav>
         <div class="rail-spacer"></div>
         <nav class="rail-nav rail-nav-secondary" :aria-label="t('nav.ariaOther')">
+          <RouterLink to="/automation" class="rail-item" :title="t('nav.automation')">
+            <span class="rail-icon"><el-icon><Operation /></el-icon></span>
+            <span class="rail-label">{{ t("nav.automation") }}</span>
+          </RouterLink>
           <RouterLink to="/jobs" class="rail-item" :title="t('nav.jobs')">
             <span class="rail-icon">
               <el-icon><Tickets /></el-icon>

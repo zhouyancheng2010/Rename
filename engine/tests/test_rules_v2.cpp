@@ -554,6 +554,380 @@ TEST_CASE("split_template definitions are validated") {
   }
 }
 
+// ---------------------------------------------------------------------------
+// RULE-003: regex complexity guard and execution timeout
+// ---------------------------------------------------------------------------
+
+TEST_CASE("regex complexity guard rejects catastrophic patterns") {
+  const std::vector<std::string> tooComplex = {
+      "(a+)+$",
+      "(a*)*",
+      "(a|aa)+$",
+      "(a|ab)+",
+      "(.|a)+",
+      "(\\d|\\w)+",
+      "((a+))+",
+      "(a+){2,}",
+      "(a|)+",
+      "(a+)\\1+",
+      "a{1,1001}",
+      ".*.*",
+      "((((((((((a))))))))))",
+  };
+  for (const std::string& pattern : tooComplex) {
+    std::string message;
+    CHECK_MESSAGE(!ValidateRegexPattern(pattern, message),
+                  "pattern should be rejected: " << pattern);
+    CHECK(message.find("regex_too_complex") != std::string::npos);
+  }
+
+  // Group-count and pattern-length limits.
+  std::string manyGroups;
+  for (int i = 0; i < 33; ++i) {
+    manyGroups += "(a)";
+  }
+  std::string message;
+  CHECK_FALSE(ValidateRegexPattern(manyGroups, message));
+  CHECK(message.find("regex_too_complex") != std::string::npos);
+  CHECK_FALSE(ValidateRegexPattern(std::string(1025, 'a'), message));
+  CHECK(message.find("regex_too_complex") != std::string::npos);
+
+  // Patterns that are common and safe must keep working, including bounded
+  // optional groups, simple backreferences and disjoint alternations.
+  const std::vector<std::string> safe = {
+      "^[0-9]+[-_ ]+",
+      "[-_ ][0-9]+$",
+      "([0-9]{4})-([0-9]{2})",
+      "(?:a|b)+",
+      "(?:foo|bar)+",
+      "(?:\\.pdf|\\.docx)+",
+      "(a+)?",
+      "(a|aa)?",
+      "(\\w)\\1+",
+      "(\\d|,)+",
+      "a*a*",
+      "a{1000}",
+      "(?:a|b)*(?:b|a)*c",
+      "^[A-Za-z0-9_]+$",
+      "\\bword\\b",
+  };
+  for (const std::string& pattern : safe) {
+    std::string safeMessage;
+    CHECK_MESSAGE(ValidateRegexPattern(pattern, safeMessage),
+                  "pattern should be accepted: " << pattern << " -> "
+                                                 << safeMessage);
+  }
+}
+
+TEST_CASE("regex complexity errors surface from parsing and execution") {
+  RuleSet rules;
+  std::string code;
+  std::string message;
+
+  CHECK_FALSE(ParseRuleSet(
+      json::parse(R"([{"type":"regex_replace","pattern":"(a+)+","replacement":"x"}])"),
+      rules, code, message));
+  CHECK(code == "regex_too_complex");
+  CHECK(message.find("rule at index 0") != std::string::npos);
+
+  CHECK_FALSE(ParseRuleSet(
+      json::parse(R"([{"type":"strip_prefix","pattern":"(a|aa)+"}])"), rules,
+      code, message));
+  CHECK(code == "regex_too_complex");
+
+  CHECK_FALSE(ParseRuleSet(
+      json::parse(R"([{"type":"strip_suffix","pattern":"(a*)*"}])"), rules,
+      code, message));
+  CHECK(code == "regex_too_complex");
+
+  // Syntax errors keep the original invalid_rules code.
+  CHECK_FALSE(ParseRuleSet(
+      json::parse(R"([{"type":"regex_replace","pattern":"[","replacement":"x"}])"),
+      rules, code, message));
+  CHECK(code == "invalid_rules");
+
+  // Rules built programmatically bypass ParseRuleSet, so the execution path
+  // must enforce the same guard.
+  RuleOp replaceOp;
+  replaceOp.type = "regex_replace";
+  replaceOp.pattern = "(a+)+";
+  replaceOp.replacement = "x";
+  RuleSet manual;
+  manual.ops.push_back(replaceOp);
+  const NameOutcome complex =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\aaaa.txt"), manual, 0);
+  CHECK_FALSE(complex.ok);
+  CHECK(complex.code == "regex_too_complex");
+  CHECK(complex.message.find("regex_too_complex") != std::string::npos);
+
+  RuleOp stripOp;
+  stripOp.type = "strip_prefix";
+  stripOp.pattern = "(a*)*";
+  RuleSet manualStrip;
+  manualStrip.ops.push_back(stripOp);
+  const NameOutcome stripComplex =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\aaaa.txt"), manualStrip, 0);
+  CHECK_FALSE(stripComplex.ok);
+  CHECK(stripComplex.code == "regex_too_complex");
+
+  RuleOp longRepeat;
+  longRepeat.type = "regex_replace";
+  longRepeat.pattern = "a{1,2000}";
+  longRepeat.replacement = "x";
+  RuleSet manualRepeat;
+  manualRepeat.ops.push_back(longRepeat);
+  const NameOutcome repeatOutcome =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\aaaa.txt"), manualRepeat, 0);
+  CHECK_FALSE(repeatOutcome.ok);
+  CHECK(repeatOutcome.code == "regex_too_complex");
+
+  // Input length limit (a programmatically long stem bypasses filename checks
+  // because the regex runs first).
+  RuleOp inputOp;
+  inputOp.type = "regex_replace";
+  inputOp.pattern = "a+";
+  inputOp.replacement = "x";
+  RuleSet manualInput;
+  manualInput.ops.push_back(inputOp);
+  const std::string longStem(5000, 'a');
+  const NameOutcome inputOutcome =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\" + longStem + ".txt"), manualInput,
+                   0);
+  CHECK_FALSE(inputOutcome.ok);
+  CHECK(inputOutcome.code == "regex_input_too_long");
+
+  // A syntax error in a programmatic rule is still reported as invalid_rule.
+  RuleOp badOp;
+  badOp.type = "regex_replace";
+  badOp.pattern = "[";
+  badOp.replacement = "x";
+  RuleSet manualBad;
+  manualBad.ops.push_back(badOp);
+  const NameOutcome badOutcome =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\a.txt"), manualBad, 0);
+  CHECK_FALSE(badOutcome.ok);
+  CHECK(badOutcome.code == "invalid_rule");
+}
+
+TEST_CASE("regex execution enforces the timeout budget") {
+  const int previousTimeout = RegexTimeoutMilliseconds();
+  CHECK(previousTimeout == 250);
+  struct TimeoutRestore {
+    int value;
+    ~TimeoutRestore() { SetRegexTimeoutMilliseconds(value); }
+  } restore{previousTimeout};
+
+  // This pattern passes the static guard (each quantified group is a
+  // deterministic alternation) but backtracks heavily on a run of 'a's.
+  const std::string slowPattern =
+      "(?:a|b)*(?:b|a)*(?:a|b)*(?:b|a)*(?:a|b)*c";
+  const std::string slowStem(40, 'a');
+  {
+    std::string message;
+    CHECK(ValidateRegexPattern(slowPattern, message));
+  }
+
+  SetRegexTimeoutMilliseconds(1);
+  RuleOp op;
+  op.type = "regex_replace";
+  op.pattern = slowPattern;
+  op.replacement = "x";
+  RuleSet rules;
+  rules.ops.push_back(op);
+  const NameOutcome timedOut =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\" + slowStem + ".txt"), rules, 0);
+  CHECK_FALSE(timedOut.ok);
+  CHECK(timedOut.code == "regex_timeout");
+  CHECK(timedOut.message.find("regex_timeout") != std::string::npos);
+
+  // Filter regexes share the same bounded executor.
+  bool included = true;
+  std::string filterMessage;
+  std::string filterCode;
+  CHECK_FALSE(MatchesRegexFilters(slowStem + ".txt", {slowPattern}, {},
+                                  included, filterMessage, &filterCode));
+  CHECK_FALSE(included);
+  CHECK(filterCode == "regex_timeout");
+  CHECK(filterMessage.find("regex_timeout") != std::string::npos);
+
+  // Input limit for filter regexes.
+  included = true;
+  filterMessage.clear();
+  filterCode.clear();
+  CHECK_FALSE(MatchesRegexFilters(std::string(5000, 'a'), {"a+"}, {},
+                                  included, filterMessage, &filterCode));
+  CHECK_FALSE(included);
+  CHECK(filterCode == "regex_input_too_long");
+
+  // After a timeout the executor recovers: a fresh worker handles the next
+  // regex normally.
+  SetRegexTimeoutMilliseconds(previousTimeout);
+  RuleSet normal;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"regex_replace","pattern":"^a","replacement":"b"}])"),
+      normal, filterCode, filterMessage));
+  const NameOutcome recovered =
+      ApplyRuleSet(Utf8ToPath("C:\\work\\aaa.txt"), normal, 0);
+  REQUIRE(recovered.ok);
+  CHECK(recovered.new_name == "baa.txt");
+}
+
+// ---------------------------------------------------------------------------
+// RULE-007: extended Latin case conversion
+// ---------------------------------------------------------------------------
+
+TEST_CASE("case rule handles extended Latin letters and keeps ASCII behaviour") {
+  const auto makeCaseRules = [](const std::string& mode) {
+    RuleSet rules;
+    std::string code;
+    std::string message;
+    const json definition = json::array(
+        {json{{"type", "case"}, {"mode", mode}}});
+    if (!ParseRuleSet(definition, rules, code, message)) {
+      return std::optional<RuleSet>{};
+    }
+    return std::optional<RuleSet>{rules};
+  };
+  const auto applyCase = [](const std::wstring& name, const RuleSet& rules) {
+    return ApplyRuleSet(FsPath(L"C:\\work\\") / name, rules, 0);
+  };
+
+  const auto lowerRules = makeCaseRules("lower");
+  REQUIRE(lowerRules.has_value());
+  const NameOutcome lower =
+      applyCase(L"ÉCOLE ÜBER ÑANDÚ STRAẞE.PDF", *lowerRules);
+  REQUIRE(lower.ok);
+  CHECK(lower.new_name == "école über ñandú straße.PDF");
+
+  const auto upperRules = makeCaseRules("upper");
+  REQUIRE(upperRules.has_value());
+  const NameOutcome upper =
+      applyCase(L"école über ñandú straße.pdf", *upperRules);
+  REQUIRE(upper.ok);
+  CHECK(upper.new_name == "ÉCOLE ÜBER ÑANDÚ STRASSE.pdf");
+
+  const auto titleRules = makeCaseRules("title");
+  REQUIRE(titleRules.has_value());
+  const NameOutcome title =
+      applyCase(L"élan vital über-ñandú.pdf", *titleRules);
+  REQUIRE(title.ok);
+  CHECK(title.new_name == "Élan Vital Über-Ñandú.pdf");
+
+  const NameOutcome titleSharpS =
+      applyCase(L"straße test ßeta.pdf", *titleRules);
+  REQUIRE(titleSharpS.ok);
+  CHECK(titleSharpS.new_name == "Straße Test Sseta.pdf");
+
+  const auto capitalizeRules = makeCaseRules("capitalize");
+  REQUIRE(capitalizeRules.has_value());
+  const NameOutcome capitalize =
+      applyCase(L"élan vital.pdf", *capitalizeRules);
+  REQUIRE(capitalize.ok);
+  CHECK(capitalize.new_name == "Élan vital.pdf");
+
+  const NameOutcome capitalizeSharpS =
+      applyCase(L"ßeta.pdf", *capitalizeRules);
+  REQUIRE(capitalizeSharpS.ok);
+  CHECK(capitalizeSharpS.new_name == "SSeta.pdf");
+
+  // Existing ASCII behaviour: a leading digit stops capitalize, and title
+  // treats digits as word characters.
+  const NameOutcome capitalizeDigit =
+      applyCase(L"123abc.pdf", *capitalizeRules);
+  REQUIRE(capitalizeDigit.ok);
+  CHECK(capitalizeDigit.new_name == "123abc.pdf");
+  const NameOutcome titleDigit =
+      applyCase(L"2fast 2furious.pdf", *titleRules);
+  REQUIRE(titleDigit.ok);
+  CHECK(titleDigit.new_name == "2fast 2furious.pdf");
+  const NameOutcome asciiTitle =
+      applyCase(L"annual report-final_v2.pdf", *titleRules);
+  REQUIRE(asciiTitle.ok);
+  CHECK(asciiTitle.new_name == "Annual Report-Final_V2.pdf");
+
+  // Chinese and emoji pass through unchanged and still form word boundaries.
+  const NameOutcome mixedLower = applyCase(L"中文😀ABC.txt", *lowerRules);
+  REQUIRE(mixedLower.ok);
+  CHECK(mixedLower.new_name == "中文😀abc.txt");
+  const NameOutcome mixedUpper = applyCase(L"中文😀abc.txt", *upperRules);
+  REQUIRE(mixedUpper.ok);
+  CHECK(mixedUpper.new_name == "中文😀ABC.txt");
+  const NameOutcome mixedTitle = applyCase(L"中文😀abc.txt", *titleRules);
+  REQUIRE(mixedTitle.ok);
+  CHECK(mixedTitle.new_name == "中文😀Abc.txt");
+}
+
+// ---------------------------------------------------------------------------
+// RULE-019: rule output validation (reserved names, illegal characters, length)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("rule output is validated for Windows names") {
+  const auto makeReplaceRules = [](const std::string& replacement) {
+    RuleSet rules;
+    std::string code;
+    std::string message;
+    const json definition = json::array({json{{"type", "regex_replace"},
+                                              {"pattern", "^.*$"},
+                                              {"replacement", replacement}}});
+    if (!ParseRuleSet(definition, rules, code, message)) {
+      return std::optional<RuleSet>{};
+    }
+    return std::optional<RuleSet>{rules};
+  };
+  const auto replaceWhole = [](const std::wstring& name, const RuleSet& rules) {
+    return ApplyRuleSet(FsPath(L"C:\\work\\") / name, rules, 0);
+  };
+
+  const auto reservedRules = makeReplaceRules("CON");
+  REQUIRE(reservedRules.has_value());
+  const NameOutcome reserved = replaceWhole(L"a.txt", *reservedRules);
+  CHECK_FALSE(reserved.ok);
+  CHECK(reserved.code == "invalid_target_name");
+  CHECK(reserved.message == "reserved_name");
+
+  const auto nulRules = makeReplaceRules("nul");
+  REQUIRE(nulRules.has_value());
+  const NameOutcome reservedWithExt = replaceWhole(L"a.txt", *nulRules);
+  CHECK_FALSE(reservedWithExt.ok);
+  CHECK(reservedWithExt.code == "invalid_target_name");
+  CHECK(reservedWithExt.message == "reserved_name");
+
+  const auto illegalRules = makeReplaceRules("bad:name");
+  REQUIRE(illegalRules.has_value());
+  const NameOutcome illegal = replaceWhole(L"a.txt", *illegalRules);
+  CHECK_FALSE(illegal.ok);
+  CHECK(illegal.code == "invalid_target_name");
+  CHECK(illegal.message == "illegal_character");
+
+  const auto longRules = makeReplaceRules(std::string(256, 'x'));
+  REQUIRE(longRules.has_value());
+  const NameOutcome tooLong = replaceWhole(L"a.txt", *longRules);
+  CHECK_FALSE(tooLong.ok);
+  CHECK(tooLong.code == "invalid_target_name");
+  CHECK(tooLong.message == "name_too_long");
+
+  // No extension: a trailing dot/space in the produced name is rejected.
+  const auto dotRules = makeReplaceRules("report.");
+  REQUIRE(dotRules.has_value());
+  const NameOutcome trailingDot = replaceWhole(L"a", *dotRules);
+  CHECK_FALSE(trailingDot.ok);
+  CHECK(trailingDot.code == "invalid_target_name");
+  CHECK(trailingDot.message == "trailing_space_or_dot");
+  const auto spaceRules = makeReplaceRules("report ");
+  REQUIRE(spaceRules.has_value());
+  const NameOutcome trailingSpace = replaceWhole(L"a", *spaceRules);
+  CHECK_FALSE(trailingSpace.ok);
+  CHECK(trailingSpace.code == "invalid_target_name");
+  CHECK(trailingSpace.message == "trailing_space_or_dot");
+
+  // Chinese/emoji output is valid.
+  const auto unicodeRules = makeReplaceRules("报告😀");
+  REQUIRE(unicodeRules.has_value());
+  const NameOutcome unicode = replaceWhole(L"a.txt", *unicodeRules);
+  REQUIRE(unicode.ok);
+  CHECK(unicode.new_name == "报告😀.txt");
+}
+
 TEST_CASE("template ancestor, depth and relpath variables") {
   RuleSet rules;
   REQUIRE(Parse(

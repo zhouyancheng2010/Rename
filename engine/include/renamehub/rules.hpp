@@ -155,7 +155,22 @@ std::vector<NameOutcome> ApplyRuleSetBatch(
 // Composition contract: include_regex requires at least one regex match when
 // non-empty; exclude_regex rejects the name when any regex matches. Regex
 // matching is case-sensitive and always runs against the original file name.
+//
+// RULE-003 / RULE-019 regex safety:
+//   * Patterns are limited to 1024 bytes, nesting to 8 levels, and common
+//     catastrophic-backtracking shapes (nested quantifiers, ambiguous
+//     quantified alternations, huge repetition counts, quantified
+//     variable-length backreferences, adjacent unbounded quantifiers on the
+//     same atom) are rejected before compilation with regex_too_complex.
+//   * Regex input is limited to 4096 bytes (regex_input_too_long).
+//   * Matching runs on a dedicated worker with a wall-clock budget (default
+//     250 ms); exceeding it returns regex_timeout instead of blocking the
+//     caller. std::regex cannot be cancelled safely, so a timed-out worker is
+//     abandoned (detached) and a fresh worker serves later calls; the static
+//     complexity guard exists to keep that path rare.
 bool ValidateRegexPattern(const std::string& pattern, std::string& message);
+void SetRegexTimeoutMilliseconds(int milliseconds);
+int RegexTimeoutMilliseconds();
 
 // Parses the optional "include_regex"/"exclude_regex" keys from a filters JSON
 // object. Each key may be a single regex string or an array of regex strings
@@ -172,6 +187,7 @@ bool ParseRegexFilters(const nlohmann::json& filters,
 bool MatchesRegexFilters(const std::string& file_name,
                          const std::vector<std::string>& include_regex,
                          const std::vector<std::string>& exclude_regex,
-                         bool& included, std::string& message);
+                         bool& included, std::string& message,
+                         std::string* code = nullptr);
 
 }  // namespace rh

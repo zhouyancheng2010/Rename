@@ -6,7 +6,8 @@
   const rememberKey = "renamehub.remembered-name";
   const apiBase = "/api/v1";
   const localWorkbenchUrl = "http://127.0.0.1:18420/#/files";
-  const views = ["overview", "sessions", "audit", "users", "agents", "system"];
+  const enterpriseViews = ["organizations", "approvals", "tasks", "rules", "license", "reports", "backups"];
+  const views = ["overview", "sessions", "audit", "users", "agents", ...enterpriseViews, "system"];
 
   const viewMeta = {
     overview: { title: "概览", subtitle: "控制台运行状态与最近活动" },
@@ -14,6 +15,13 @@
     audit: { title: "审计日志", subtitle: "登录、会话、账号与 Agent 操作的追加式审计记录" },
     users: { title: "用户", subtitle: "控制台已注册账号" },
     agents: { title: "Agent 管理", subtitle: "端点 Agent 的一次性注册码、令牌前缀与吊销" },
+    organizations: { title: "组织与成员", subtitle: "组织、成员与用户路径范围管理" },
+    approvals: { title: "审批", subtitle: "高风险任务与变更的四眼审批" },
+    tasks: { title: "任务队列", subtitle: "任务排队、派发、重试、取消与 Agent 回执" },
+    rules: { title: "规则与模板库", subtitle: "规则与模板的版本、启用状态与组织/角色范围" },
+    license: { title: "许可证", subtitle: "离线许可证状态、到期时间与授权功能" },
+    reports: { title: "报表", subtitle: "任务、审批、审计与许可证摘要及导出" },
+    backups: { title: "备份与保留", subtitle: "控制面数据备份、保留天数与清理策略" },
     system: { title: "系统信息", subtitle: "控制台构建、运行环境与说明" },
   };
 
@@ -30,29 +38,98 @@
     agent_created: { text: "注册 Agent", className: "badge-brand" },
     agent_registered: { text: "Agent 激活", className: "badge-success" },
     agent_revoked: { text: "吊销 Agent", className: "badge-warning" },
+    organization_created: { text: "创建组织", className: "badge-brand" },
+    organization_updated: { text: "更新组织", className: "badge-brand" },
+    organization_deleted: { text: "删除组织", className: "badge-warning" },
+    organization_member_added: { text: "添加成员", className: "badge-brand" },
+    organization_member_removed: { text: "移除成员", className: "badge-warning" },
+    user_scopes_updated: { text: "更新路径范围", className: "badge-warning" },
+    member_added: { text: "添加成员", className: "badge-brand" },
+    member_removed: { text: "移除成员", className: "badge-warning" },
+    scope_updated: { text: "更新路径范围", className: "badge-warning" },
+    approval_requested: { text: "提交审批", className: "badge-brand" },
+    approval_created: { text: "提交审批", className: "badge-brand" },
+    approval_approved: { text: "批准审批", className: "badge-success" },
+    approval_rejected: { text: "拒绝审批", className: "badge-danger" },
+    approval_used: { text: "使用审批", className: "badge-success" },
+    approval_decided: { text: "审批决定", className: "badge-success" },
+    license_activated: { text: "激活许可证", className: "badge-success" },
+    rule_created: { text: "新建规则", className: "badge-brand" },
+    rule_updated: { text: "更新规则", className: "badge-brand" },
+    rule_deleted: { text: "删除规则", className: "badge-warning" },
+    rule_version_created: { text: "规则新版本", className: "badge-brand" },
+    template_created: { text: "新建模板", className: "badge-brand" },
+    template_updated: { text: "更新模板", className: "badge-brand" },
+    template_deleted: { text: "删除模板", className: "badge-warning" },
+    template_version_created: { text: "模板新版本", className: "badge-brand" },
+    backup_created: { text: "创建备份", className: "badge-brand" },
+    backup_downloaded: { text: "下载备份", className: "badge" },
+    retention_updated: { text: "更新保留策略", className: "badge-warning" },
+    retention_cleanup: { text: "清理保留数据", className: "badge-warning" },
+    report_exported: { text: "导出报表", className: "badge-brand" },
+    task_created: { text: "创建任务", className: "badge-brand" },
+    task_claimed: { text: "领取任务", className: "badge-brand" },
+    task_retried: { text: "重试任务", className: "badge-warning" },
+    task_cancelled: { text: "取消任务", className: "badge-warning" },
+    task_completed: { text: "任务完成", className: "badge-success" },
+    task_failed: { text: "任务失败", className: "badge-danger" },
+    mfa_setup: { text: "MFA 初始化", className: "badge" },
+    mfa_enabled: { text: "启用 MFA", className: "badge-success" },
+    mfa_disabled: { text: "停用 MFA", className: "badge-warning" },
+    mfa_reset: { text: "重置 MFA", className: "badge-warning" },
+    mfa_verify_failed: { text: "MFA 校验失败", className: "badge-danger" },
+    auth_provider_updated: { text: "更新身份提供方", className: "badge-brand" },
+    auth_provider_deleted: { text: "删除身份提供方", className: "badge-warning" },
   };
 
   const roleCapabilities = {
     admin: {
-      views: ["overview", "sessions", "audit", "users", "agents", "system"],
+      views: [...views],
       manageUsers: true,
       revokeSessions: true,
       manageAgents: true,
       verifyAudit: true,
+      manageOrgs: true,
+      manageScopes: true,
+      manageApprovals: true,
+      manageLicense: true,
+      manageRules: true,
+      manageTemplates: true,
+      manageBackups: true,
+      manageTasks: true,
+      exportReports: true,
     },
     operator: {
-      views: ["overview", "sessions", "system"],
+      views: ["overview", "sessions", "organizations", "approvals", "tasks", "rules", "license", "system"],
       manageUsers: false,
       revokeSessions: false,
       manageAgents: false,
       verifyAudit: false,
+      manageOrgs: false,
+      manageScopes: false,
+      manageApprovals: false,
+      manageLicense: false,
+      manageRules: false,
+      manageTemplates: false,
+      manageBackups: false,
+      manageTasks: false,
+      exportReports: false,
     },
     auditor: {
-      views: ["overview", "audit", "system"],
+      views: ["overview", "audit", ...enterpriseViews, "system"],
       manageUsers: false,
       revokeSessions: false,
       manageAgents: false,
       verifyAudit: true,
+      manageOrgs: false,
+      manageScopes: false,
+      manageApprovals: false,
+      manageLicense: false,
+      manageRules: false,
+      manageTemplates: false,
+      manageBackups: false,
+      manageTasks: false,
+      exportReports: true,
     },
   };
 
@@ -64,6 +141,15 @@
       revokeSessions: false,
       manageAgents: false,
       verifyAudit: false,
+      manageOrgs: false,
+      manageScopes: false,
+      manageApprovals: false,
+      manageLicense: false,
+      manageRules: false,
+      manageTemplates: false,
+      manageBackups: false,
+      manageTasks: false,
+      exportReports: false,
     };
   }
 
@@ -373,6 +459,9 @@
   function showLogin(message) {
     state.user = null;
     stopTimers();
+    if (window.RHEnterprise && window.RHEnterprise.reset) {
+      window.RHEnterprise.reset();
+    }
     el.consoleView.hidden = true;
     el.loginView.hidden = false;
     document.title = "RenameHub 控制台";
@@ -393,6 +482,9 @@
     if (el.createAgent) el.createAgent.hidden = !caps.manageAgents;
     if (el.auditVerify) el.auditVerify.hidden = !caps.verifyAudit;
     if (el.auditChainStatus) el.auditChainStatus.hidden = !caps.verifyAudit;
+    if (window.RHEnterprise && window.RHEnterprise.applyVisibility) {
+      window.RHEnterprise.applyVisibility(caps);
+    }
   }
 
   function showConsole(user, expiresAt) {
@@ -479,6 +571,11 @@
         await loadUsers();
       } else if (state.activeView === "agents") {
         await loadAgents();
+        if (window.RHEnterprise && window.RHEnterprise.loadAgentDispatch) {
+          await window.RHEnterprise.loadAgentDispatch();
+        }
+      } else if (window.RHEnterprise && window.RHEnterprise.hasView && window.RHEnterprise.hasView(state.activeView)) {
+        await window.RHEnterprise.refresh(state.activeView);
       } else if (state.activeView === "system") {
         await loadHealth();
       }
@@ -707,15 +804,25 @@
       return;
     }
     const canManage = capabilities().manageUsers;
+    const canManageScopes = capabilities().manageScopes;
     el.usersBody.innerHTML = state.users
-      .map((user) => `<tr>
+      .map((user) => {
+        const actions = [];
+        if (canManage) {
+          actions.push(`<button type="button" class="btn-link" data-reset="${escapeHtml(user.id)}" data-name="${escapeHtml(user.name)}">重置口令</button>`);
+        }
+        if (canManageScopes) {
+          actions.push(`<button type="button" class="btn-link" data-scope="${escapeHtml(user.id)}" data-name="${escapeHtml(user.name)}">路径范围</button>`);
+        }
+        return `<tr>
         <td class="cell-strong">${escapeHtml(user.name)}</td>
         <td>${escapeHtml(user.display_name || "—")}</td>
         <td><span class="badge ${user.role === "admin" ? "badge-brand" : ""}">${escapeHtml(roleLabel(user.role))}</span></td>
         <td class="col-login cell-nowrap">${formatDateTime(user.created_at)}</td>
         <td>${Number(user.active_sessions) || 0}</td>
-        <td class="col-action">${canManage ? `<button type="button" class="btn-link" data-reset="${escapeHtml(user.id)}" data-name="${escapeHtml(user.name)}">重置口令</button>` : '<span class="cell-muted">—</span>'}</td>
-      </tr>`)
+        <td class="col-action">${actions.length ? `<span class="action-group">${actions.join("")}</span>` : '<span class="cell-muted">—</span>'}</td>
+      </tr>`;
+      })
       .join("");
   }
 
@@ -737,6 +844,10 @@
     el.modalConfirm.textContent = options.confirmText || "确定";
     el.modalConfirm.className = `btn ${options.danger ? "btn-danger" : "btn-primary"}`;
     el.modalConfirm.disabled = false;
+    el.modalCancel.textContent = options.cancelText || "取消";
+    el.modalCancel.hidden = options.hideCancel === true;
+    const dialog = el.modal.querySelector(".modal");
+    if (dialog) dialog.classList.toggle("modal-wide", options.wide === true);
     showModalError("");
     modalSubmit = options.onSubmit || null;
     el.modal.hidden = false;
@@ -748,6 +859,9 @@
     el.modal.hidden = true;
     modalSubmit = null;
     el.modalBody.innerHTML = "";
+    el.modalCancel.hidden = false;
+    const dialog = el.modal.querySelector(".modal");
+    if (dialog) dialog.classList.remove("modal-wide");
     showModalError("");
   }
 
@@ -1267,7 +1381,40 @@
         closeModal();
       }
     });
+    if (window.RHEnterprise && window.RHEnterprise.bind) {
+      window.RHEnterprise.bind();
+    }
   }
+
+  // Shared bridge for the enterprise module (assets/enterprise.js). It only
+  // exposes UI helpers and the current session token; all authorization
+  // decisions remain on the control-plane backend.
+  window.RHCore = {
+    state: state,
+    apiBase: apiBase,
+    api: api,
+    capabilities: capabilities,
+    allowedViews: allowedViews,
+    escapeHtml: escapeHtml,
+    formatDateTime: formatDateTime,
+    formatUptime: formatUptime,
+    roleLabel: roleLabel,
+    showToast: showToast,
+    showPageError: showPageError,
+    hidePageError: hidePageError,
+    openModal: openModal,
+    closeModal: closeModal,
+    showModalError: showModalError,
+    handleAuthError: handleAuthError,
+    switchView: switchView,
+    refreshActiveView: refreshActiveView,
+    getToken: function () {
+      return state.token;
+    },
+    getUser: function () {
+      return state.user;
+    },
+  };
 
   function init() {
     cacheElements();

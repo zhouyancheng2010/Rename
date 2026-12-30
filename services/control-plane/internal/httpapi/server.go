@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"renamehub.local/control-plane/internal/auth"
+	"renamehub.local/control-plane/internal/license"
 	"renamehub.local/control-plane/internal/store"
 )
 
@@ -46,6 +47,68 @@ type Store interface {
 	FindAgentByTokenHash(ctx context.Context, tokenHash string) (store.Agent, error)
 	TouchAgentLastSeen(ctx context.Context, agentID string, now time.Time) error
 	RevokeAgent(ctx context.Context, agentID, revokedBy string, now time.Time) (store.Agent, bool, error)
+
+	// Enterprise capabilities: organizations, path scopes, approvals,
+	// licenses, rule/template catalog, task queue, backups, retention, MFA
+	// and identity-provider configuration.
+	CreateOrganization(ctx context.Context, name, slug, description, kind, parentID, createdBy string) (store.Organization, error)
+	ListOrganizations(ctx context.Context, orgIDs []string, kind string) ([]store.Organization, error)
+	FindOrganization(ctx context.Context, id string) (store.Organization, error)
+	AddOrganizationMember(ctx context.Context, orgID, userID, orgRole, addedBy string, now time.Time) (store.OrganizationMember, error)
+	FindOrganizationMember(ctx context.Context, orgID, userID string) (store.OrganizationMember, error)
+	ListOrganizationMembers(ctx context.Context, orgID string) ([]store.OrganizationMember, error)
+	RemoveOrganizationMember(ctx context.Context, orgID, userID string) (bool, error)
+	ListUserOrganizationIDs(ctx context.Context, userID string) ([]string, error)
+	GetUserPathScopes(ctx context.Context, userID string) ([]string, error)
+	SetUserPathScopes(ctx context.Context, userID string, scopes []string, updatedBy string, now time.Time) error
+	CreateApproval(ctx context.Context, input store.ApprovalInput) (store.Approval, error)
+	ListApprovals(ctx context.Context, filter store.ApprovalFilter) ([]store.Approval, error)
+	FindApproval(ctx context.Context, id string) (store.Approval, error)
+	DecideApproval(ctx context.Context, id, decision, decidedBy, decidedByID, comment string, now time.Time) (store.Approval, error)
+	ConsumeApproval(ctx context.Context, id, usedBy string, now time.Time) (bool, error)
+	GetLicense(ctx context.Context) (store.StoredLicense, error)
+	SaveLicense(ctx context.Context, licenseID string, document []byte, signatureValid bool, activatedBy string, now time.Time) (store.StoredLicense, error)
+	CreateCatalogItem(ctx context.Context, input store.CatalogInput) (store.CatalogItem, error)
+	ListCatalogItems(ctx context.Context, filter store.CatalogFilter) ([]store.CatalogItem, error)
+	FindCatalogItem(ctx context.Context, kind, id string) (store.CatalogItem, error)
+	UpdateCatalogItem(ctx context.Context, kind, id string, update store.CatalogUpdate, updatedBy string, now time.Time) (store.CatalogItem, error)
+	DeleteCatalogItem(ctx context.Context, kind, id string) error
+	ListCatalogVersions(ctx context.Context, kind, itemID string) ([]store.CatalogVersion, error)
+	CreateTask(ctx context.Context, input store.TaskInput) (store.Task, bool, error)
+	ListTasks(ctx context.Context, filter store.TaskFilter) ([]store.Task, error)
+	FindTask(ctx context.Context, id string) (store.Task, error)
+	ListQueuedTasksForAgent(ctx context.Context, agentID string, limit int) ([]store.Task, error)
+	ClaimTask(ctx context.Context, taskID, agentID string, now time.Time) (store.Task, bool, error)
+	FinishTask(ctx context.Context, taskID, agentID, status, output string, result []byte, errMsg string, now time.Time) (store.Task, error)
+	RetryTask(ctx context.Context, id string, now time.Time) (store.Task, error)
+	CancelTask(ctx context.Context, id, cancelledBy string, now time.Time) (store.Task, bool, error)
+	CreateBackupRecord(ctx context.Context, record store.BackupRecord) error
+	ListBackups(ctx context.Context) ([]store.BackupRecord, error)
+	FindBackup(ctx context.Context, id string) (store.BackupRecord, error)
+	SnapshotMetadata(ctx context.Context) ([]store.TableSnapshot, error)
+	GetRetention(ctx context.Context) (store.RetentionSettings, error)
+	SaveRetention(ctx context.Context, settings store.RetentionSettings, updatedBy string, now time.Time) (store.RetentionSettings, error)
+	CleanupMetadata(ctx context.Context, settings store.RetentionSettings, now time.Time, dryRun bool) (store.CleanupCounts, []store.BackupRecord, error)
+	GetMFACredential(ctx context.Context, userID string) (store.MFACredential, error)
+	SaveMFASecret(ctx context.Context, userID, secret string, now time.Time) error
+	EnableMFA(ctx context.Context, userID string, now time.Time) error
+	DisableMFA(ctx context.Context, userID string) error
+	TouchMFALastUsed(ctx context.Context, userID string, now time.Time) error
+	CreateMFAChallenge(ctx context.Context, tokenHash, userID, organizationID string, expiresAt time.Time) error
+	FindMFAChallenge(ctx context.Context, tokenHash string) (store.MFAChallenge, error)
+	IncrementMFAChallengeAttempts(ctx context.Context, tokenHash string) error
+	DeleteMFAChallenge(ctx context.Context, tokenHash string) error
+	DeleteMFAChallengesForUser(ctx context.Context, userID string) error
+	ListAuthProviders(ctx context.Context) ([]store.AuthProvider, error)
+	FindAuthProvider(ctx context.Context, providerType string) (store.AuthProvider, error)
+	SaveAuthProvider(ctx context.Context, providerType string, enabled bool, config []byte, updatedBy string, now time.Time) (store.AuthProvider, error)
+	DeleteAuthProvider(ctx context.Context, providerType string) error
+	CreateAgentWithOptions(ctx context.Context, input store.AgentCreateInput) (store.Agent, error)
+	RegisterAgentWithRoots(ctx context.Context, registrationCodeHash, tokenHash, tokenPrefix string, roots []string, now time.Time) (store.Agent, error)
+	FindAgentByID(ctx context.Context, agentID string) (store.Agent, error)
+	FindAgentByRegistrationCodeHash(ctx context.Context, registrationCodeHash string) (store.Agent, error)
+	SetSessionOrganization(ctx context.Context, tokenHash, organizationID string) error
+	ListAuditEventsFor(ctx context.Context, filter store.AuditFilter) ([]store.AuditEvent, error)
 }
 
 // Config is the HTTP server configuration.
@@ -58,6 +121,16 @@ type Config struct {
 	LoginLockDuration     time.Duration
 	AgentRegistrationTTL  time.Duration
 	AllowSelfRegistration bool
+	// BackupDir is where consistency backups are written (RH_BACKUP_DIR).
+	BackupDir string
+	// LicenseHMACSecret and LicenseEd25519PublicKey configure offline license
+	// signature verification. At least one must be set to activate licenses.
+	LicenseHMACSecret       string
+	LicenseEd25519PublicKey string
+	// MFAIssuer is shown in authenticator apps (RH_MFA_ISSUER).
+	MFAIssuer string
+	// MFAChallengeTTL bounds the password->TOTP login challenge lifetime.
+	MFAChallengeTTL time.Duration
 	// Now overrides the clock in tests. Production code leaves it nil.
 	Now func() time.Time
 }
@@ -69,6 +142,11 @@ type Server struct {
 	startedAt time.Time
 	now       func() time.Time
 	handler   http.Handler
+
+	licenseVerifier license.Verifier
+	backupDir       string
+	mfaIssuer       string
+	mfaChallengeTTL time.Duration
 }
 
 // New builds the HTTP handler tree.
@@ -85,15 +163,36 @@ func New(backend Store, cfg Config) *Server {
 	if cfg.AgentRegistrationTTL <= 0 {
 		cfg.AgentRegistrationTTL = 24 * time.Hour
 	}
+	if cfg.BackupDir == "" {
+		cfg.BackupDir = "./backups"
+	}
+	if cfg.MFAIssuer == "" {
+		cfg.MFAIssuer = "RenameHub"
+	}
+	if cfg.MFAChallengeTTL <= 0 {
+		cfg.MFAChallengeTTL = 5 * time.Minute
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
 	server := &Server{
-		store:     backend,
-		cfg:       cfg,
-		startedAt: time.Now(),
-		now:       now,
+		store:           backend,
+		cfg:             cfg,
+		startedAt:       time.Now(),
+		now:             now,
+		backupDir:       cfg.BackupDir,
+		mfaIssuer:       cfg.MFAIssuer,
+		mfaChallengeTTL: cfg.MFAChallengeTTL,
+	}
+	server.licenseVerifier = license.Verifier{HMACSecret: cfg.LicenseHMACSecret}
+	if strings.TrimSpace(cfg.LicenseEd25519PublicKey) != "" {
+		publicKey, err := license.ParseEd25519PublicKey(cfg.LicenseEd25519PublicKey)
+		if err != nil {
+			slog.Error("invalid license Ed25519 public key; Ed25519 licenses cannot be verified", "error", err)
+		} else {
+			server.licenseVerifier.Ed25519PublicKey = publicKey
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", server.handleHealth)
@@ -113,6 +212,7 @@ func New(backend Store, cfg Config) *Server {
 	mux.HandleFunc("POST /api/v1/agents/register", server.handleRegisterAgent)
 	mux.HandleFunc("POST /api/v1/agents/heartbeat", server.handleAgentHeartbeat)
 	mux.HandleFunc("POST /api/v1/agents/{id}/revoke", server.handleRevokeAgent)
+	server.registerEnterpriseRoutes(mux)
 	mux.HandleFunc("GET /api/", server.handleAPINotFound)
 	mux.HandleFunc("POST /api/", server.handleAPINotFound)
 	mux.HandleFunc("GET /", server.handleStatic)
@@ -209,8 +309,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 type loginRequest struct {
-	Name string `json:"name"`
-	Pass string `json:"pass"`
+	Name           string `json:"name"`
+	Pass           string `json:"pass"`
+	OrganizationID string `json:"organization_id"`
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -284,6 +385,56 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.ClearLoginFailures(r.Context(), request.Name); err != nil {
 		slog.Warn("could not clear login failures", "error", err)
 	}
+	orgID := strings.TrimSpace(request.OrganizationID)
+	if orgID != "" {
+		allowed, orgErr := s.loginOrganizationAllowed(r.Context(), user, orgID)
+		if orgErr != nil {
+			slog.Error("login organization check failed", "error", orgErr)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not complete login")
+			return
+		}
+		if !allowed {
+			s.recordAudit(r.Context(), user.Name, "login_organization_denied", orgID, ip)
+			writeError(w, http.StatusForbidden, "organization_forbidden",
+				"account is not a member of the requested organization")
+			return
+		}
+	}
+	// Accounts with MFA enabled do not receive a session until the TOTP code
+	// is verified through POST /api/v1/auth/mfa/verify.
+	credential, mfaErr := s.store.GetMFACredential(r.Context(), user.ID)
+	if mfaErr != nil && !errors.Is(mfaErr, store.ErrMFANotFound) {
+		slog.Error("mfa credential lookup failed", "error", mfaErr)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not complete login")
+		return
+	}
+	if mfaErr == nil && credential.Enabled {
+		rawChallenge, challengeHash, tokenErr := auth.NewSessionToken()
+		if tokenErr != nil {
+			slog.Error("mfa challenge generation failed", "error", tokenErr)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not complete login")
+			return
+		}
+		challengeExpiresAt := now.Add(s.mfaChallengeTTL)
+		if err := s.store.CreateMFAChallenge(r.Context(), challengeHash, user.ID, orgID,
+			challengeExpiresAt); err != nil {
+			slog.Error("mfa challenge creation failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not complete login")
+			return
+		}
+		s.recordAuditOrg(r.Context(), user.Name, "mfa_challenge_issued", user.Name, orgID, ip)
+		writeOK(w, map[string]any{
+			"mfa_required": true,
+			"mfa_token":    rawChallenge,
+			"expires_at":   challengeExpiresAt.Format(time.RFC3339),
+			"user":         userPayload(user),
+		})
+		return
+	}
 	rawToken, tokenHash, err := auth.NewSessionToken()
 	if err != nil {
 		slog.Error("session token generation failed", "error", err)
@@ -298,12 +449,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			"could not create session")
 		return
 	}
-	s.recordAudit(r.Context(), user.Name, "login_success", user.Name, ip)
+	if orgID != "" {
+		if err := s.store.SetSessionOrganization(r.Context(), tokenHash, orgID); err != nil {
+			slog.Error("session organization association failed", "error", err)
+			_ = s.store.DeleteSession(r.Context(), tokenHash)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not create session")
+			return
+		}
+	}
+	s.recordAuditOrg(r.Context(), user.Name, "login_success", user.Name, orgID, ip)
 	writeOK(w, map[string]any{
 		"token":      rawToken,
 		"token_type": "Bearer",
 		"expires_at": expiresAt.Format(time.RFC3339),
 		"user":       userPayload(user),
+		"organization_id": orgID,
 	})
 }
 
@@ -467,11 +628,19 @@ func clientIP(r *http.Request) string {
 }
 
 func (s *Server) recordAudit(ctx context.Context, userName, event, target, ip string) {
+	s.recordAuditOrg(ctx, userName, event, target, "", ip)
+}
+
+// recordAuditOrg appends an audit event associated with an organization. The
+// organization id is stored as metadata and is deliberately not part of the
+// hash material, so the legacy hash chain remains verifiable.
+func (s *Server) recordAuditOrg(ctx context.Context, userName, event, target, organizationID, ip string) {
 	if _, err := s.store.RecordAuditEvent(ctx, store.AuditEventInput{
-		UserName: userName,
-		Event:    event,
-		Target:   target,
-		IP:       ip,
+		UserName:       userName,
+		Event:          event,
+		Target:         target,
+		IP:             ip,
+		OrganizationID: organizationID,
 	}); err != nil {
 		slog.Warn("could not record audit event", "event", event, "error", err)
 	}
@@ -480,6 +649,31 @@ func (s *Server) recordAudit(ctx context.Context, userName, event, target, ip st
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.requireRole(w, r, RoleAdmin); !ok {
 		return
+	}
+	orgFilter := strings.TrimSpace(r.URL.Query().Get("organization_id"))
+	var memberIDs map[string]struct{}
+	if orgFilter != "" {
+		if _, err := s.store.FindOrganization(r.Context(), orgFilter); err != nil {
+			if errors.Is(err, store.ErrOrganizationNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "organization not found")
+				return
+			}
+			slog.Error("organization lookup failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not list users")
+			return
+		}
+		members, err := s.store.ListOrganizationMembers(r.Context(), orgFilter)
+		if err != nil {
+			slog.Error("listing organization members failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not list users")
+			return
+		}
+		memberIDs = make(map[string]struct{}, len(members))
+		for _, member := range members {
+			memberIDs[member.UserID] = struct{}{}
+		}
 	}
 	users, err := s.store.ListUsers(r.Context())
 	if err != nil {
@@ -501,6 +695,11 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	payload := make([]map[string]any, 0, len(users))
 	for _, user := range users {
+		if memberIDs != nil {
+			if _, isMember := memberIDs[user.ID]; !isMember {
+				continue
+			}
+		}
 		payload = append(payload, map[string]any{
 			"id":              user.ID,
 			"name":            user.Name,
@@ -660,7 +859,7 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
-	_, tokenHash, ok := s.requireRole(w, r, RoleAdmin, RoleOperator)
+	actor, tokenHash, ok := s.requireRole(w, r, RoleAdmin, RoleOperator)
 	if !ok {
 		return
 	}
@@ -671,10 +870,34 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			"could not list sessions")
 		return
 	}
+	orgFilter := strings.TrimSpace(r.URL.Query().Get("organization_id"))
+	var visibleOrgs []string
+	if actor.Role != RoleAdmin {
+		visibleOrgs, err = s.store.ListUserOrganizationIDs(r.Context(), actor.ID)
+		if err != nil {
+			slog.Error("listing user organizations failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not list sessions")
+			return
+		}
+	}
+	if orgFilter != "" && actor.Role != RoleAdmin {
+		if !containsString(visibleOrgs, orgFilter) {
+			writeError(w, http.StatusNotFound, "not_found", "organization not found")
+			return
+		}
+	}
 	currentID := auth.SessionPublicID(tokenHash)
 	payload := make([]map[string]any, 0, len(sessions))
 	current := make(map[string]any)
 	for _, session := range sessions {
+		if orgFilter != "" && session.OrganizationID != orgFilter {
+			continue
+		}
+		if orgFilter == "" && actor.Role != RoleAdmin && session.OrganizationID != "" &&
+			!containsString(visibleOrgs, session.OrganizationID) {
+			continue
+		}
 		entry := map[string]any{
 			"id":           session.PublicID,
 			"user_name":    session.UserName,
@@ -682,6 +905,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			"role":         session.Role,
 			"ip":           session.IP,
 			"user_agent":   session.UserAgent,
+			"organization_id": session.OrganizationID,
 			"created_at":   session.CreatedAt.Format(time.RFC3339),
 			"expires_at":   session.ExpiresAt.Format(time.RFC3339),
 			"last_seen_at": session.LastSeenAt.Format(time.RFC3339),
@@ -740,7 +964,8 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireRole(w, r, RoleAdmin, RoleAuditor); !ok {
+	actor, _, ok := s.requireRole(w, r, RoleAdmin, RoleAuditor)
+	if !ok {
 		return
 	}
 	limit := 50
@@ -749,7 +974,27 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
-	events, err := s.store.ListAuditEvents(r.Context(), limit)
+	orgFilter := strings.TrimSpace(r.URL.Query().Get("organization_id"))
+	filter := store.AuditFilter{
+		Limit:          limit,
+		OrganizationID: orgFilter,
+		All:            actor.Role == RoleAdmin,
+	}
+	if actor.Role != RoleAdmin {
+		visibleOrgs, orgErr := s.store.ListUserOrganizationIDs(r.Context(), actor.ID)
+		if orgErr != nil {
+			slog.Error("listing user organizations failed", "error", orgErr)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not list audit events")
+			return
+		}
+		if orgFilter != "" && !containsString(visibleOrgs, orgFilter) {
+			writeError(w, http.StatusNotFound, "not_found", "organization not found")
+			return
+		}
+		filter.VisibleOrgIDs = visibleOrgs
+	}
+	events, err := s.store.ListAuditEventsFor(r.Context(), filter)
 	if err != nil {
 		slog.Error("listing audit events failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
@@ -764,6 +1009,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			"event":      event.Event,
 			"target":     event.Target,
 			"ip":         event.IP,
+			"organization_id": event.OrganizationID,
 			"prev_hash":  event.PrevHash,
 			"hash":       event.Hash,
 			"created_at": event.CreatedAt.Format(time.RFC3339),

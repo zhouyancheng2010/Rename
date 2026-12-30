@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"renamehub.local/control-plane/internal/auth"
+	"renamehub.local/control-plane/internal/pathscope"
 	"renamehub.local/control-plane/internal/store"
 )
 
@@ -50,12 +51,22 @@ func agentPayload(agent store.Agent) map[string]any {
 		"registration_code_used_at":    optionalRFC3339(agent.RegistrationCodeUsedAt),
 		"token_prefix":                 agent.TokenPrefix,
 		"created_by":                   agent.CreatedBy,
+		"owner_user_id":                agent.OwnerUserID,
+		"path_scopes":                  nonNilStrings(agent.PathScopes),
+		"registered_roots":             nonNilStrings(agent.RegisteredRoots),
 		"created_at":                   agent.CreatedAt.UTC().Format(time.RFC3339),
 		"registered_at":                optionalRFC3339(agent.RegisteredAt),
 		"last_seen_at":                 optionalRFC3339(agent.LastSeenAt),
 		"revoked_at":                   optionalRFC3339(agent.RevokedAt),
 		"revoked_by":                   agent.RevokedBy,
 	}
+}
+
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
 }
 
 // handleAgents lists registered agents without ever returning their secrets.
@@ -78,8 +89,10 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 type createAgentRequest struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string             `json:"name"`
+	Description string             `json:"description"`
+	OwnerUserID string             `json:"owner_user_id"`
+	PathScopes  *[]json.RawMessage `json:"path_scopes"`
 }
 
 // handleCreateAgent issues a one-time registration code for a new agent. The
@@ -108,6 +121,58 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 			"description must be at most 200 characters")
 		return
 	}
+	ownerID := strings.TrimSpace(request.OwnerUserID)
+	if ownerID == "" {
+		ownerID = actor.ID
+	}
+	owner, err := s.store.FindUserByID(r.Context(), ownerID)
+	if err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_owner",
+				"owner_user_id does not reference an existing account")
+			return
+		}
+		slog.Error("agent owner lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not create agent")
+		return
+	}
+	agentScopes := []string{}
+	if request.PathScopes != nil {
+		entries, parseErr := parsePathScopeEntries(*request.PathScopes)
+		if parseErr != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_path_scope",
+				"each path scope must be an absolute path string or {path, access} object")
+			return
+		}
+		scopes, validateErr := pathscope.ValidateRoots(entries)
+		if validateErr != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_path_scope",
+				pathScopeErrorMessage(validateErr))
+			return
+		}
+		if len(scopes) > 0 {
+			ownerScopes, scopeErr := s.store.GetUserPathScopes(r.Context(), owner.ID)
+			if scopeErr != nil {
+				slog.Error("loading owner path scopes failed", "error", scopeErr)
+				writeError(w, http.StatusInternalServerError, "internal_error", "could not create agent")
+				return
+			}
+			if len(ownerScopes) > 0 {
+				denied, checkErr := pathscope.CheckAll(scopes, ownerScopes)
+				if checkErr != nil {
+					writeError(w, http.StatusUnprocessableEntity, "invalid_path_scope",
+						pathScopeErrorMessage(checkErr))
+					return
+				}
+				if denied != nil {
+					writeError(w, http.StatusUnprocessableEntity, "invalid_path_scope",
+						"agent path scopes must be within the owner's path scopes: "+denied.Path)
+					return
+				}
+			}
+		}
+		agentScopes = scopes
+	}
 	if _, err := s.store.FindAgentByName(r.Context(), request.Name); err == nil {
 		writeError(w, http.StatusConflict, "agent_exists",
 			"an agent with this name already exists")
@@ -127,8 +192,16 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.nowTime()
 	expiresAt := now.Add(s.cfg.AgentRegistrationTTL)
-	agent, err := s.store.CreateAgent(r.Context(), request.Name, request.Description,
-		actor.Name, codeHash, codePrefix, expiresAt)
+	agent, err := s.store.CreateAgentWithOptions(r.Context(), store.AgentCreateInput{
+		Name:                   request.Name,
+		Description:            request.Description,
+		CreatedBy:              actor.Name,
+		OwnerUserID:            owner.ID,
+		PathScopes:             agentScopes,
+		RegistrationCodeHash:   codeHash,
+		RegistrationCodePrefix: codePrefix,
+		RegistrationExpiresAt:  expiresAt,
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrAgentNameExists) {
 			writeError(w, http.StatusConflict, "agent_exists",
@@ -152,7 +225,9 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 type registerAgentRequest struct {
-	Code string `json:"code"`
+	Code      string   `json:"code"`
+	Roots     []string `json:"roots"`
+	PathRoots []string `json:"path_roots"`
 }
 
 // handleRegisterAgent exchanges a one-time registration code for an agent
@@ -171,6 +246,62 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			"registration code is required")
 		return
 	}
+	rawRoots := append(append([]string{}, request.Roots...), request.PathRoots...)
+	roots, err := pathscope.ValidateRoots(rawRoots)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_path_scope",
+			pathScopeErrorMessage(err))
+		return
+	}
+	now := s.nowTime()
+	codeHash := auth.HashToken(request.Code)
+	pending, peekErr := s.store.FindAgentByRegistrationCodeHash(r.Context(), codeHash)
+	if peekErr != nil {
+		if errors.Is(peekErr, store.ErrRegistrationCodeInvalid) {
+			writeError(w, http.StatusUnauthorized, "invalid_registration_code",
+				"registration code is invalid, expired, or already used")
+			return
+		}
+		slog.Error("agent registration code lookup failed", "error", peekErr)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not register agent")
+		return
+	}
+	if pending.Status != store.AgentStatusPending || pending.RegistrationCodeUsedAt != nil ||
+		pending.RevokedAt != nil || !pending.RegistrationCodeExpiresAt.After(now) {
+		writeError(w, http.StatusUnauthorized, "invalid_registration_code",
+			"registration code is invalid, expired, or already used")
+		return
+	}
+	// Enforce path scopes at registration: declared roots must fall inside the
+	// agent's effective allowed roots (explicit agent scopes, else the owner's
+	// user scopes; empty means unrestricted legacy mode).
+	allowedRoots := pending.PathScopes
+	if len(allowedRoots) == 0 && pending.OwnerUserID != "" {
+		ownerScopes, ownerErr := s.store.GetUserPathScopes(r.Context(), pending.OwnerUserID)
+		if ownerErr != nil {
+			slog.Error("loading agent owner path scopes failed", "error", ownerErr)
+			writeError(w, http.StatusInternalServerError, "internal_error",
+				"could not register agent")
+			return
+		}
+		allowedRoots = ownerScopes
+	}
+	if len(roots) > 0 && len(allowedRoots) > 0 {
+		denied, checkErr := pathscope.CheckAll(roots, allowedRoots)
+		if checkErr != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_path_scope",
+				pathScopeErrorMessage(checkErr))
+			return
+		}
+		if denied != nil {
+			s.recordAudit(r.Context(), "agent:"+pending.Name, "agent_registration_denied",
+				"agent:"+pending.ID, clientIP(r))
+			writeError(w, http.StatusUnprocessableEntity, "path_scope_denied",
+				"registration root is outside the agent's allowed path scope: "+denied.Path)
+			return
+		}
+	}
 	rawToken, tokenHash, tokenPrefix, err := auth.NewAgentToken()
 	if err != nil {
 		slog.Error("agent token generation failed", "error", err)
@@ -178,8 +309,8 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			"could not register agent")
 		return
 	}
-	agent, err := s.store.RegisterAgent(r.Context(), auth.HashToken(request.Code),
-		tokenHash, tokenPrefix, s.nowTime())
+	agent, err := s.store.RegisterAgentWithRoots(r.Context(), codeHash,
+		tokenHash, tokenPrefix, roots, now)
 	if err != nil {
 		if errors.Is(err, store.ErrRegistrationCodeInvalid) {
 			writeError(w, http.StatusUnauthorized, "invalid_registration_code",

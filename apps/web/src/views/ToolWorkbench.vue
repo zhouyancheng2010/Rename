@@ -54,7 +54,8 @@ import {
 } from "../api";
 import RuleSummary from "../components/RuleSummary.vue";
 import { findPreset, RULE_PRESETS, type PresetRule, type RulePreset } from "../presets";
-import { describeCode, errorText, formatBytes, formatFileTime, getParentPath, planStatusLabel, planStatusType, shortenId, stateLabel } from "../utils";
+import { t } from "../i18n";
+import { describeCode, errorText, formatBytes, formatFileTime, getParentPath, shortenId } from "../utils";
 import type { ToolMode } from "../router";
 
 const route = useRoute();
@@ -79,26 +80,26 @@ const itemKind = computed<TargetKind>(() =>
 const isFolderMode = computed(() => itemKind.value === "directory");
 
 const itemNoun = computed(() =>
-  isMixed.value ? "文件或文件夹" : isFolderMode.value ? "文件夹" : "文件",
+  isMixed.value ? t("wb.item.mixed") : isFolderMode.value ? t("wb.item.folder") : t("wb.item.file"),
 );
 const targetNoun = computed(() =>
-  isMixed.value ? "文件/文件夹" : isFolderMode.value ? "文件夹" : "文件",
+  isMixed.value ? t("wb.target.mixed") : isFolderMode.value ? t("wb.target.folder") : t("wb.target.file"),
 );
 const primaryLabel = computed(() => {
   if (isRename.value) {
     if (preview.summary.ready > 0 && preview.summary.conflict === 0 && preview.summary.error === 0) {
-      return `执行 ${preview.summary.ready} 项改名`;
+      return t("wb.action.executeRename", { n: preview.summary.ready });
     }
-    return "开始命名";
+    return t("wb.action.startRename");
   }
   if (isTime.value) {
     if (preview.summary.ready > 0 && preview.summary.error === 0) {
-      return `应用 ${preview.summary.ready} 项修改`;
+      return t("wb.action.executeTime", { n: preview.summary.ready });
     }
-    return "开始修改";
+    return t("wb.action.startTime");
   }
-  if (isExtract.value) return "开始提取";
-  return "开始生成";
+  if (isExtract.value) return t("wb.action.startExtract");
+  return t("wb.action.startMkdir");
 });
 const primaryDisabled = computed(() => {
   if (isMkdir.value) return mkdirPreview.value.length === 0;
@@ -120,6 +121,35 @@ const includeSubfolders = ref(false);
 const lastJob = ref<Job | null>(null);
 const resultText = ref("");
 const undoing = ref(false);
+const homePath = ref("");
+const loadingList = ref(false);
+// Directory listings are fetched page by page (the Hub caps one page at 1000
+// entries). 10k entries keeps the workbench responsive while still covering
+// the UI-002 large-list target; larger folders are truncated with a warning.
+const PATH_LOAD_LIMIT = 10000;
+
+async function loadDirectoryPages(path: string): Promise<{ entries: DirectoryEntry[]; hasMore: boolean }> {
+  const entries: DirectoryEntry[] = [];
+  let offset = 0;
+  let hasMore = false;
+  while (entries.length < PATH_LOAD_LIMIT) {
+    const limit = Math.min(1000, PATH_LOAD_LIMIT - entries.length);
+    const page = await listDirectory(path, offset, limit);
+    entries.push(...page.entries);
+    hasMore = page.has_more;
+    if (!page.has_more || page.entries.length === 0) break;
+    offset = page.next_offset;
+  }
+  return { entries, hasMore };
+}
+
+async function directoryEntriesFor(path: string): Promise<DirectoryEntry[]> {
+  const { entries, hasMore } = await loadDirectoryPages(path);
+  if (hasMore) {
+    ElMessage.warning(t("wb.warn.listTruncated", { n: PATH_LOAD_LIMIT }));
+  }
+  return entries;
+}
 
 function baseName(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, "");
@@ -174,11 +204,15 @@ function itemMeta(item: BatchItem): string {
 
 function addBatchItems(additions: BatchItem[]) {
   const known = new Set(items.value.map((item) => item.path.toLowerCase()));
+  const next = items.value.slice();
+  let changed = false;
   for (const addition of additions) {
     if (!addition.path || known.has(addition.path.toLowerCase())) continue;
     known.add(addition.path.toLowerCase());
-    items.value.push(addition);
+    next.push(addition);
+    changed = true;
   }
+  if (changed) items.value = next;
   resultText.value = "";
 }
 
@@ -209,18 +243,18 @@ async function addPaths(
             additions.push(batchItemFromEntry(entry, false));
           }
           if (result.has_more) {
-            toast.warning("子文件夹内容较多，仅添加了前 5000 项");
+            toast.warning(t("wb.warn.subfolderTruncated"));
           }
         } else {
-          const page = await listDirectory(path, 0, 1000);
-          for (const entry of page.entries) {
+          const entries = await directoryEntriesFor(path);
+          for (const entry of entries) {
             if (!entry.is_directory) {
               additions.push(batchItemFromEntry(entry, false));
             }
           }
         }
       } catch (error) {
-        toast.warning(`无法读取文件夹：${baseName(path)}`);
+        toast.warning(t("wb.warn.folderUnreadable", { name: baseName(path) }));
       }
     }
   } else {
@@ -269,8 +303,8 @@ async function addPaths(
               additions.push(batchItemFromEntry(entry, false));
             }
           } else {
-            const page = await listDirectory(path, 0, 1000);
-            for (const entry of page.entries) {
+            const entries = await directoryEntriesFor(path);
+            for (const entry of entries) {
               if (!entry.is_directory) {
                 additions.push(batchItemFromEntry(entry, false));
               }
@@ -303,13 +337,13 @@ function clearItems() {
 
 type SortMode = "manual" | "name" | "natural" | "modified" | "size";
 
-const SORT_MODES: Array<{ value: SortMode; label: string }> = [
-  { value: "manual", label: "手动（添加顺序）" },
-  { value: "name", label: "名称（A→Z）" },
-  { value: "natural", label: "自然顺序" },
-  { value: "modified", label: "修改时间（新→旧）" },
-  { value: "size", label: "大小（大→小）" },
-];
+const SORT_MODES = computed<Array<{ value: SortMode; label: string }>>(() => [
+  { value: "manual", label: t("wb.sort.manual") },
+  { value: "name", label: t("wb.sort.name") },
+  { value: "natural", label: t("wb.sort.natural") },
+  { value: "modified", label: t("wb.sort.modified") },
+  { value: "size", label: t("wb.sort.size") },
+]);
 
 // Default is "manual" so the list keeps the exact order items were added in,
 // preserving numbering/import order for existing flows.
@@ -382,12 +416,107 @@ const sampleNotice = computed(() => {
   const limit = sampleLimit.value;
   const total = items.value.length;
   if (limit <= 0 || total === 0) return "";
-  if (limit >= total) return `抽样 ${limit} 项 ≥ 当前 ${total} 项，将处理全部`;
-  return `已按前 ${limit} 项处理（共 ${total} 项）`;
+  if (limit >= total) return t("wb.sample.noticeAll", { n: limit, total });
+  return t("wb.sample.notice", { n: limit, total });
 });
 
 const sampleInvalidNotice = computed(() =>
-  sampleInvalid.value ? "抽样数量请输入正整数 N 或“全部”" : "",
+  sampleInvalid.value ? t("wb.sample.invalid") : "",
+);
+
+/* ----------------------------- virtual list -------------------------- */
+// The live table only mounts the visible window plus a small overscan buffer.
+// Row height is fixed in CSS (--rh-live-row-height) and mirrored here so the
+// spacer height and the rendered window stay in lockstep. Small lists render
+// every row (the window covers them), which keeps existing Playwright helpers
+// that read `.preview-row` nodes working unchanged.
+const VIRTUAL_ROW_HEIGHT = 64;
+const VIRTUAL_OVERSCAN = 6;
+const liveScrollRef = ref<HTMLElement | null>(null);
+const liveHeadRef = ref<HTMLElement | null>(null);
+const liveScrollTop = ref(0);
+const liveViewportHeight = ref(600);
+const liveHeadHeight = ref(34);
+let liveResizeObserver: ResizeObserver | null = null;
+let liveScrollFrame = 0;
+
+function measureLiveViewport() {
+  const element = liveScrollRef.value;
+  if (!element) return;
+  const height = element.clientHeight;
+  if (height > 0) liveViewportHeight.value = height;
+  liveHeadHeight.value = liveHeadRef.value?.offsetHeight || 34;
+}
+
+function onLiveScroll() {
+  if (liveScrollFrame) return;
+  liveScrollFrame = window.requestAnimationFrame(() => {
+    liveScrollFrame = 0;
+    const element = liveScrollRef.value;
+    if (element) liveScrollTop.value = element.scrollTop;
+  });
+}
+
+const virtualRange = computed(() => {
+  const total = effectiveItems.value.length;
+  if (total === 0) {
+    return { start: 0, end: 0, offset: 0, totalHeight: 0, total: 0 };
+  }
+  const head = liveHeadHeight.value || 34;
+  const viewport = Math.max(liveViewportHeight.value, head + VIRTUAL_ROW_HEIGHT);
+  const visibleHeight = Math.max(VIRTUAL_ROW_HEIGHT, viewport - head);
+  const startPx = Math.max(0, liveScrollTop.value - head);
+  const visibleRows = Math.ceil(visibleHeight / VIRTUAL_ROW_HEIGHT);
+  const windowRows = visibleRows + VIRTUAL_OVERSCAN * 2;
+  let start = Math.max(0, Math.floor(startPx / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+  start = Math.min(start, Math.max(0, total - windowRows));
+  const end = Math.min(total, start + windowRows);
+  return {
+    start,
+    end,
+    offset: start * VIRTUAL_ROW_HEIGHT,
+    totalHeight: total * VIRTUAL_ROW_HEIGHT,
+    total,
+  };
+});
+
+const visibleLiveItems = computed(() =>
+  effectiveItems.value.slice(virtualRange.value.start, virtualRange.value.end),
+);
+
+watch(liveScrollRef, (element) => {
+  liveResizeObserver?.disconnect();
+  liveResizeObserver = null;
+  if (!element) {
+    liveScrollTop.value = 0;
+    return;
+  }
+  measureLiveViewport();
+  if (typeof ResizeObserver !== "undefined") {
+    liveResizeObserver = new ResizeObserver(() => measureLiveViewport());
+    liveResizeObserver.observe(element);
+  }
+});
+
+watch(liveHeadRef, () => {
+  measureLiveViewport();
+});
+
+// Removing/clearing items or shrinking the sampled list can leave the scroll
+// offset past the new maximum; clamp it so the window never points at nothing.
+watch(
+  () => effectiveItems.value.length,
+  async () => {
+    await nextTick();
+    const element = liveScrollRef.value;
+    if (!element) {
+      liveScrollTop.value = 0;
+      return;
+    }
+    const max = Math.max(0, element.scrollHeight - element.clientHeight);
+    if (element.scrollTop > max) element.scrollTop = max;
+    liveScrollTop.value = element.scrollTop;
+  },
 );
 
 async function undoLast() {
@@ -395,15 +524,15 @@ async function undoLast() {
   const undoMode = lastJob.value.output_mode || "inplace";
   const undoMessage =
     undoMode === "copy"
-      ? "撤销会删除本次复制到目标目录的文件，原文件保持不变。是否继续？"
+      ? t("wb.confirm.undoCopyMsg")
       : undoMode === "move"
-        ? "撤销会把本次移动并改名的文件移回原位置并恢复原名；若原路径已被占用则无法恢复。是否继续？"
-        : "撤销会把本次已改名的项目恢复为原名；若原路径已被占用则无法恢复。是否继续？";
+        ? t("wb.confirm.undoMoveMsg")
+        : t("wb.confirm.undoRenameMsg");
   try {
     await ElMessageBox.confirm(
       undoMessage,
-      "确认撤销",
-      { confirmButtonText: "撤销改名", cancelButtonText: "取消", type: "warning" },
+      t("wb.confirm.undoTitle"),
+      { confirmButtonText: t("wb.confirm.undoOk"), cancelButtonText: t("wb.confirm.cancel"), type: "warning" },
     );
   } catch {
     return;
@@ -412,8 +541,8 @@ async function undoLast() {
   try {
     const job = await undoJob(lastJob.value.id);
     lastJob.value = job;
-    ElMessage.success(undoMode === "copy" ? "已删除本次另存的文件" : "本次改名已撤销");
-    resultText.value = `${undoMode === "copy" ? "已删除另存文件" : "已撤销任务"} ${shortenId(job.id)}`;
+    ElMessage.success(undoMode === "copy" ? t("wb.result.undoCopy") : t("wb.result.undoRename"));
+    resultText.value = `${undoMode === "copy" ? t("wb.result.undoCopyShort") : t("wb.result.undoJobShort")} ${shortenId(job.id)}`;
   } catch (error) {
     ElMessage.error(errorText(error));
   } finally {
@@ -424,8 +553,11 @@ async function undoLast() {
 /* ------------------------------ drag drop --------------------------- */
 
 const dragging = ref(false);
+const rowDragPath = ref("");
+const rowDragOverPath = ref("");
 
 function onDragOver(event: DragEvent) {
+  if (rowDragPath.value) return;
   event.preventDefault();
   dragging.value = true;
 }
@@ -435,16 +567,76 @@ function onDragLeave() {
 }
 
 async function onDrop(event: DragEvent) {
+  if (rowDragPath.value) return;
   event.preventDefault();
   dragging.value = false;
   const files = Array.from(event.dataTransfer?.files ?? []);
   if (files.length === 0) return;
-  const paths = files.map((file) => getDesktopPath(file)).filter(Boolean);
-  if (paths.length === 0) {
-    ElMessage.warning("浏览器无法读取拖入文件的完整路径，请使用桌面端或点击“添加”按钮选择");
+  const { paths, unresolved } = await resolveDroppedFiles(files);
+  if (paths.length > 0) {
+    await addPaths(paths, "auto");
+    if (unresolved.length > 0) {
+      ElMessage.warning(
+        t("wb.warn.browserPathsSome", { names: unresolved.slice(0, 5).join("、") }),
+      );
+    }
     return;
   }
-  await addPaths(paths, "auto");
+  ElMessage.warning({
+    message: t("wb.warn.browserPaths", { names: files.map((file) => file.name).slice(0, 5).join("、") }),
+    duration: 6000,
+    showClose: true,
+  });
+}
+
+function joinPath(directory: string, name: string): string {
+  if (!directory) return name;
+  return /[\\/]$/.test(directory) ? `${directory}${name}` : `${directory}\\${name}`;
+}
+
+// Browsers intentionally hide the full path of dropped files. The desktop
+// preload bridge still returns it via getDesktopPath(); on the local web UI we
+// fall back to matching the dropped file name against folders the workbench
+// already knows (current list, browser, extract/mkdir targets, home). If no
+// candidate exists we tell the user to use “添加文件” instead of silently
+// dropping the drop.
+async function resolveDroppedFiles(files: File[]): Promise<{ paths: string[]; unresolved: string[] }> {
+  const direct = files.map((file) => getDesktopPath(file)).filter(Boolean);
+  if (direct.length === files.length) {
+    return { paths: Array.from(new Set(direct)), unresolved: [] };
+  }
+  const bases: string[] = [];
+  const pushBase = (value: string) => {
+    if (value && !bases.includes(value)) bases.push(value);
+  };
+  for (const item of items.value.slice(0, 200)) {
+    pushBase(getParentPath(item.path) || "");
+  }
+  pushBase(browser.path);
+  pushBase(extract.outputDir);
+  pushBase(mkdir.parent);
+  pushBase(homePath.value);
+  const resolved: string[] = [...direct];
+  const unresolved: string[] = [];
+  for (const file of files) {
+    if (getDesktopPath(file)) continue;
+    let matched = "";
+    for (const base of bases) {
+      const candidate = joinPath(base, file.name);
+      try {
+        const stat = await statPath(candidate);
+        if (stat.exists) {
+          matched = candidate;
+          break;
+        }
+      } catch {
+        // Keep probing the remaining candidate folders.
+      }
+    }
+    if (matched) resolved.push(matched);
+    else unresolved.push(file.name);
+  }
+  return { paths: Array.from(new Set(resolved)), unresolved };
 }
 
 /* ------------------------------ browser ----------------------------- */
@@ -452,7 +644,7 @@ async function onDrop(event: DragEvent) {
 const browser = reactive({
   open: false,
   mode: "file" as "file" | "folder" | "folder-files" | "dir-pick",
-  title: "添加文件",
+  title: t("wb.browser.title.file"),
   path: "",
   entries: [] as DirectoryEntry[],
   selected: new Set<string>(),
@@ -506,10 +698,10 @@ async function applyPickedPaths(
           additions.push(batchItemFromEntry(entry, false));
         }
         if (result.has_more) {
-          ElMessage.warning("子文件夹内容较多，仅添加了前 5000 项");
+          ElMessage.warning(t("wb.warn.subfolderTruncated"));
         }
       } catch (error) {
-        ElMessage.warning(`无法扫描文件夹：${baseName(folder)}`);
+        ElMessage.warning(t("wb.warn.folderScan", { name: baseName(folder) }));
       }
     }
     addBatchItems(additions);
@@ -531,10 +723,10 @@ async function applyPickedPaths(
           additions.push(batchItemFromEntry(entry));
         }
         if (result.has_more) {
-          ElMessage.warning("子文件夹内容较多，仅添加了前 5000 项");
+          ElMessage.warning(t("wb.warn.subfolderTruncated"));
         }
       } catch {
-        ElMessage.warning(`无法扫描文件夹：${baseName(folder)}`);
+        ElMessage.warning(t("wb.warn.folderScan", { name: baseName(folder) }));
       }
     }
     addBatchItems(additions);
@@ -575,12 +767,12 @@ async function openBrowser(
   browser.dirTarget = dirTarget;
   browser.title =
     modeValue === "file"
-      ? "添加文件"
+      ? t("wb.browser.title.file")
       : modeValue === "folder"
-        ? "添加文件夹"
+        ? t("wb.browser.title.folder")
         : modeValue === "folder-files"
-          ? "添加文件夹中的文件"
-          : "选择目录";
+          ? t("wb.browser.title.folderFiles")
+          : t("wb.browser.title.dirPick");
   browser.selected = new Set();
   browser.filter = "";
   browserFilterInput.value = "";
@@ -685,7 +877,7 @@ async function browserConfirm() {
   }
   if (browser.mode === "file") {
     if (browser.selected.size === 0) {
-      ElMessage.warning("请先勾选要添加的文件");
+      ElMessage.warning(t("wb.browser.pickFilesFirst"));
       return;
     }
     await addPaths(Array.from(browser.selected), "file", browserEntryMeta());
@@ -693,7 +885,7 @@ async function browserConfirm() {
     const picked = Array.from(browser.selected);
     if (picked.length === 0 && browser.path) picked.push(browser.path);
     if (picked.length === 0) {
-      ElMessage.warning("请先勾选要添加的文件夹");
+      ElMessage.warning(t("wb.browser.pickFoldersFirst"));
       return;
     }
     await addPaths(picked, "folder", browserEntryMeta());
@@ -701,7 +893,7 @@ async function browserConfirm() {
     const picked = Array.from(browser.selected);
     if (picked.length === 0 && browser.path) picked.push(browser.path);
     if (picked.length === 0) {
-      ElMessage.warning("请先选择文件夹");
+      ElMessage.warning(t("wb.browser.pickFolderFirst"));
       return;
     }
     await addPaths(picked, "folder-files");
@@ -783,15 +975,15 @@ const presetRules = ref<ApiRule[] | null>(null);
 const presetName = ref("");
 const importFileInput = ref<HTMLInputElement | null>(null);
 
-const renameTabs: Array<{ key: RenameTab; label: string }> = [
-  { key: "templates", label: "模板" },
-  { key: "custom", label: "自定义" },
-  { key: "insert", label: "插入" },
-  { key: "replace", label: "替换" },
-  { key: "delete", label: "删除" },
-  { key: "clean", label: "清理" },
-  { key: "import", label: "导入" },
-];
+const renameTabs = computed<Array<{ key: RenameTab; label: string }>>(() => [
+  { key: "templates", label: t("wb.panel.tab.templates") },
+  { key: "custom", label: t("wb.panel.tab.custom") },
+  { key: "insert", label: t("wb.panel.tab.insert") },
+  { key: "replace", label: t("wb.panel.tab.replace") },
+  { key: "delete", label: t("wb.panel.tab.delete") },
+  { key: "clean", label: t("wb.panel.tab.clean") },
+  { key: "import", label: t("wb.panel.tab.import") },
+]);
 
 function resetRenamePanel() {
   rename.tab = "custom";
@@ -1213,14 +1405,14 @@ async function onImportFileChange(event: Event) {
       result = normalizeImportRows(parseCsvRows(await file.text()));
     }
     if (!result || result.lines.length === 0) {
-      ElMessage.warning("文件里没有可用的名称或映射");
+      ElMessage.warning(t("wb.warn.importEmpty"));
     } else {
       rename.importMode = result.mode;
       rename.importNames = result.lines.join("\n");
       ElMessage.success(
         result.mode === "map"
-          ? `已导入 ${result.lines.length} 条名称映射`
-          : `已导入 ${result.lines.length} 个名称`,
+          ? t("wb.info.importedMap", { n: result.lines.length })
+          : t("wb.info.importedList", { n: result.lines.length }),
       );
     }
   } catch (error) {
@@ -1313,23 +1505,36 @@ function inlineStatusClass(path: string): string {
 function inlineStatusLabel(path: string): string {
   const row = previewRowFor(path);
   if (!row) {
-    if (isExtract.value) return "待提取";
-    return hasRules.value ? "计算中" : "待处理";
+    if (isExtract.value) return t("wb.status.toExtract");
+    return hasRules.value ? t("wb.status.calculating") : t("wb.status.pending");
   }
-  return planStatusLabel(row.status as Parameters<typeof planStatusLabel>[0]);
+  switch (row.status) {
+    case "ready":
+      return t("wb.status.ready");
+    case "conflict":
+      return t("wb.status.conflict");
+    case "error":
+      return t("wb.status.error");
+    case "unchanged":
+      return t("wb.status.unchanged");
+    case "skipped":
+      return t("wb.status.skipped");
+    default:
+      return t("wb.status.pending");
+  }
 }
 
 function inlineReason(path: string): string {
   const row = previewRowFor(path);
   if (row) return row.reason || (isTime.value ? row.old : "—");
-  if (isExtract.value) return "将写入导出文件";
+  if (isExtract.value) return t("wb.reason.extract");
   return "—";
 }
 
 function inlineNewValue(item: BatchItem): string {
   const row = previewRowFor(item.path);
   if (row) return row.new;
-  if (isExtract.value) return "导出";
+  if (isExtract.value) return t("wb.new.export");
   return "—";
 }
 
@@ -1379,9 +1584,9 @@ async function runLivePreview() {
     preview.rows = sourceItems.map((item) => ({
       source: item.path,
       old: item.name,
-      new: "导出",
+      new: t("wb.new.export"),
       status: "ready",
-      reason: `将写入 ${extractFormatLabel.value} 导出文件`,
+      reason: t("wb.reason.extractFormat", { format: extractFormatLabel.value }),
     }));
     preview.summary = { ready: sourceItems.length, conflict: 0, error: 0, unchanged: 0, skipped: 0 };
     return;
@@ -1555,7 +1760,7 @@ function renameFilters() {
 
 async function executeRename() {
   if (items.value.length === 0) {
-    ElMessage.warning(`请先添加要改名的${itemNoun.value}`);
+    ElMessage.warning(t("wb.warn.addFirst", { items: itemNoun.value }));
     return;
   }
   if (sampleInvalid.value) {
@@ -1567,26 +1772,26 @@ async function executeRename() {
     rename.cleanMode === "regex_replace" &&
     !rename.cleanPattern.trim()
   ) {
-    ElMessage.warning("请输入正则表达式");
+    ElMessage.warning(t("wb.warn.cleanRegex"));
     return;
   }
   if (rename.tab === "clean" && rename.cleanMode === "split_template") {
     if (!rename.splitDelimiter) {
-      ElMessage.warning("请输入分隔符");
+      ElMessage.warning(t("wb.warn.splitDelimiter"));
       return;
     }
     if (!rename.splitTemplate.trim()) {
-      ElMessage.warning("请输入重组模板，例如 {1}-{0}");
+      ElMessage.warning(t("wb.warn.splitTemplate"));
       return;
     }
   }
   if (rename.numbering.enabled && rename.numbering.seed.trim().length > 64) {
-    ElMessage.warning("随机种子不能超过 64 个字符");
+    ElMessage.warning(t("wb.warn.seedLength"));
     return;
   }
   const rules = currentRules.value;
   if (rules.length === 0) {
-    ElMessage.warning("当前没有启用的规则，请先设置改名方式或启用规则");
+    ElMessage.warning(t("wb.warn.noRules"));
     return;
   }
   const outputProblem = validateRenameOutput();
@@ -1602,25 +1807,38 @@ async function executeRename() {
     return;
   }
   if (preview.summary.conflict > 0 || preview.summary.error > 0) {
-    ElMessage.warning(`存在 ${blockerCount.value} 项冲突或错误，请先调整右侧设置或处理列表中的问题项`);
+    ElMessage.warning(t("wb.warn.conflicts", { n: blockerCount.value }));
     return;
   }
   if (preview.summary.ready === 0) {
-    ElMessage.info("当前列表没有可执行的改名项");
+    ElMessage.info(t("wb.info.noRenameItems"));
     return;
   }
   const actionLabel =
-    rename.saveMode === "move" ? "改名并移动" : rename.saveMode === "copy" ? "改名并另存" : "改名";
+    rename.saveMode === "move"
+      ? t("wb.result.actionMove")
+      : rename.saveMode === "copy"
+        ? t("wb.result.actionCopy")
+        : t("wb.result.actionRename");
   const sampleSuffix = sampleReduced.value
-    ? `（${sampleNotice.value}）`
+    ? t("wb.confirm.sampleSuffix", { notice: sampleNotice.value })
     : "";
+  const targetSuffix =
+    rename.saveMode === "inplace"
+      ? ""
+      : t("wb.confirm.targetSuffix", { dir: rename.saveDir.trim() });
   try {
     await ElMessageBox.confirm(
-      `将执行 ${preview.summary.ready} 项${actionLabel}${sampleSuffix}${rename.saveMode === "inplace" ? "" : `，目标目录：${rename.saveDir.trim()}`}。执行后可撤销，是否继续？`,
-      "确认执行改名",
+      t("wb.confirm.renameMsg", {
+        n: preview.summary.ready,
+        action: actionLabel,
+        sample: sampleSuffix,
+        target: targetSuffix,
+      }),
+      t("wb.confirm.renameTitle"),
       {
-        confirmButtonText: "执行改名",
-        cancelButtonText: "再检查一下",
+        confirmButtonText: t("wb.confirm.renameOk"),
+        cancelButtonText: t("wb.confirm.renameCancel"),
         type: "warning",
         distinguishCancelAndClose: true,
       },
@@ -1642,16 +1860,25 @@ async function executeRename() {
     );
     lastJob.value = job;
     if (job.state === "succeeded") {
-      resultText.value = `已完成 ${job.summary.done ?? 0} 项${actionLabel}${job.summary.unchanged ? `，${job.summary.unchanged} 项未变化` : ""}`;
+      resultText.value = t("wb.result.done", {
+        n: job.summary.done ?? 0,
+        action: actionLabel,
+        unchanged: job.summary.unchanged
+          ? t("wb.result.unchangedSuffix", { n: job.summary.unchanged })
+          : "",
+      });
       ElMessage.success(resultText.value);
       items.value = [];
       resetListOrder();
       preview.overrides = {};
     } else if (job.state === "partial") {
-      resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("wb.result.partial", {
+        done: job.summary.done ?? 0,
+        failed: job.summary.failed ?? 0,
+      });
       ElMessage.warning(resultText.value);
     } else {
-      resultText.value = `改名失败：${job.summary.failed ?? 0} 项`;
+      resultText.value = t("wb.result.failed", { n: job.summary.failed ?? 0 });
       ElMessage.error(resultText.value);
     }
   } catch (error) {
@@ -1681,7 +1908,7 @@ const timeForm = reactive({
 
 async function executeTime() {
   if (items.value.length === 0) {
-    ElMessage.warning(`请先添加要修改时间属性的${itemNoun.value}`);
+    ElMessage.warning(t("wb.warn.addFirstTime", { items: itemNoun.value }));
     return;
   }
   if (sampleInvalid.value) {
@@ -1696,26 +1923,36 @@ async function executeTime() {
     !timeForm.setModified &&
     !attributeChanged
   ) {
-    ElMessage.warning("请至少勾选一个要修改的时间或文件属性");
+    ElMessage.warning(t("wb.warn.pickTime"));
     return;
   }
   if (preview.loading || preview.rows.length === 0) {
     await runLivePreview();
   }
   if (preview.summary.error > 0) {
-    ElMessage.warning(`有 ${preview.summary.error} 项路径不存在或无法读取，无法修改`);
+    ElMessage.warning(t("wb.warn.noTimeItems", { n: preview.summary.error }));
     return;
   }
   if (preview.summary.ready === 0) {
-    ElMessage.info("当前列表没有可修改的项目");
+    ElMessage.info(t("wb.info.noTimeItems"));
     return;
   }
   try {
-    const sampleSuffix = sampleReduced.value ? `（${sampleNotice.value}）` : "";
+    const sampleSuffix = sampleReduced.value
+      ? t("wb.confirm.sampleSuffix", { notice: sampleNotice.value })
+      : "";
     await ElMessageBox.confirm(
-      `将修改 ${preview.summary.ready} 项${itemNoun.value}的时间或文件属性${sampleSuffix}；修改后不可撤销，是否继续？`,
-      "确认修改属性",
-      { confirmButtonText: "应用修改", cancelButtonText: "取消", type: "warning" },
+      t("wb.confirm.timeMsg", {
+        n: preview.summary.ready,
+        items: itemNoun.value,
+        sample: sampleSuffix,
+      }),
+      t("wb.confirm.timeTitle"),
+      {
+        confirmButtonText: t("wb.confirm.timeOk"),
+        cancelButtonText: t("wb.confirm.cancel"),
+        type: "warning",
+      },
     );
   } catch {
     return;
@@ -1752,7 +1989,12 @@ async function executeTime() {
       updated: number;
       failed: { path: string; message: string }[];
     };
-    resultText.value = `已更新 ${applied.updated} 项时间/文件属性${applied.failed.length ? `，${applied.failed.length} 项失败` : ""}`;
+    resultText.value = t("wb.info.timeDone", {
+      n: applied.updated,
+      failed: applied.failed.length
+        ? t("wb.info.timeDoneFailed", { n: applied.failed.length })
+        : "",
+    });
     if (applied.failed.length > 0) ElMessage.warning(resultText.value);
     else ElMessage.success(resultText.value);
     await runLivePreview();
@@ -1765,23 +2007,23 @@ async function executeTime() {
 
 /* ----------------------------- extract flow ------------------------- */
 
-const EXTRACT_FORMATS = [
+const EXTRACT_FORMATS = computed(() => [
   {
     value: "csv",
-    label: "CSV（Excel 可直接打开）",
-    hint: "导出为 UTF-8 CSV（含 BOM），可直接用 Excel/WPS 打开。",
+    label: t("wb.extract.format.csv"),
+    hint: t("wb.extract.hint.csv"),
   },
   {
     value: "txt",
-    label: "TXT（制表符分隔，UTF-8）",
-    hint: "导出为 UTF-8 TXT（含 BOM，制表符分隔），可用 Excel/WPS 导入或用文本编辑器打开。",
+    label: t("wb.extract.format.txt"),
+    hint: t("wb.extract.hint.txt"),
   },
   {
     value: "xlsx",
-    label: "XLSX（Excel/WPS 工作簿）",
-    hint: "导出为 XLSX 工作簿（首个工作表，所有列以文本写入），可直接用 Excel/WPS 打开。",
+    label: t("wb.extract.format.xlsx"),
+    hint: t("wb.extract.hint.xlsx"),
   },
-] as const;
+]);
 
 const extract = reactive({
   includeExtension: true,
@@ -1802,8 +2044,8 @@ const extractFormatLabel = computed(() => {
 
 const extractHint = computed(
   () =>
-    EXTRACT_FORMATS.find((item) => item.value === extract.format)?.hint ??
-    EXTRACT_FORMATS[0].hint,
+    EXTRACT_FORMATS.value.find((item) => item.value === extract.format)?.hint ??
+    EXTRACT_FORMATS.value[0].hint,
 );
 
 function extractFormatFromFile(file: string): string {
@@ -1823,11 +2065,11 @@ const extractResultFormat = computed(() =>
 
 async function startExtract() {
   if (items.value.length === 0) {
-    ElMessage.warning(`请先添加要提取的${itemNoun.value}`);
+    ElMessage.warning(t("wb.warn.addFirstExtract", { items: itemNoun.value }));
     return;
   }
   if (!extract.outputDir.trim()) {
-    ElMessage.warning("请填写输出目录");
+    ElMessage.warning(t("wb.warn.extractOutput"));
     return;
   }
   if (sampleInvalid.value) {
@@ -1849,8 +2091,14 @@ async function startExtract() {
       format,
     });
     extractResult.value = result;
-    const sampleSuffix = sampleReduced.value ? ` · ${sampleNotice.value}` : "";
-    resultText.value = `已导出 ${result.count} 条记录（${extractFormatFromFile(result.file)}）${sampleSuffix}`;
+    const sampleSuffix = sampleReduced.value
+      ? t("wb.info.extractDoneSample", { notice: sampleNotice.value })
+      : "";
+    resultText.value = t("wb.info.extractDone", {
+      n: result.count,
+      format: extractFormatFromFile(result.file),
+      sample: sampleSuffix,
+    });
     ElMessage.success(resultText.value);
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -1862,9 +2110,9 @@ async function startExtract() {
 async function copyText(value: string, label: string) {
   try {
     await navigator.clipboard.writeText(value);
-    ElMessage.success(`${label}已复制`);
+    ElMessage.success(t("wb.info.copied", { label }));
   } catch {
-    ElMessage.warning("复制失败，请手动选择复制");
+    ElMessage.warning(t("wb.warn.copyFailed"));
   }
 }
 
@@ -1874,9 +2122,9 @@ async function openOutputFolder() {
   const bridge = window.renamehubDesktop;
   if (bridge?.openFolder) {
     const result = await bridge.openFolder(folder);
-    if (result) ElMessage.error(`无法打开目录：${result}`);
+    if (result) ElMessage.error(t("wb.warn.openFolderFailed", { error: result }));
   } else {
-    await copyText(folder, "目录路径");
+    await copyText(folder, t("wb.label.dirPath"));
   }
 }
 
@@ -1951,25 +2199,33 @@ function scheduleMkdirPreview() {
 
 async function executeMkdir() {
   if (!mkdir.parent.trim()) {
-    ElMessage.warning("请选择创建目录");
+    ElMessage.warning(t("wb.warn.mkdirParent"));
     return;
   }
   await refreshMkdirPreview();
   if (mkdirPreview.value.length === 0) {
-    ElMessage.warning("请检查创建名称、数量与编号设置");
+    ElMessage.warning(t("wb.warn.mkdirParams"));
     return;
   }
-  const itemLabel = mkdir.kind === "file" ? "空文件" : "文件夹";
+  const itemLabel = mkdir.kind === "file" ? t("wb.mkdir.file") : t("wb.mkdir.folder");
   const readyCount = mkdirPreview.value.filter((entry) => !entry.exists).length;
   if (readyCount === 0) {
-    ElMessage.info(`目标目录中已存在全部同名${itemLabel}，无需创建`);
+    ElMessage.info(t("wb.info.mkdirExists", { item: itemLabel }));
     return;
   }
   try {
     await ElMessageBox.confirm(
-      `将在 ${mkdir.parent.trim()} 创建 ${readyCount} 个${itemLabel}；已存在的同名项会被跳过。是否继续？`,
-      `确认新建${itemLabel}`,
-      { confirmButtonText: `创建${itemLabel}`, cancelButtonText: "取消", type: "warning" },
+      t("wb.confirm.mkdirMsg", {
+        parent: mkdir.parent.trim(),
+        n: readyCount,
+        item: itemLabel,
+      }),
+      t("wb.confirm.mkdirTitle", { item: itemLabel }),
+      {
+        confirmButtonText: t("wb.confirm.mkdirOk", { item: itemLabel }),
+        cancelButtonText: t("wb.confirm.cancel"),
+        type: "warning",
+      },
     );
   } catch {
     return;
@@ -1977,7 +2233,13 @@ async function executeMkdir() {
   applying.value = true;
   try {
     const result = await makeFolders(mkdirRequest(false));
-    resultText.value = `已创建 ${result.created?.length ?? 0} 个${itemLabel}${result.existing?.length ? `，${result.existing.length} 个已存在` : ""}`;
+    resultText.value = t("wb.info.mkdirDone", {
+      n: result.created?.length ?? 0,
+      item: itemLabel,
+      existing: result.existing?.length
+        ? t("wb.info.mkdirExisting", { n: result.existing.length })
+        : "",
+    });
     ElMessage.success(resultText.value);
     await refreshMkdirPreview();
   } catch (error) {
@@ -2005,7 +2267,9 @@ function applyPresetFromRoute() {
   if (!preset) return;
   presetRules.value = preset.rules as PresetRule[];
   presetName.value = preset.name;
-  ElMessage.success(`已套用模板：${preset.name}`);
+  ruleOrder.value = [];
+  ruleDisabled.value = [];
+  ElMessage.success(t("wb.info.presetApplied", { name: preset.name }));
   void router.replace({ name: "files" });
 }
 
@@ -2015,8 +2279,40 @@ const activePreset = computed(
 
 // The single source of truth shown to the user: what will actually run.
 // A template simply fills this list with its pre-configured rules.
-const ruleOrder = ref<string[]>([]);
-const ruleDisabled = ref<string[]>([]);
+const RULE_STATE_STORAGE_KEY = "renamehub.ruleState.v1";
+
+function readStoredRuleState(): { order: string[]; disabled: string[] } {
+  try {
+    const raw = localStorage.getItem(RULE_STATE_STORAGE_KEY);
+    if (!raw) return { order: [], disabled: [] };
+    const parsed = JSON.parse(raw) as Record<string, { order?: unknown; disabled?: unknown }>;
+    const entry = parsed?.[mode.value];
+    const order = Array.isArray(entry?.order)
+      ? entry.order.filter((item): item is string => typeof item === "string")
+      : [];
+    const disabled = Array.isArray(entry?.disabled)
+      ? entry.disabled.filter((item): item is string => typeof item === "string")
+      : [];
+    return { order, disabled };
+  } catch {
+    return { order: [], disabled: [] };
+  }
+}
+
+function writeStoredRuleState() {
+  try {
+    const raw = localStorage.getItem(RULE_STATE_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    parsed[mode.value] = { order: ruleOrder.value, disabled: ruleDisabled.value };
+    localStorage.setItem(RULE_STATE_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Private mode or blocked storage: keep the in-memory order only.
+  }
+}
+
+const storedRuleState = readStoredRuleState();
+const ruleOrder = ref<string[]>(storedRuleState.order);
+const ruleDisabled = ref<string[]>(storedRuleState.disabled);
 
 const orderedManualEntries = computed(() => {
   const entries = buildRenameRuleEntries();
@@ -2055,9 +2351,9 @@ const currentRules = computed<ApiRule[]>(() =>
 
 const currentRuleSource = computed(() => {
   if (presetName.value && presetRules.value && presetRules.value.length > 0) {
-    return `模板「${presetName.value}」`;
+    return t("wb.rules.sourceTemplate", { name: presetName.value });
   }
-  return currentRuleItems.value.length > 0 ? "手动设置" : "未设置";
+  return currentRuleItems.value.length > 0 ? t("wb.rules.sourceManual") : t("wb.rules.sourceNone");
 });
 
 function moveRuleKey(key: string, delta: number) {
@@ -2068,6 +2364,63 @@ function moveRuleKey(key: string, delta: number) {
   const [moved] = keys.splice(index, 1);
   keys.splice(target, 0, moved);
   ruleOrder.value = keys;
+}
+
+const ruleDragKey = ref("");
+const ruleDragOverKey = ref("");
+
+function onRuleDragStart(event: DragEvent, key: string) {
+  if (!orderedManualEntries.value.some((entry) => entry.key === key)) {
+    event.preventDefault();
+    return;
+  }
+  ruleDragKey.value = key;
+  ruleDragOverKey.value = "";
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", key);
+  }
+}
+
+function onRuleDragOver(event: DragEvent, key: string) {
+  if (!ruleDragKey.value || ruleDragKey.value === key) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  if (ruleDragOverKey.value !== key) ruleDragOverKey.value = key;
+}
+
+function onRuleDragLeave(event: DragEvent, key: string) {
+  const next = event.relatedTarget as Node | null;
+  const current = event.currentTarget as HTMLElement | null;
+  if (next && current?.contains(next)) return;
+  if (ruleDragOverKey.value === key) ruleDragOverKey.value = "";
+}
+
+function reorderRuleKey(dragKey: string, targetKey: string) {
+  if (!dragKey || dragKey === targetKey) return;
+  const keys = orderedManualEntries.value.map((entry) => entry.key);
+  const from = keys.indexOf(dragKey);
+  const to = keys.indexOf(targetKey);
+  if (from < 0 || to < 0) return;
+  const [moved] = keys.splice(from, 1);
+  // Inserting at the original target index places the dragged rule after the
+  // target when moving down, and before it when moving up.
+  keys.splice(to, 0, moved);
+  ruleOrder.value = keys;
+}
+
+function onRuleDrop(event: DragEvent, targetKey: string) {
+  if (!ruleDragKey.value) return;
+  event.preventDefault();
+  const dragKey = ruleDragKey.value;
+  ruleDragKey.value = "";
+  ruleDragOverKey.value = "";
+  reorderRuleKey(dragKey, targetKey);
+}
+
+function onRuleDragEnd() {
+  ruleDragKey.value = "";
+  ruleDragOverKey.value = "";
 }
 
 function toggleRuleDisabled(key: string) {
@@ -2085,11 +2438,57 @@ function applyPreset(preset: RulePreset) {
   ruleDisabled.value = [];
   rename.tab = "templates";
   if (items.value.length === 0) {
-    ElMessage.success(`已套用模板：${preset.name}，请先添加文件`);
+    ElMessage.success(t("wb.info.presetAppliedAdd", { name: preset.name }));
     return;
   }
-  ElMessage.success(`已套用模板：${preset.name}`);
+  ElMessage.success(t("wb.info.presetApplied", { name: preset.name }));
   void runLivePreview();
+}
+
+/* --------------------------- row drag sort --------------------------- */
+
+function reorderItemPath(dragPath: string, targetPath: string) {
+  if (!dragPath || dragPath === targetPath) return;
+  const next = items.value.slice();
+  const from = next.findIndex((item) => item.path === dragPath);
+  const to = next.findIndex((item) => item.path === targetPath);
+  if (from < 0 || to < 0) return;
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  items.value = next;
+}
+
+function onRowDragStart(event: DragEvent, path: string) {
+  if (sortMode.value !== "manual") return;
+  rowDragPath.value = path;
+  rowDragOverPath.value = "";
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", path);
+  }
+}
+
+function onRowDragOver(event: DragEvent, path: string) {
+  if (!rowDragPath.value || rowDragPath.value === path) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  if (rowDragOverPath.value !== path) rowDragOverPath.value = path;
+}
+
+function onRowDragDrop(event: DragEvent, path: string) {
+  if (!rowDragPath.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const dragPath = rowDragPath.value;
+  rowDragPath.value = "";
+  rowDragOverPath.value = "";
+  reorderItemPath(dragPath, path);
+}
+
+function onRowDragEnd() {
+  rowDragPath.value = "";
+  rowDragOverPath.value = "";
 }
 
 async function applySelectionFromHub() {
@@ -2114,30 +2513,37 @@ async function applySelectionFromHub() {
 async function applyPathFromRoute() {
   const path = typeof route.query.path === "string" ? route.query.path : "";
   if (!path || isMkdir.value) return;
+  loadingList.value = true;
   try {
-    const page = await listDirectory(path, 0, 1000);
+    const { entries, hasMore } = await loadDirectoryPages(path);
+    if (hasMore) {
+      ElMessage.warning(t("wb.warn.listTruncated", { n: PATH_LOAD_LIMIT }));
+    }
     if (isMixed.value) {
-      const all: BatchItem[] = page.entries.map((entry) => batchItemFromEntry(entry));
+      const all: BatchItem[] = entries.map((entry) => batchItemFromEntry(entry));
       addBatchItems(all);
     } else if (isFolderMode.value) {
-      const folders: BatchItem[] = page.entries
+      const folders: BatchItem[] = entries
         .filter((entry) => entry.is_directory)
         .map((entry) => batchItemFromEntry(entry, true));
       addBatchItems(folders);
     } else {
-      const files: BatchItem[] = page.entries
+      const files: BatchItem[] = entries
         .filter((entry) => !entry.is_directory)
         .map((entry) => batchItemFromEntry(entry, false));
       addBatchItems(files);
     }
   } catch {
     // Ignore missing path hints.
+  } finally {
+    loadingList.value = false;
   }
 }
 
 onMounted(async () => {
   try {
     const home = await getHomeDirectory();
+    homePath.value = home.path;
     extract.outputDir = home.path;
     mkdir.parent = home.path;
     browser.path = home.path;
@@ -2267,6 +2673,7 @@ watch(
 watch(
   [presetRules, presetName, ruleOrder, ruleDisabled],
   () => {
+    writeStoredRuleState();
     preview.overrides = {};
     scheduleLivePreview();
   },
@@ -2300,7 +2707,11 @@ watch(
   () => extract.format,
   () => {
     extractResult.value = null;
-    if (isExtract.value && resultText.value.startsWith("已导出")) {
+    if (
+      isExtract.value &&
+      resultText.value &&
+      (resultText.value.startsWith("已导出") || resultText.value.startsWith("Exported"))
+    ) {
       resultText.value = "";
     }
     if (isExtract.value && items.value.length > 0) {
@@ -2327,6 +2738,12 @@ watch(
 onBeforeUnmount(() => {
   window.clearTimeout(mkdirTimer);
   window.clearTimeout(livePreviewTimer);
+  liveResizeObserver?.disconnect();
+  liveResizeObserver = null;
+  if (liveScrollFrame) {
+    window.cancelAnimationFrame(liveScrollFrame);
+    liveScrollFrame = 0;
+  }
 });
 
 function clearPreset() {
@@ -2341,24 +2758,24 @@ function clearPreset() {
       <section class="tool-center">
         <div class="center-head">
           <div class="center-title">
-            <h1>{{ isMkdir ? "文件夹" : itemNoun }} <span class="count">{{ isMkdir ? mkdirPreview.length : items.length }}</span></h1>
+            <h1>{{ isMkdir ? t("wb.item.folder") : itemNoun }} <span class="count">{{ isMkdir ? mkdirPreview.length : items.length }}</span></h1>
             <span v-if="isMkdir && mkdir.parent" class="center-sub" :title="mkdir.parent">{{ mkdir.parent }}</span>
-            <span v-else-if="!isMkdir && items.length > 0" class="center-sub">共 {{ items.length }} 项 · 调整右侧设置即实时预览，确认后执行</span>
+            <span v-else-if="!isMkdir && items.length > 0" class="center-sub">{{ t("wb.center.summary", { count: items.length }) }}</span>
           </div>
           <div class="center-actions">
             <template v-if="!isMkdir">
-              <label class="subfolder-toggle" title="添加文件夹时同时包含子文件夹">
+              <label class="subfolder-toggle" :title="t('wb.subfolder')">
                 <el-checkbox v-model="includeSubfolders" size="small" />
-                <span>包含子文件夹</span>
+                <span>{{ t("wb.subfolder") }}</span>
               </label>
-              <el-tooltip content="清空列表" placement="bottom">
-                <el-button :icon="Delete" :disabled="items.length === 0" aria-label="清空列表" @click="clearItems" />
+              <el-tooltip :content="t('wb.action.clear')" placement="bottom">
+                <el-button :icon="Delete" :disabled="items.length === 0" :aria-label="t('wb.action.clear')" @click="clearItems" />
               </el-tooltip>
-              <el-tooltip v-if="!isFolderMode" content="添加文件" placement="bottom">
-                <el-button :icon="Plus" aria-label="添加文件" @click="openBrowser('file')" />
+              <el-tooltip v-if="!isFolderMode" :content="t('wb.action.addFile')" placement="bottom">
+                <el-button :icon="Plus" :aria-label="t('wb.action.addFile')" @click="openBrowser('file')" />
               </el-tooltip>
-              <el-tooltip :content="isFolderMode || isMixed ? '添加文件夹' : '添加文件夹中的全部文件'" placement="bottom">
-                <el-button :icon="FolderAdd" :aria-label="isFolderMode || isMixed ? '添加文件夹' : '添加文件夹中的全部文件'" @click="openBrowser(isFolderMode || isMixed ? 'folder' : 'folder-files')" />
+              <el-tooltip :content="isFolderMode || isMixed ? t('wb.action.addFolder') : t('wb.action.addFolderFiles')" placement="bottom">
+                <el-button :icon="FolderAdd" :aria-label="isFolderMode || isMixed ? t('wb.action.addFolder') : t('wb.action.addFolderFiles')" @click="openBrowser(isFolderMode || isMixed ? 'folder' : 'folder-files')" />
               </el-tooltip>
             </template>
             <el-button
@@ -2377,39 +2794,39 @@ function clearPreset() {
           <el-icon><CircleCheck /></el-icon>
           <span>{{ resultText }}</span>
           <el-button v-if="lastJob && lastJob.can_undo" size="small" :icon="RefreshLeft" :loading="undoing" @click="undoLast">
-            撤销本次
+            {{ t("wb.action.undo") }}
           </el-button>
-          <el-button v-if="lastJob" size="small" text @click="router.push({ name: 'jobs', query: { job: lastJob.id } })">任务详情</el-button>
-          <button type="button" class="banner-close" aria-label="关闭提示" @click="resultText = ''">×</button>
+          <el-button v-if="lastJob" size="small" text @click="router.push({ name: 'jobs', query: { job: lastJob.id } })">{{ t("wb.action.jobDetail") }}</el-button>
+          <button type="button" class="banner-close" :aria-label="t('wb.action.closeBanner')" @click="resultText = ''">×</button>
         </div>
 
         <div v-if="isExtract && extractResult" class="result-banner is-info">
           <el-icon><Document /></el-icon>
           <span class="extract-format-tag">{{ extractResultFormat }}</span>
-          <span class="extract-file" :title="extractResult.file">已导出 {{ extractResult.count }} 条 → {{ extractResult.file }}</span>
-          <el-button size="small" :icon="CopyDocument" @click="copyText(extractResult.file, '文件路径')">复制路径</el-button>
-          <el-button size="small" @click="openOutputFolder">打开目录</el-button>
+          <span class="extract-file" :title="extractResult.file">{{ t("wb.extract.exported", { count: extractResult.count, file: extractResult.file }) }}</span>
+          <el-button size="small" :icon="CopyDocument" @click="copyText(extractResult.file, t('wb.label.filePath'))">{{ t("wb.action.copyPath") }}</el-button>
+          <el-button size="small" @click="openOutputFolder">{{ t("wb.action.openFolder") }}</el-button>
         </div>
 
         <!-- sort & sampling toolbar: drives list, live preview, execute and export -->
         <div v-if="!isMkdir && items.length > 0" class="list-toolbar">
           <div class="list-toolbar-main">
-            <label class="toolbar-label" for="sortMode">排序</label>
-            <select id="sortMode" v-model="sortMode" class="toolbar-select" aria-label="列表排序方式">
+            <label class="toolbar-label" for="sortMode">{{ t("wb.sort.label") }}</label>
+            <select id="sortMode" v-model="sortMode" class="toolbar-select" :aria-label="t('wb.sort.aria')">
               <option v-for="option in SORT_MODES" :key="option.value" :value="option.value">{{ option.label }}</option>
             </select>
-            <label class="toolbar-label" for="sampleCount">抽样</label>
+            <label class="toolbar-label" for="sampleCount">{{ t("wb.sample.label") }}</label>
             <input
               id="sampleCount"
               v-model="sampleInput"
               type="text"
               class="toolbar-input"
               inputmode="numeric"
-              placeholder="全部"
-              aria-label="抽样数量（仅前 N 项，留空或输入“全部”处理全部）"
-              title="仅处理前 N 项；留空或输入“全部”处理全部"
+              :placeholder="t('wb.sample.placeholder')"
+              :aria-label="t('wb.sample.aria')"
+              :title="t('wb.sample.title')"
             />
-            <span class="toolbar-hint">仅前 N 项；留空或填“全部”处理全部</span>
+            <span class="toolbar-hint">{{ t("wb.sample.hint") }}</span>
           </div>
           <div class="list-toolbar-status">
             <span v-if="sampleNotice" class="sample-notice">{{ sampleNotice }}</span>
@@ -2420,27 +2837,27 @@ function clearPreset() {
         <!-- live preview summary (rename / time / extract) -->
         <div v-if="!isMkdir && items.length > 0" class="live-bar" :class="{ 'is-loading': preview.loading }">
           <div class="preview-summary">
-            <span class="summary-pill is-ready">{{ preview.summary.ready }} {{ isTime ? "可修改" : isExtract ? "待提取" : "可执行" }}</span>
-            <span v-if="preview.summary.unchanged" class="summary-pill is-muted">{{ preview.summary.unchanged }} 未变化</span>
-            <span v-if="preview.summary.conflict" class="summary-pill is-conflict">{{ preview.summary.conflict }} 冲突</span>
-            <span v-if="preview.summary.error" class="summary-pill is-error">{{ preview.summary.error }} 错误</span>
-            <span v-if="preview.summary.skipped" class="summary-pill is-muted">{{ preview.summary.skipped }} 已过滤</span>
-            <span v-if="preview.loading" class="live-loading"><el-icon class="is-loading"><Loading /></el-icon>正在计算预览…</span>
+            <span class="summary-pill is-ready">{{ preview.summary.ready }} {{ isTime ? t("wb.live.readyTime") : isExtract ? t("wb.live.readyExtract") : t("wb.live.readyRename") }}</span>
+            <span v-if="preview.summary.unchanged" class="summary-pill is-muted">{{ preview.summary.unchanged }} {{ t("wb.live.unchanged") }}</span>
+            <span v-if="preview.summary.conflict" class="summary-pill is-conflict">{{ preview.summary.conflict }} {{ t("wb.live.conflict") }}</span>
+            <span v-if="preview.summary.error" class="summary-pill is-error">{{ preview.summary.error }} {{ t("wb.live.error") }}</span>
+            <span v-if="preview.summary.skipped" class="summary-pill is-muted">{{ preview.summary.skipped }} {{ t("wb.live.skipped") }}</span>
+            <span v-if="preview.loading" class="live-loading"><el-icon class="is-loading"><Loading /></el-icon>{{ t("wb.live.loading") }}</span>
           </div>
           <div v-if="preview.error" class="live-error">
             <el-icon><Warning /></el-icon>
             <span>{{ preview.error }}</span>
           </div>
           <div v-if="isRename && preview.rules.length > 0" class="preview-rules">
-            <span class="preview-rules-label">执行规则</span>
+            <span class="preview-rules-label">{{ t("wb.live.rulesLabel") }}</span>
             <span v-for="(rule, index) in preview.rules" :key="index" class="rule-chip">
               <span class="rule-chip-index">{{ index + 1 }}</span>
               <RuleSummary :rule="rule" />
             </span>
-            <span class="preview-rules-source">来源：{{ preview.ruleSource }}</span>
+            <span class="preview-rules-source">{{ t("wb.live.rulesSource", { source: preview.ruleSource }) }}</span>
           </div>
           <div v-else-if="isRename && !preview.loading && preview.rules.length === 0" class="live-hint">
-            在右侧选择模板或设置改名规则，列表会实时显示新名称；可直接在“新名称”列修改单项。
+            {{ t("wb.live.noRulesHint") }}
           </div>
         </div>
 
@@ -2448,22 +2865,22 @@ function clearPreset() {
         <template v-if="isMkdir">
           <div v-if="mkdirPreview.length === 0" class="empty-zone is-mkdir">
             <span class="empty-art"><el-icon><FolderAdd /></el-icon></span>
-            <strong>还没有预览</strong>
-            <p>在右侧设置创建目录、名称和编号规则后，这里会自动显示将创建的文件夹。</p>
+            <strong>{{ t("wb.empty.mkdirTitle") }}</strong>
+            <p>{{ t("wb.empty.mkdirBody") }}</p>
           </div>
           <div v-else class="batch-table">
             <div class="batch-row is-head">
               <span class="col-index">#</span>
-              <span class="col-name">文件夹名称</span>
-              <span class="col-path">位置</span>
-              <span class="col-status">状态</span>
+              <span class="col-name">{{ t("wb.mkdir.colName") }}</span>
+              <span class="col-path">{{ t("wb.mkdir.colPath") }}</span>
+              <span class="col-status">{{ t("wb.mkdir.colStatus") }}</span>
             </div>
             <div v-for="(entry, index) in mkdirPreview" :key="entry.name" class="batch-row">
               <span class="col-index">{{ index + 1 }}</span>
               <span class="col-name"><el-icon class="row-icon"><Folder /></el-icon>{{ entry.name }}</span>
               <span class="col-path" :title="mkdir.parent">{{ mkdir.parent }}</span>
               <span class="col-status">
-                <span class="status-tag" :class="entry.exists ? 'is-info' : 'is-success'">{{ entry.exists ? "已存在" : "待创建" }}</span>
+                <span class="status-tag" :class="entry.exists ? 'is-info' : 'is-success'">{{ entry.exists ? t("wb.mkdir.exists") : t("wb.mkdir.pending") }}</span>
               </span>
             </div>
           </div>
@@ -2473,67 +2890,86 @@ function clearPreset() {
         <template v-else>
           <div v-if="items.length === 0" class="empty-zone" :class="{ 'is-dragging': dragging }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
             <span class="empty-art"><el-icon><component :is="isFolderMode ? FolderOpened : isMixed ? FolderChecked : Document" /></el-icon></span>
-            <strong>点击添加 / 拖拽{{ itemNoun }}到此区域</strong>
+            <strong>{{ loadingList ? t("wb.empty.loading") : t("wb.empty.dropTitle", { items: itemNoun }) }}</strong>
             <p>
-              {{ isFolderMode ? "选择要批量处理的文件夹；" : isMixed ? "可同时选择文件和文件夹，按同一套规则一起改名；" : "选择要批量处理的文件；" }}
-              {{ isExtract ? `提取结果将导出为 ${extractFormatLabel} 文件。` : isTime ? "添加后会在列表中实时显示新的时间与属性。" : isMixed ? "文件和文件夹可改成同一名称（如文件 报告.pdf 与文件夹 报告）。" : "支持插入、替换、删除、编号与导入名称表；列表实时预览新名称。" }}
+              {{ isFolderMode ? t("wb.empty.body.folder") : isMixed ? t("wb.empty.body.mixed") : t("wb.empty.body.file") }}
+              {{ isExtract ? t("wb.empty.body.extract", { format: extractFormatLabel }) : isTime ? t("wb.empty.body.time") : isMixed ? t("wb.empty.body.mixedRename") : t("wb.empty.body.rename") }}
             </p>
             <div class="empty-actions">
-              <el-button v-if="!isFolderMode" type="primary" plain :icon="Plus" @click="openBrowser('file')">添加文件</el-button>
+              <el-button v-if="!isFolderMode" type="primary" plain :icon="Plus" @click="openBrowser('file')">{{ t("wb.empty.addFile") }}</el-button>
               <el-button type="primary" plain :icon="FolderAdd" @click="openBrowser(isFolderMode || isMixed ? 'folder' : 'folder-files')">
-                {{ isFolderMode || isMixed ? "添加文件夹" : "添加文件夹中的文件" }}
+                {{ isFolderMode || isMixed ? t("wb.empty.addFolder") : t("wb.empty.addFolderFiles") }}
               </el-button>
             </div>
           </div>
-          <div v-else class="batch-table live-table" :class="{ 'is-dragging': dragging }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
-            <div class="batch-row is-head live-row">
+          <div v-else ref="liveScrollRef" class="batch-table live-table" :class="{ 'is-dragging': dragging }" @scroll.passive="onLiveScroll" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+            <div ref="liveHeadRef" class="batch-row is-head live-row">
               <span class="col-index">#</span>
-              <span class="col-old">原名称</span>
-              <span v-if="isTime" class="col-current">当前时间 / 属性</span>
-              <span v-if="isTime" class="col-new">新时间 / 属性</span>
-              <span v-else-if="isExtract" class="col-new">提取内容</span>
-              <span v-else class="col-new">新名称</span>
-              <span class="col-status">状态</span>
-              <span class="col-action">操作</span>
+              <span class="col-old">{{ t("wb.col.old") }}</span>
+              <span v-if="isTime" class="col-current">{{ t("wb.col.current") }}</span>
+              <span v-if="isTime" class="col-new">{{ t("wb.col.newTime") }}</span>
+              <span v-else-if="isExtract" class="col-new">{{ t("wb.col.extract") }}</span>
+              <span v-else class="col-new">{{ t("wb.col.newName") }}</span>
+              <span class="col-status">{{ t("wb.col.status") }}</span>
+              <span class="col-action">{{ t("wb.col.action") }}</span>
             </div>
-            <div
-              v-for="(item, index) in effectiveItems"
-              :key="item.path"
-              class="batch-row live-row preview-row"
-              :class="previewRowClass(item.path)"
-            >
-              <span class="col-index">{{ index + 1 }}</span>
-              <span class="col-old" :title="item.path">
-                <el-icon class="row-icon"><component :is="item.is_directory ? Folder : Document" /></el-icon>
-                <span class="old-copy">
-                  <span class="name-text" :title="item.name">{{ item.name }}</span>
-                  <span class="name-sub" :title="item.path">{{ item.path }}</span>
-                  <span v-if="itemMeta(item)" class="name-meta" :title="itemMeta(item)">{{ itemMeta(item) }}</span>
-                </span>
-              </span>
-              <span v-if="isTime" class="col-current" :title="previewRowFor(item.path)?.old || ''">{{ previewRowFor(item.path)?.old || "—" }}</span>
-              <span class="col-new" :title="inlineNewValue(item)">
-                <el-input
-                  v-if="isPreviewEditable(item)"
-                  v-model="inlineRow(item)!.new"
-                  size="small"
-                  class="preview-name-input"
-                  @change="onInlineNameChange(item, inlineRow(item)!.new)"
-                />
-                <span v-else class="new-text" :class="{ 'is-muted': previewRowFor(item.path)?.status === 'skipped' }">{{ inlineNewValue(item) }}</span>
-              </span>
-              <span class="col-status">
-                <span class="status-tag" :class="inlineStatusClass(item.path)">{{ inlineStatusLabel(item.path) }}</span>
-                <span v-if="previewRowFor(item.path)?.reason" class="status-reason" :title="previewRowFor(item.path)?.reason">{{ previewRowFor(item.path)?.reason }}</span>
-                <span v-else-if="preview.loading" class="status-reason">计算中…</span>
-              </span>
-              <span class="col-action">
-                <el-tooltip content="从列表移除" placement="top">
-                  <button type="button" class="row-remove" aria-label="从列表移除" @click="removeItem(item.path)">
-                    <el-icon><Delete /></el-icon>
-                  </button>
-                </el-tooltip>
-              </span>
+            <div class="virtual-spacer" :style="{ height: `${virtualRange.totalHeight}px` }">
+              <div class="virtual-window" :style="{ transform: `translate3d(0, ${virtualRange.offset}px, 0)` }">
+                <div
+                  v-for="(item, index) in visibleLiveItems"
+                  :key="item.path"
+                  class="batch-row live-row preview-row"
+                  :class="[previewRowClass(item.path), { 'is-row-dragging': rowDragPath === item.path, 'is-row-drag-over': rowDragOverPath === item.path }]"
+                  :data-row-index="virtualRange.start + index"
+                  :data-row-number="virtualRange.start + index + 1"
+                  :style="{ height: `${VIRTUAL_ROW_HEIGHT}px` }"
+                  @dragover="onRowDragOver($event, item.path)"
+                  @drop="onRowDragDrop($event, item.path)"
+                >
+                  <span class="col-index">{{ virtualRange.start + index + 1 }}</span>
+                  <span class="col-old" :title="item.path">
+                    <el-icon class="row-icon"><component :is="item.is_directory ? Folder : Document" /></el-icon>
+                    <span class="old-copy">
+                      <span class="name-text" :title="item.name">{{ item.name }}</span>
+                      <span class="name-sub" :title="item.path">{{ item.path }}</span>
+                      <span v-if="itemMeta(item)" class="name-meta" :title="itemMeta(item)">{{ itemMeta(item) }}</span>
+                    </span>
+                  </span>
+                  <span v-if="isTime" class="col-current" :title="previewRowFor(item.path)?.old || ''">{{ previewRowFor(item.path)?.old || "—" }}</span>
+                  <span class="col-new" :title="inlineNewValue(item)">
+                    <el-input
+                      v-if="isPreviewEditable(item)"
+                      v-model="inlineRow(item)!.new"
+                      size="small"
+                      class="preview-name-input"
+                      @change="onInlineNameChange(item, inlineRow(item)!.new)"
+                    />
+                    <span v-else class="new-text" :class="{ 'is-muted': previewRowFor(item.path)?.status === 'skipped' }">{{ inlineNewValue(item) }}</span>
+                  </span>
+                  <span class="col-status">
+                    <span class="status-tag" :class="inlineStatusClass(item.path)">{{ inlineStatusLabel(item.path) }}</span>
+                    <span v-if="previewRowFor(item.path)?.reason" class="status-reason" :title="previewRowFor(item.path)?.reason">{{ previewRowFor(item.path)?.reason }}</span>
+                    <span v-else-if="preview.loading" class="status-reason">{{ t("wb.reason.loading") }}</span>
+                  </span>
+                  <span class="col-action">
+                    <el-tooltip v-if="sortMode === 'manual'" :content="t('wb.action.dragRow')" placement="top">
+                      <button
+                        type="button"
+                        class="row-drag"
+                        draggable="true"
+                        :aria-label="t('wb.action.dragRow')"
+                        @dragstart.stop="onRowDragStart($event, item.path)"
+                        @dragend.stop="onRowDragEnd"
+                      >⋮⋮</button>
+                    </el-tooltip>
+                    <el-tooltip :content="t('wb.action.remove')" placement="top">
+                      <button type="button" class="row-remove" :aria-label="t('wb.action.remove')" @click="removeItem(item.path)">
+                        <el-icon><Delete /></el-icon>
+                      </button>
+                    </el-tooltip>
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
         </template>
@@ -2543,10 +2979,10 @@ function clearPreset() {
         <div class="panel-head">
           <div class="panel-title">
             <el-icon><component :is="isMkdir ? FolderAdd : isExtract ? Download : isTime ? Clock : VideoPlay" /></el-icon>
-            <span>{{ isMkdir ? "新建文件夹" : isExtract ? "提取设置" : isTime ? `${itemNoun}属性` : "工作台" }}</span>
+            <span>{{ isMkdir ? t("wb.panel.mkdir") : isExtract ? t("wb.panel.extract") : isTime ? t("wb.panel.time", { items: itemNoun }) : t("wb.panel.workbench") }}</span>
           </div>
-          <el-tooltip v-if="isRename" content="重置右侧设置" placement="bottom">
-            <button type="button" class="panel-reset" aria-label="重置设置" @click="resetRenamePanel">
+          <el-tooltip v-if="isRename" :content="t('wb.panel.reset')" placement="bottom">
+            <button type="button" class="panel-reset" :aria-label="t('wb.panel.reset')" @click="resetRenamePanel">
               <el-icon><Refresh /></el-icon>
             </button>
           </el-tooltip>
@@ -2556,10 +2992,10 @@ function clearPreset() {
         <template v-if="isRename">
           <div v-if="presetName" class="preset-banner">
             <el-icon><InfoFilled /></el-icon>
-            <span>当前使用模板：{{ presetName }}（下方“当前规则”即模板内容；修改任意设置会改为手动规则并取消模板）</span>
+            <span>{{ t("wb.panel.presetBanner", { name: presetName }) }}</span>
             <button type="button" class="banner-close" @click="clearPreset">×</button>
           </div>
-          <div class="panel-tabs" role="tablist" aria-label="改名方式">
+          <div class="panel-tabs" role="tablist" :aria-label="t('wb.panel.tabsAria')">
             <button
               v-for="tab in renameTabs"
               :key="tab.key"
@@ -2576,34 +3012,45 @@ function clearPreset() {
 
           <div class="current-rules" :class="{ 'is-empty': currentRules.length === 0 }">
             <div class="current-rules-head">
-              <span class="current-rules-label">当前规则</span>
+              <span class="current-rules-label">{{ t("wb.rules.current") }}</span>
               <span class="current-rules-source">{{ currentRuleSource }}</span>
-              <span class="current-rules-count">{{ currentRules.length }} 条</span>
+              <span class="current-rules-count">{{ t("wb.rules.count", { n: currentRules.length }) }}</span>
             </div>
             <div v-if="currentRuleItems.length > 0" class="current-rules-list">
               <span
                 v-for="(item, index) in currentRuleItems"
                 :key="item.key"
                 class="rule-chip"
-                :class="{ 'is-disabled': item.disabled }"
+                :class="{
+                  'is-disabled': item.disabled,
+                  'is-dragging': ruleDragKey === item.key,
+                  'is-drag-over': ruleDragOverKey === item.key && ruleDragKey !== item.key,
+                }"
+                :draggable="item.editable"
+                :title="item.editable ? t('wb.rules.dragHint') : undefined"
+                @dragstart="onRuleDragStart($event, item.key)"
+                @dragover="onRuleDragOver($event, item.key)"
+                @dragleave="onRuleDragLeave($event, item.key)"
+                @drop="onRuleDrop($event, item.key)"
+                @dragend="onRuleDragEnd"
               >
                 <el-checkbox
                   v-if="item.editable"
                   :model-value="!item.disabled"
                   size="small"
-                  :aria-label="item.disabled ? '启用规则' : '停用规则'"
+                  :aria-label="item.disabled ? t('wb.rules.enable') : t('wb.rules.disable')"
                   @change="toggleRuleDisabled(item.key)"
                 />
                 <span class="rule-chip-index">{{ index + 1 }}</span>
                 <RuleSummary :rule="item.rule" />
-                <span v-if="item.disabled" class="rule-disabled-tag">已停用</span>
+                <span v-if="item.disabled" class="rule-disabled-tag">{{ t("wb.rules.disabledTag") }}</span>
                 <span v-if="item.editable" class="rule-order-actions">
                   <button
                     type="button"
                     class="rule-order-button"
                     :disabled="index === 0"
-                    aria-label="上移规则"
-                    title="上移规则"
+                    :aria-label="t('wb.rules.moveUp')"
+                    :title="t('wb.rules.moveUp')"
                     @click="moveRuleKey(item.key, -1)"
                   >
                     ↑
@@ -2612,8 +3059,8 @@ function clearPreset() {
                     type="button"
                     class="rule-order-button"
                     :disabled="index === currentRuleItems.length - 1"
-                    aria-label="下移规则"
-                    title="下移规则"
+                    :aria-label="t('wb.rules.moveDown')"
+                    :title="t('wb.rules.moveDown')"
                     @click="moveRuleKey(item.key, 1)"
                   >
                     ↓
@@ -2621,18 +3068,18 @@ function clearPreset() {
                 </span>
               </span>
             </div>
-            <p v-else class="current-rules-empty">在下方页签选择改名方式，或从“模板”页签选一个场景。</p>
+            <p v-else class="current-rules-empty">{{ t("wb.rules.empty") }}</p>
           </div>
 
           <div class="panel-scroll">
             <div v-if="rename.tab === 'templates'" class="panel-section template-panel">
               <p class="p-hint">
-                模板 = 一组预先配好的规则。套用后这些规则立即成为“当前规则”并自动预览；到其他页签修改设置会改为手动规则（模板取消），不会叠加。
+                {{ t("wb.templates.hint") }}
               </p>
               <div v-if="activePreset" class="template-active">
                 <div class="template-active-head">
-                  <strong>已套用：{{ activePreset.name }}</strong>
-                  <button type="button" class="btn-link" @click="clearPreset">取消模板</button>
+                  <strong>{{ t("wb.rules.templateActive", { name: activePreset.name }) }}</strong>
+                  <button type="button" class="btn-link" @click="clearPreset">{{ t("wb.rules.templateCancel") }}</button>
                 </div>
                 <div class="template-active-rules">
                   <span v-for="(rule, index) in activePreset.rules" :key="index" class="rule-chip">
@@ -2641,7 +3088,7 @@ function clearPreset() {
                   </span>
                 </div>
                 <div class="template-active-actions">
-                  <el-button type="primary" plain size="small" :loading="preview.loading" @click="runLivePreview">刷新预览</el-button>
+                  <el-button type="primary" plain size="small" :loading="preview.loading" @click="runLivePreview">{{ t("wb.rules.templateRefresh") }}</el-button>
                 </div>
               </div>
               <div class="template-list">
@@ -2657,169 +3104,169 @@ function clearPreset() {
                   <span class="template-item-name">{{ preset.name }}</span>
                   <span class="template-item-tagline">{{ preset.tagline }}</span>
                   <span class="template-item-example">{{ preset.example.before }} → {{ preset.example.after }}</span>
-                  <span class="template-item-cta">{{ presetName === preset.name ? "已套用 · 点击重新预览" : "使用此模板 →" }}</span>
+                  <span class="template-item-cta">{{ presetName === preset.name ? t("wb.rules.templateReuse") : t("wb.rules.templateUse") }}</span>
                 </button>
               </div>
             </div>
 
             <div v-else-if="rename.tab === 'custom'" class="panel-section">
-              <label class="p-label" for="customName">新文件名</label>
+              <label class="p-label" for="customName">{{ t("wb.field.newName") }}</label>
               <el-input
                 id="customName"
                 v-model="rename.customName"
                 type="textarea"
                 :rows="3"
                 resize="none"
-                placeholder="输入新文件名；留空表示保留原名，可配合下方编号、大小写等"
+                :placeholder="t('wb.field.newNamePlaceholder')"
               />
               <p class="p-hint">
-                支持变量：{name} 原名、{ext} 扩展名、{parent} 父文件夹名、{ancestor} 上上级文件夹名、{depth} 目录深度、{relpath} 相对目录路径、{index} 序号、{counter} 计数器、{counter:parent} 按目录重置的计数器、{uuid} 随机 UUID、{date} 日期、{size} 大小、{pinyin} 拼音、{meta:title} 标题、{meta:author} 作者、{meta:created} 创建日期。
+                {{ t("wb.field.varsHint") }}
               </p>
               <label class="p-check">
                 <el-checkbox v-model="rename.numbering.onlyNumber" :disabled="!rename.numbering.enabled" />
-                <span>仅使用编号作为文件名</span>
+                <span>{{ t("wb.field.onlyNumber") }}</span>
               </label>
             </div>
 
             <div v-else-if="rename.tab === 'insert'" class="panel-section">
-              <div class="p-label">位置</div>
+              <div class="p-label">{{ t("wb.field.position") }}</div>
               <div class="p-radio-row">
-                <label class="p-radio"><input v-model="rename.insertPosition" type="radio" value="prefix" /><span>开头</span></label>
-                <label class="p-radio"><input v-model="rename.insertPosition" type="radio" value="suffix" /><span>末尾</span></label>
+                <label class="p-radio"><input v-model="rename.insertPosition" type="radio" value="prefix" /><span>{{ t("wb.field.start") }}</span></label>
+                <label class="p-radio"><input v-model="rename.insertPosition" type="radio" value="suffix" /><span>{{ t("wb.field.end") }}</span></label>
               </div>
-              <label class="p-label" for="insertText">插入内容</label>
-              <el-input id="insertText" v-model="rename.insertText" type="textarea" :rows="3" resize="none" placeholder="输入要插入的文本" />
+              <label class="p-label" for="insertText">{{ t("wb.field.insertText") }}</label>
+              <el-input id="insertText" v-model="rename.insertText" type="textarea" :rows="3" resize="none" :placeholder="t('wb.field.insertPlaceholder')" />
             </div>
 
             <div v-else-if="rename.tab === 'replace'" class="panel-section">
               <div class="p-field">
-                <label class="p-label" for="findText">查找内容</label>
-                <el-input id="findText" v-model="rename.findText" placeholder="输入查找内容" clearable />
+                <label class="p-label" for="findText">{{ t("wb.field.find") }}</label>
+                <el-input id="findText" v-model="rename.findText" :placeholder="t('wb.field.findPlaceholder')" clearable />
               </div>
               <div class="p-field">
-                <label class="p-label" for="replaceText">替换内容</label>
-                <el-input id="replaceText" v-model="rename.replaceText" placeholder="输入替换内容" clearable />
+                <label class="p-label" for="replaceText">{{ t("wb.field.replace") }}</label>
+                <el-input id="replaceText" v-model="rename.replaceText" :placeholder="t('wb.field.replacePlaceholder')" clearable />
               </div>
               <label class="p-check">
                 <el-checkbox v-model="rename.swapDelimiter" />
-                <span>根据分隔符对调内容</span>
+                <span>{{ t("wb.field.swapDelimiter") }}</span>
               </label>
               <div v-if="rename.swapDelimiter" class="p-field">
-                <label class="p-label" for="swapSeparator">分隔符</label>
-                <el-input id="swapSeparator" v-model="rename.swapSeparator" maxlength="8" placeholder="例如 -" />
-                <p class="p-hint">例如：项目-报告 → 报告-项目</p>
+                <label class="p-label" for="swapSeparator">{{ t("wb.field.delimiter") }}</label>
+                <el-input id="swapSeparator" v-model="rename.swapSeparator" maxlength="8" :placeholder="t('wb.field.delimiterPlaceholder')" />
+                <p class="p-hint">{{ t("wb.field.swapHint") }}</p>
               </div>
             </div>
 
             <div v-else-if="rename.tab === 'delete'" class="panel-section">
-              <div class="p-label">删除方式</div>
+              <div class="p-label">{{ t("wb.field.deleteMode") }}</div>
               <div class="p-radio-row">
-                <label class="p-radio"><input v-model="rename.deleteMode" type="radio" value="content" /><span>指定内容</span></label>
-                <label class="p-radio"><input v-model="rename.deleteMode" type="radio" value="position" /><span>指定位置</span></label>
+                <label class="p-radio"><input v-model="rename.deleteMode" type="radio" value="content" /><span>{{ t("wb.field.deleteContent") }}</span></label>
+                <label class="p-radio"><input v-model="rename.deleteMode" type="radio" value="position" /><span>{{ t("wb.field.deletePosition") }}</span></label>
               </div>
               <template v-if="rename.deleteMode === 'content'">
-                <label class="p-label" for="deleteContent">删除内容</label>
-                <el-input id="deleteContent" v-model="rename.deleteContent" type="textarea" :rows="3" resize="none" placeholder="输入要删除的文字" />
+                <label class="p-label" for="deleteContent">{{ t("wb.field.deleteText") }}</label>
+                <el-input id="deleteContent" v-model="rename.deleteContent" type="textarea" :rows="3" resize="none" :placeholder="t('wb.field.deleteTextPlaceholder')" />
               </template>
               <template v-else>
                 <div class="p-grid-2">
                   <div class="p-field">
-                    <label class="p-label" for="deleteStart">起始位置</label>
+                    <label class="p-label" for="deleteStart">{{ t("wb.field.deleteStart") }}</label>
                     <el-input-number id="deleteStart" v-model="rename.deleteStart" :min="1" :max="9999" controls-position="right" />
                   </div>
                   <div class="p-field">
-                    <label class="p-label" for="deleteLength">删除字符数</label>
+                    <label class="p-label" for="deleteLength">{{ t("wb.field.deleteLength") }}</label>
                     <el-input-number id="deleteLength" v-model="rename.deleteLength" :min="1" :max="9999" controls-position="right" />
                   </div>
                 </div>
-                <p class="p-hint">从文件名开头第 N 个字符起删除 M 个字符。</p>
+                <p class="p-hint">{{ t("wb.field.deletePositionHint") }}</p>
               </template>
             </div>
 
             <div v-else-if="rename.tab === 'clean'" class="panel-section">
               <div class="p-field">
-                <label class="p-label" for="cleanMode">清理方式</label>
+                <label class="p-label" for="cleanMode">{{ t("wb.field.cleanMode") }}</label>
                 <el-select id="cleanMode" v-model="rename.cleanMode">
-                  <el-option label="去掉开头编号（如 001-、02_）" value="strip_prefix" />
-                  <el-option label="去掉结尾编号（如 -01、_v2）" value="strip_suffix" />
-                  <el-option label="去掉首尾空格" value="trim" />
-                  <el-option label="按所在文件夹名重命名" value="parent_name" />
-                  <el-option label="按分隔符拆分并重组（高级）" value="split_template" />
-                  <el-option label="正则替换（高级）" value="regex_replace" />
+                  <el-option :label="t('wb.clean.stripPrefix')" value="strip_prefix" />
+                  <el-option :label="t('wb.clean.stripSuffix')" value="strip_suffix" />
+                  <el-option :label="t('wb.clean.trim')" value="trim" />
+                  <el-option :label="t('wb.clean.parentName')" value="parent_name" />
+                  <el-option :label="t('wb.clean.splitTemplate')" value="split_template" />
+                  <el-option :label="t('wb.clean.regex')" value="regex_replace" />
                 </el-select>
               </div>
               <template v-if="rename.cleanMode === 'strip_prefix' || rename.cleanMode === 'strip_suffix'">
                 <p class="p-hint">
-                  {{ rename.cleanMode === "strip_prefix" ? "默认去掉开头的数字编号与分隔符；无需填写，直接预览。" : "默认去掉结尾的数字编号与分隔符；无需填写，直接预览。" }}
+                  {{ rename.cleanMode === "strip_prefix" ? t("wb.clean.stripPrefixHint") : t("wb.clean.stripSuffixHint") }}
                 </p>
                 <div class="p-field">
-                  <label class="p-label" for="cleanPattern">匹配规则（可选）</label>
-                  <el-input id="cleanPattern" v-model="rename.cleanPattern" class="mono-input" placeholder="留空使用默认规则；填写则按正则匹配" clearable />
+                  <label class="p-label" for="cleanPattern">{{ t("wb.clean.patternOptional") }}</label>
+                  <el-input id="cleanPattern" v-model="rename.cleanPattern" class="mono-input" :placeholder="t('wb.clean.patternPlaceholder')" clearable />
                 </div>
               </template>
               <template v-else-if="rename.cleanMode === 'trim'">
                 <div class="p-field">
-                  <div class="p-label">去除位置</div>
+                  <div class="p-label">{{ t("wb.clean.trimPosition") }}</div>
                   <div class="p-radio-row">
-                    <label class="p-radio"><input v-model="rename.cleanTrimMode" type="radio" value="both" /><span>首尾</span></label>
-                    <label class="p-radio"><input v-model="rename.cleanTrimMode" type="radio" value="start" /><span>开头</span></label>
-                    <label class="p-radio"><input v-model="rename.cleanTrimMode" type="radio" value="end" /><span>结尾</span></label>
+                    <label class="p-radio"><input v-model="rename.cleanTrimMode" type="radio" value="both" /><span>{{ t("wb.clean.both") }}</span></label>
+                    <label class="p-radio"><input v-model="rename.cleanTrimMode" type="radio" value="start" /><span>{{ t("wb.clean.start") }}</span></label>
+                    <label class="p-radio"><input v-model="rename.cleanTrimMode" type="radio" value="end" /><span>{{ t("wb.clean.end") }}</span></label>
                   </div>
                 </div>
               </template>
               <template v-else-if="rename.cleanMode === 'parent_name'">
-                <p class="p-hint">保留扩展名，把名称替换为所在文件夹的名称；适合按项目文件夹归档资料。</p>
+                <p class="p-hint">{{ t("wb.clean.parentHint") }}</p>
               </template>
               <template v-else-if="rename.cleanMode === 'split_template'">
                 <div class="p-field">
-                  <label class="p-label" for="splitDelimiter">分隔符</label>
-                  <el-input id="splitDelimiter" v-model="rename.splitDelimiter" maxlength="16" placeholder="例如 - 或 _ 或 、" clearable />
-                  <p class="p-hint">按字面分隔符拆分文件名主体；连续分隔符会保留空字段，例如 a--b 拆成 {0}=a、{1}=空、{2}=b。</p>
+                  <label class="p-label" for="splitDelimiter">{{ t("wb.field.delimiter") }}</label>
+                  <el-input id="splitDelimiter" v-model="rename.splitDelimiter" maxlength="16" :placeholder="t('wb.clean.splitDelimiterPlaceholder')" clearable />
+                  <p class="p-hint">{{ t("wb.clean.splitDelimiterHint") }}</p>
                 </div>
                 <div class="p-field">
-                  <label class="p-label" for="splitTemplate">重组模板</label>
-                  <el-input id="splitTemplate" v-model="rename.splitTemplate" class="mono-input" placeholder="例如 {1}-{0}" clearable />
-                  <p class="p-hint">用 {0}、{1}、{2}… 引用拆分后的字段，支持任意多段。例如 项目-报告-2026 → {1}-{0} 得到 报告-项目-2026。</p>
+                  <label class="p-label" for="splitTemplate">{{ t("wb.clean.splitTemplateLabel") }}</label>
+                  <el-input id="splitTemplate" v-model="rename.splitTemplate" class="mono-input" :placeholder="t('wb.clean.splitTemplatePlaceholder')" clearable />
+                  <p class="p-hint">{{ t("wb.clean.splitTemplateHint") }}</p>
                 </div>
                 <label class="p-check">
                   <el-checkbox v-model="rename.splitTrim" />
-                  <span>去除每个字段首尾空格</span>
+                  <span>{{ t("wb.clean.splitTrim") }}</span>
                 </label>
               </template>
               <template v-else>
                 <div class="p-field">
-                  <label class="p-label" for="cleanRegex">正则表达式</label>
-                  <el-input id="cleanRegex" v-model="rename.cleanPattern" class="mono-input" placeholder="例如 ^([0-9]+)-(.+)$" clearable />
+                  <label class="p-label" for="cleanRegex">{{ t("wb.clean.regexLabel") }}</label>
+                  <el-input id="cleanRegex" v-model="rename.cleanPattern" class="mono-input" :placeholder="t('wb.clean.regexPlaceholder')" clearable />
                 </div>
                 <div class="p-field">
-                  <label class="p-label" for="cleanReplacement">替换为</label>
-                  <el-input id="cleanReplacement" v-model="rename.cleanReplacement" class="mono-input" placeholder="例如 $2-$1" clearable />
+                  <label class="p-label" for="cleanReplacement">{{ t("wb.clean.replacement") }}</label>
+                  <el-input id="cleanReplacement" v-model="rename.cleanReplacement" class="mono-input" :placeholder="t('wb.clean.replacementPlaceholder')" clearable />
                 </div>
-                <p class="p-hint">使用 $1、$2 引用捕获组。</p>
+                <p class="p-hint">{{ t("wb.clean.regexHint") }}</p>
               </template>
             </div>
 
             <div v-else class="panel-section">
               <div class="p-field">
-                <label class="p-label" for="importMode">导入方式</label>
+                <label class="p-label" for="importMode">{{ t("wb.import.mode") }}</label>
                 <el-select id="importMode" v-model="rename.importMode">
-                  <el-option label="按顺序对应（每行一个新名称）" value="list" />
-                  <el-option label="按旧名映射（每行 旧名=>新名）" value="map" />
+                  <el-option :label="t('wb.import.modeList')" value="list" />
+                  <el-option :label="t('wb.import.modeMap')" value="map" />
                 </el-select>
               </div>
-              <label class="p-label" for="importNames">导入内容</label>
+              <label class="p-label" for="importNames">{{ t("wb.import.content") }}</label>
               <el-input
                 id="importNames"
                 v-model="rename.importNames"
                 type="textarea"
                 :rows="7"
                 resize="none"
-                :placeholder="rename.importMode === 'map' ? '每行：旧名=>新名，例如 001-报告.pdf=>报告.pdf' : '每行一个名称，按列表顺序对应文件'"
+                :placeholder="rename.importMode === 'map' ? t('wb.import.placeholderMap') : t('wb.import.placeholderList')"
               />
               <p class="p-hint">
-                支持 CSV / TXT / XLSX / JSON：单列按顺序对应；两列（旧名、新名）自动按旧名映射；JSON 支持字符串数组或 {"旧名":"新名"}。
+                {{ t("wb.import.hint") }}
               </p>
-              <el-button :icon="Upload" @click="importFromText">导入 CSV / TXT / XLSX / JSON</el-button>
+              <el-button :icon="Upload" @click="importFromText">{{ t("wb.import.button") }}</el-button>
               <input ref="importFileInput" type="file" accept=".csv,.txt,.xlsx,.json,text/csv,text/plain,application/json" hidden @change="onImportFileChange" />
             </div>
 
@@ -2827,29 +3274,29 @@ function clearPreset() {
 
             <div class="panel-section">
               <div class="p-field">
-                <label class="p-label" for="caseMode">大小写转换</label>
+                <label class="p-label" for="caseMode">{{ t("wb.field.case") }}</label>
                 <el-select id="caseMode" v-model="rename.caseMode">
-                  <el-option label="不改变" value="none" />
-                  <el-option label="全部小写" value="lower" />
-                  <el-option label="全部大写" value="upper" />
-                  <el-option label="标题式（每个单词首字母大写）" value="title" />
-                  <el-option label="首字母大写" value="capitalize" />
+                  <el-option :label="t('wb.case.none')" value="none" />
+                  <el-option :label="t('wb.case.lower')" value="lower" />
+                  <el-option :label="t('wb.case.upper')" value="upper" />
+                  <el-option :label="t('wb.case.title')" value="title" />
+                  <el-option :label="t('wb.case.capitalize')" value="capitalize" />
                 </el-select>
               </div>
               <div class="p-field">
-                <label class="p-label" for="chineseMode">简繁体转换</label>
+                <label class="p-label" for="chineseMode">{{ t("wb.field.chinese") }}</label>
                 <el-select id="chineseMode" v-model="rename.chineseMode">
-                  <el-option label="不改变" value="none" />
-                  <el-option label="繁体转简体" value="simplified" />
-                  <el-option label="简体转繁体" value="traditional" />
+                  <el-option :label="t('wb.chinese.none')" value="none" />
+                  <el-option :label="t('wb.chinese.simplified')" value="simplified" />
+                  <el-option :label="t('wb.chinese.traditional')" value="traditional" />
                 </el-select>
               </div>
               <div class="p-field">
-                <label class="p-label">中文转拼音</label>
+                <label class="p-label">{{ t("wb.field.pinyin") }}</label>
                 <el-select v-model="rename.pinyinMode">
-                  <el-option label="不改变" value="none" />
-                  <el-option label="全拼（报告 → baogao）" value="full" />
-                  <el-option label="首字母（报告 → bg）" value="initials" />
+                  <el-option :label="t('wb.pinyin.none')" value="none" />
+                  <el-option :label="t('wb.pinyin.full')" value="full" />
+                  <el-option :label="t('wb.pinyin.initials')" value="initials" />
                 </el-select>
               </div>
             </div>
@@ -2859,60 +3306,60 @@ function clearPreset() {
             <div class="panel-section">
               <label class="p-check">
                 <el-checkbox v-model="rename.numbering.enabled" />
-                <span class="p-check-title">编号设置</span>
+                <span class="p-check-title">{{ t("wb.numbering.title") }}</span>
               </label>
               <template v-if="rename.numbering.enabled">
                 <div class="p-field">
-                  <div class="p-label">位置</div>
+                  <div class="p-label">{{ t("wb.field.position") }}</div>
                   <div class="p-radio-row">
-                    <label class="p-radio"><input v-model="rename.numbering.position" type="radio" value="prefix" :disabled="rename.tab === 'custom' && rename.numbering.onlyNumber" /><span>开头</span></label>
-                    <label class="p-radio"><input v-model="rename.numbering.position" type="radio" value="suffix" :disabled="rename.tab === 'custom' && rename.numbering.onlyNumber" /><span>末尾</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.position" type="radio" value="prefix" :disabled="rename.tab === 'custom' && rename.numbering.onlyNumber" /><span>{{ t("wb.field.start") }}</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.position" type="radio" value="suffix" :disabled="rename.tab === 'custom' && rename.numbering.onlyNumber" /><span>{{ t("wb.field.end") }}</span></label>
                   </div>
                 </div>
                 <div class="p-field">
-                  <div class="p-label">类型</div>
+                  <div class="p-label">{{ t("wb.numbering.type") }}</div>
                   <div class="p-radio-row p-radio-wrap">
-                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="number" /><span>数字</span></label>
-                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="alpha" /><span>字母</span></label>
-                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="random" /><span>随机字符</span></label>
-                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="time" /><span>时间</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="number" /><span>{{ t("wb.numbering.number") }}</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="alpha" /><span>{{ t("wb.numbering.alpha") }}</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="random" /><span>{{ t("wb.numbering.random") }}</span></label>
+                    <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="time" /><span>{{ t("wb.numbering.time") }}</span></label>
                     <label class="p-radio"><input v-model="rename.numbering.mode" type="radio" value="uuid" /><span>UUID</span></label>
                   </div>
                 </div>
                 <div class="p-grid-3">
                   <div v-if="rename.numbering.mode === 'number' || rename.numbering.mode === 'alpha' || rename.numbering.mode === 'random'" class="p-field">
-                    <label class="p-label" for="numStart">起始</label>
+                    <label class="p-label" for="numStart">{{ t("wb.numbering.start") }}</label>
                     <el-input-number id="numStart" v-model="rename.numbering.start" :min="0" :max="999999" controls-position="right" />
                   </div>
                   <div v-if="rename.numbering.mode === 'number' || rename.numbering.mode === 'random'" class="p-field">
-                    <label class="p-label" for="numPadding">{{ rename.numbering.mode === "random" ? "位数" : "补零" }}</label>
+                    <label class="p-label" for="numPadding">{{ rename.numbering.mode === "random" ? t("wb.numbering.digits") : t("wb.numbering.padding") }}</label>
                     <el-input-number id="numPadding" v-model="rename.numbering.padding" :min="0" :max="12" controls-position="right" />
                   </div>
                   <div v-if="rename.numbering.mode === 'number'" class="p-field">
-                    <label class="p-label" for="numStep">增量</label>
+                    <label class="p-label" for="numStep">{{ t("wb.numbering.step") }}</label>
                     <el-input-number id="numStep" v-model="rename.numbering.step" :min="1" :max="10000" controls-position="right" />
                   </div>
                   <div v-if="rename.numbering.mode === 'time'" class="p-field p-span-2">
-                    <label class="p-label" for="numFormat">时间格式</label>
+                    <label class="p-label" for="numFormat">{{ t("wb.numbering.format") }}</label>
                     <el-input id="numFormat" v-model="rename.numbering.format" placeholder="yyyyMMdd" />
                   </div>
                   <div v-if="rename.numbering.mode !== 'time' && rename.numbering.mode !== 'alpha'" class="p-field">
-                    <label class="p-label" for="numSeparator">分隔符</label>
-                    <el-input id="numSeparator" v-model="rename.numbering.separator" maxlength="8" placeholder="例如 -" />
+                    <label class="p-label" for="numSeparator">{{ t("wb.numbering.separator") }}</label>
+                    <el-input id="numSeparator" v-model="rename.numbering.separator" maxlength="8" :placeholder="t('wb.field.delimiterPlaceholder')" />
                   </div>
                 </div>
                 <div v-if="rename.numbering.mode === 'number' || rename.numbering.mode === 'alpha'" class="p-field">
-                  <label class="p-label" for="numCounterScope">计数范围</label>
+                  <label class="p-label" for="numCounterScope">{{ t("wb.numbering.counterScope") }}</label>
                   <el-select id="numCounterScope" v-model="rename.numbering.counterScope">
-                    <el-option label="全局连续编号" value="global" />
-                    <el-option label="按父目录重置（每个目录从起始值开始）" value="parent" />
+                    <el-option :label="t('wb.numbering.global')" value="global" />
+                    <el-option :label="t('wb.numbering.parent')" value="parent" />
                   </el-select>
-                  <p class="p-hint">按父目录重置时，同一目录内从起始值重新计数；可在自定义模板中用 {counter} 与 {counter:parent} 组合多个计数器。</p>
+                  <p class="p-hint">{{ t("wb.numbering.counterHint") }}</p>
                 </div>
                 <div v-if="rename.numbering.mode === 'random' || rename.numbering.mode === 'uuid'" class="p-field">
-                  <label class="p-label" for="numSeed">随机种子（可选）</label>
-                  <el-input id="numSeed" v-model="rename.numbering.seed" maxlength="64" placeholder="留空按内置序列稳定生成；填写后同一任务可复现" clearable />
-                  <p class="p-hint">UUID 生成标准 v4 格式；同一批任务内预览与执行使用相同种子和顺序，结果一致。</p>
+                  <label class="p-label" for="numSeed">{{ t("wb.numbering.seed") }}</label>
+                  <el-input id="numSeed" v-model="rename.numbering.seed" maxlength="64" :placeholder="t('wb.numbering.seedPlaceholder')" clearable />
+                  <p class="p-hint">{{ t("wb.numbering.seedHint") }}</p>
                 </div>
               </template>
             </div>
@@ -2922,116 +3369,112 @@ function clearPreset() {
               <div class="panel-section">
                 <label class="p-check">
                   <el-checkbox v-model="rename.extension.enabled" />
-                  <span class="p-check-title">拓展名</span>
+                  <span class="p-check-title">{{ t("wb.extension.title") }}</span>
                 </label>
                 <template v-if="rename.extension.enabled">
                   <div class="p-field">
-                    <div class="p-label">类型</div>
+                    <div class="p-label">{{ t("wb.extension.type") }}</div>
                     <div class="p-radio-row">
-                      <label class="p-radio"><input v-model="rename.extension.mode" type="radio" value="set" /><span>自定义</span></label>
-                      <label class="p-radio"><input v-model="rename.extension.mode" type="radio" value="replace" /><span>替换</span></label>
+                      <label class="p-radio"><input v-model="rename.extension.mode" type="radio" value="set" /><span>{{ t("wb.extension.custom") }}</span></label>
+                      <label class="p-radio"><input v-model="rename.extension.mode" type="radio" value="replace" /><span>{{ t("wb.extension.replace") }}</span></label>
                     </div>
                   </div>
                   <div class="p-field">
-                    <label class="p-label" for="extText">新拓展名</label>
-                    <el-input id="extText" v-model="rename.extension.text" placeholder="例如 pdf（不带点）" clearable />
+                    <label class="p-label" for="extText">{{ t("wb.extension.new") }}</label>
+                    <el-input id="extText" v-model="rename.extension.text" :placeholder="t('wb.extension.placeholder')" clearable />
                   </div>
                 </template>
               </div>
             </template>
 
             <details class="panel-details">
-              <summary>高级：只处理部分文件</summary>
+              <summary>{{ t("wb.advanced.summary") }}</summary>
               <div class="p-field">
-                <label class="p-label" for="includeFilter">包含（; 分隔）</label>
-                <el-input id="includeFilter" v-model="rename.includeFilter" placeholder="例如 *.pdf;*.docx" clearable />
+                <label class="p-label" for="includeFilter">{{ t("wb.filter.include") }}</label>
+                <el-input id="includeFilter" v-model="rename.includeFilter" :placeholder="t('wb.filter.includePlaceholder')" clearable />
               </div>
               <div class="p-field">
-                <label class="p-label" for="excludeFilter">排除（; 分隔）</label>
-                <el-input id="excludeFilter" v-model="rename.excludeFilter" placeholder="例如 ~$*;*.tmp" clearable />
+                <label class="p-label" for="excludeFilter">{{ t("wb.filter.exclude") }}</label>
+                <el-input id="excludeFilter" v-model="rename.excludeFilter" :placeholder="t('wb.filter.excludePlaceholder')" clearable />
               </div>
               <div class="p-field">
-                <label class="p-label" for="filterIncludeRegex">名称正则包含（每行一条）</label>
-                <el-input id="filterIncludeRegex" v-model="rename.filterIncludeRegex" type="textarea" :rows="2" resize="none" placeholder="例如 ^项目[A-Z]-\d{4}" />
+                <label class="p-label" for="filterIncludeRegex">{{ t("wb.filter.includeRegex") }}</label>
+                <el-input id="filterIncludeRegex" v-model="rename.filterIncludeRegex" type="textarea" :rows="2" resize="none" :placeholder="t('wb.filter.includeRegexPlaceholder')" />
               </div>
               <div class="p-field">
-                <label class="p-label" for="filterExcludeRegex">名称正则排除（每行一条）</label>
-                <el-input id="filterExcludeRegex" v-model="rename.filterExcludeRegex" type="textarea" :rows="2" resize="none" placeholder="例如 (草稿|备份)$" />
+                <label class="p-label" for="filterExcludeRegex">{{ t("wb.filter.excludeRegex") }}</label>
+                <el-input id="filterExcludeRegex" v-model="rename.filterExcludeRegex" type="textarea" :rows="2" resize="none" :placeholder="t('wb.filter.excludeRegexPlaceholder')" />
               </div>
               <div class="p-field">
-                <label class="p-label" for="filterExtensions">扩展名（; 分隔，不带点）</label>
-                <el-input id="filterExtensions" v-model="rename.filterExtensions" placeholder="例如 pdf;docx;xlsx" clearable />
+                <label class="p-label" for="filterExtensions">{{ t("wb.filter.extensions") }}</label>
+                <el-input id="filterExtensions" v-model="rename.filterExtensions" :placeholder="t('wb.filter.extensionsPlaceholder')" clearable />
               </div>
               <div class="p-grid-2">
                 <div class="p-field">
-                  <label class="p-label" for="filterMinSize">最小大小（MB）</label>
-                  <el-input id="filterMinSize" v-model="rename.filterMinSizeMb" placeholder="例如 1" clearable />
+                  <label class="p-label" for="filterMinSize">{{ t("wb.filter.minSize") }}</label>
+                  <el-input id="filterMinSize" v-model="rename.filterMinSizeMb" :placeholder="t('wb.filter.minSizePlaceholder')" clearable />
                 </div>
                 <div class="p-field">
-                  <label class="p-label" for="filterMaxSize">最大大小（MB）</label>
-                  <el-input id="filterMaxSize" v-model="rename.filterMaxSizeMb" placeholder="例如 100" clearable />
+                  <label class="p-label" for="filterMaxSize">{{ t("wb.filter.maxSize") }}</label>
+                  <el-input id="filterMaxSize" v-model="rename.filterMaxSizeMb" :placeholder="t('wb.filter.maxSizePlaceholder')" clearable />
                 </div>
               </div>
               <div class="p-grid-2">
                 <div class="p-field">
-                  <label class="p-label" for="filterAfter">修改时间从</label>
+                  <label class="p-label" for="filterAfter">{{ t("wb.filter.after") }}</label>
                   <input id="filterAfter" v-model="rename.filterModifiedAfter" class="date-input" type="date" />
                 </div>
                 <div class="p-field">
-                  <label class="p-label" for="filterBefore">修改时间到</label>
+                  <label class="p-label" for="filterBefore">{{ t("wb.filter.before") }}</label>
                   <input id="filterBefore" v-model="rename.filterModifiedBefore" class="date-input" type="date" />
                 </div>
               </div>
               <div class="filter-checks">
-                <label class="p-radio"><input v-model="rename.filterReadonly" type="checkbox" /><span>仅只读文件</span></label>
-                <label class="p-radio"><input v-model="rename.filterHidden" type="checkbox" /><span>仅隐藏文件</span></label>
+                <label class="p-radio"><input v-model="rename.filterReadonly" type="checkbox" /><span>{{ t("wb.filter.readonly") }}</span></label>
+                <label class="p-radio"><input v-model="rename.filterHidden" type="checkbox" /><span>{{ t("wb.filter.hidden") }}</span></label>
               </div>
-              <p class="p-hint">扩展名/大小/时间/属性筛选只作用于文件；文件夹仅按名称包含/排除。</p>
+              <p class="p-hint">{{ t("wb.filter.hint") }}</p>
             </details>
           </div>
           <div class="panel-footer">
             <div class="save-mode-row">
-              <label class="p-label" for="saveMode">保存方式</label>
+              <label class="p-label" for="saveMode">{{ t("wb.save.mode") }}</label>
               <el-select id="saveMode" v-model="rename.saveMode" class="save-mode-select">
-                <el-option label="覆盖原文件" value="inplace" />
-                <el-option label="移动至" value="move" />
-                <el-option label="另存至" value="copy" />
+                <el-option :label="t('wb.save.inplace')" value="inplace" />
+                <el-option :label="t('wb.save.move')" value="move" />
+                <el-option :label="t('wb.save.copy')" value="copy" />
               </el-select>
             </div>
             <div class="save-mode-row">
-              <label class="p-label" for="conflictPolicy">冲突处理</label>
+              <label class="p-label" for="conflictPolicy">{{ t("wb.save.conflict") }}</label>
               <el-select id="conflictPolicy" v-model="rename.conflictPolicy" class="save-mode-select">
-                <el-option label="默认失败（不覆盖）" value="fail" />
-                <el-option label="跳过已存在" value="skip" />
-                <el-option label="自动加序号" value="suffix" />
-                <el-option label="备份后替换" value="replace" />
+                <el-option :label="t('wb.save.conflictFail')" value="fail" />
+                <el-option :label="t('wb.save.conflictSkip')" value="skip" />
+                <el-option :label="t('wb.save.conflictSuffix')" value="suffix" />
+                <el-option :label="t('wb.save.conflictReplace')" value="replace" />
               </el-select>
             </div>
             <p v-if="rename.conflictPolicy === 'replace'" class="p-hint">
-              覆盖前会把已存在的目标文件备份到数据目录 backups/&lt;任务号&gt;，撤销时可恢复。
+              {{ t("wb.save.replaceHint") }}
             </p>
             <template v-if="rename.saveMode !== 'inplace'">
               <div class="save-dir-row">
                 <el-input
                   v-model="rename.saveDir"
-                  :placeholder="rename.saveMode === 'move' ? '选择要移动到的目标目录' : '选择要另存到的目标目录'"
+                  :placeholder="rename.saveMode === 'move' ? t('wb.save.dirMovePlaceholder') : t('wb.save.dirCopyPlaceholder')"
                   clearable
                 />
-                <el-button @click="openBrowser('dir-pick', undefined, 'save')">选择</el-button>
+                <el-button @click="openBrowser('dir-pick', undefined, 'save')">{{ t("wb.save.select") }}</el-button>
               </div>
               <label v-if="rename.saveMode === 'copy'" class="p-check">
                 <el-checkbox v-model="rename.verifyHash" />
-                <span>复制后校验 SHA-256（不一致则删除副本并报错）</span>
+                <span>{{ t("wb.save.verifyHash") }}</span>
               </label>
               <p class="p-hint">
-                {{
-                  rename.saveMode === "move"
-                    ? "按新名称移动到目标目录（不同子文件夹的文件会放到同一目录，即展平），原位置不再保留；可在任务记录中撤销。"
-                    : "原文件保持不变，按新名称在目标目录生成副本；撤销会删除副本。"
-                }}
+                {{ rename.saveMode === "move" ? t("wb.save.moveHint") : t("wb.save.copyHint") }}
               </p>
             </template>
-            <p v-else class="p-hint">直接修改原文件名，不改变所在目录；执行后可撤销。</p>
+            <p v-else class="p-hint">{{ t("wb.save.inplaceHint") }}</p>
           </div>
         </template>
 
@@ -3039,39 +3482,39 @@ function clearPreset() {
         <template v-else-if="isTime">
           <div class="panel-scroll">
             <div class="panel-section">
-              <p class="p-hint">选择要修改的时间或文件属性并填写新值。修改前会先预览当前值与新值。</p>
+              <p class="p-hint">{{ t("wb.time.hint") }}</p>
               <label class="p-check">
                 <el-checkbox v-model="timeForm.setCreated" />
-                <span class="p-check-title">创建时间</span>
+                <span class="p-check-title">{{ t("wb.time.created") }}</span>
               </label>
               <el-input v-model="timeForm.created" type="datetime-local" :disabled="!timeForm.setCreated" />
               <label class="p-check">
                 <el-checkbox v-model="timeForm.setModified" />
-                <span class="p-check-title">修改时间</span>
+                <span class="p-check-title">{{ t("wb.time.modified") }}</span>
               </label>
               <el-input v-model="timeForm.modified" type="datetime-local" :disabled="!timeForm.setModified" />
               <label class="p-check">
                 <el-checkbox v-model="timeForm.setAccessed" />
-                <span class="p-check-title">访问时间</span>
+                <span class="p-check-title">{{ t("wb.time.accessed") }}</span>
               </label>
               <el-input v-model="timeForm.accessed" type="datetime-local" :disabled="!timeForm.setAccessed" />
               <div class="p-field">
-                <label class="p-label" for="timeReadonly">只读属性</label>
+                <label class="p-label" for="timeReadonly">{{ t("wb.time.readonly") }}</label>
                 <el-select id="timeReadonly" v-model="timeForm.readonly">
-                  <el-option label="不改变" value="unchanged" />
-                  <el-option label="设为只读" value="on" />
-                  <el-option label="取消只读" value="off" />
+                  <el-option :label="t('wb.time.unchanged')" value="unchanged" />
+                  <el-option :label="t('wb.time.setOn', { label: t('wb.time.readonlyShort') })" value="on" />
+                  <el-option :label="t('wb.time.setOff', { label: t('wb.time.readonlyShort') })" value="off" />
                 </el-select>
               </div>
               <div class="p-field">
-                <label class="p-label" for="timeHidden">隐藏属性</label>
+                <label class="p-label" for="timeHidden">{{ t("wb.time.hidden") }}</label>
                 <el-select id="timeHidden" v-model="timeForm.hidden">
-                  <el-option label="不改变" value="unchanged" />
-                  <el-option label="设为隐藏" value="on" />
-                  <el-option label="取消隐藏" value="off" />
+                  <el-option :label="t('wb.time.unchanged')" value="unchanged" />
+                  <el-option :label="t('wb.time.setOn', { label: t('wb.time.hiddenShort') })" value="on" />
+                  <el-option :label="t('wb.time.setOff', { label: t('wb.time.hiddenShort') })" value="off" />
                 </el-select>
               </div>
-              <p class="p-hint is-warning"><el-icon><Warning /></el-icon> 时间与文件属性修改后不可撤销。</p>
+              <p class="p-hint is-warning"><el-icon><Warning /></el-icon> {{ t("wb.time.warning") }}</p>
             </div>
           </div>
         </template>
@@ -3080,32 +3523,32 @@ function clearPreset() {
         <template v-else-if="isExtract">
           <div class="panel-scroll">
             <div class="panel-section">
-              <div class="p-label">提取内容</div>
+              <div class="p-label">{{ t("wb.extract.content") }}</div>
               <label v-if="!isFolderMode" class="p-check">
                 <el-checkbox v-model="extract.includeExtension" />
-                <span>包含扩展名</span>
+                <span>{{ t("wb.extract.includeExtension") }}</span>
               </label>
               <label class="p-check">
                 <el-checkbox v-model="extract.includePath" />
-                <span>提取文件路径</span>
+                <span>{{ t("wb.extract.includePath") }}</span>
               </label>
               <label class="p-check">
                 <el-checkbox v-model="extract.includeCreated" />
-                <span>提取创建时间</span>
+                <span>{{ t("wb.extract.includeCreated") }}</span>
               </label>
               <label class="p-check">
                 <el-checkbox v-model="extract.includeModified" />
-                <span>提取修改时间</span>
+                <span>{{ t("wb.extract.includeModified") }}</span>
               </label>
             </div>
             <div class="panel-divider"></div>
             <div class="panel-section">
               <div class="p-field">
-                <label class="p-label" for="extractName">导出名称</label>
-                <el-input id="extractName" v-model="extract.fileName" placeholder="例如 文件清单" clearable />
+                <label class="p-label" for="extractName">{{ t("wb.extract.name") }}</label>
+                <el-input id="extractName" v-model="extract.fileName" :placeholder="t('wb.extract.namePlaceholder')" clearable />
               </div>
               <div class="p-field">
-                <label class="p-label" for="extractFormat">导出格式</label>
+                <label class="p-label" for="extractFormat">{{ t("wb.extract.format") }}</label>
                 <el-select id="extractFormat" v-model="extract.format">
                   <el-option
                     v-for="option in EXTRACT_FORMATS"
@@ -3116,10 +3559,10 @@ function clearPreset() {
                 </el-select>
               </div>
               <div class="p-field">
-                <label class="p-label" for="extractOutput">输出目录</label>
+                <label class="p-label" for="extractOutput">{{ t("wb.extract.output") }}</label>
                 <div class="p-input-row">
-                  <el-input id="extractOutput" v-model="extract.outputDir" placeholder="选择输出目录" />
-                  <el-button @click="openBrowser('dir-pick', undefined, 'extract')">选择</el-button>
+                  <el-input id="extractOutput" v-model="extract.outputDir" :placeholder="t('wb.extract.outputPlaceholder')" />
+                  <el-button @click="openBrowser('dir-pick', undefined, 'extract')">{{ t("wb.save.select") }}</el-button>
                 </div>
               </div>
               <p class="p-hint">{{ extractHint }}</p>
@@ -3132,25 +3575,25 @@ function clearPreset() {
           <div class="panel-scroll">
             <div class="panel-section">
               <div class="p-field">
-                <label class="p-label" for="mkdirParent">创建目录</label>
+                <label class="p-label" for="mkdirParent">{{ t("wb.mkdir.parent") }}</label>
                 <div class="p-input-row">
-                  <el-input id="mkdirParent" v-model="mkdir.parent" placeholder="选择文件夹" />
-                  <el-button @click="openBrowser('dir-pick', undefined, 'mkdir')">选择</el-button>
+                  <el-input id="mkdirParent" v-model="mkdir.parent" :placeholder="t('wb.mkdir.parentPlaceholder')" />
+                  <el-button @click="openBrowser('dir-pick', undefined, 'mkdir')">{{ t("wb.save.select") }}</el-button>
                 </div>
               </div>
               <div class="p-field">
-                <label class="p-label" for="mkdirKind">创建类型</label>
+                <label class="p-label" for="mkdirKind">{{ t("wb.mkdir.kind") }}</label>
                 <el-select id="mkdirKind" v-model="mkdir.kind">
-                  <el-option label="文件夹" value="folder" />
-                  <el-option label="空文件" value="file" />
+                  <el-option :label="t('wb.mkdir.folder')" value="folder" />
+                  <el-option :label="t('wb.mkdir.file')" value="file" />
                 </el-select>
               </div>
               <div class="p-field">
-                <label class="p-label" for="mkdirName">创建名称</label>
-                <el-input id="mkdirName" v-model="mkdir.name" :disabled="mkdir.onlyNumber" placeholder="例如 新建文件夹" clearable />
+                <label class="p-label" for="mkdirName">{{ t("wb.mkdir.name") }}</label>
+                <el-input id="mkdirName" v-model="mkdir.name" :disabled="mkdir.onlyNumber" :placeholder="t('wb.mkdir.namePlaceholder')" clearable />
               </div>
               <div class="p-field">
-                <label class="p-label" for="mkdirCount">创建数量</label>
+                <label class="p-label" for="mkdirCount">{{ t("wb.mkdir.count") }}</label>
                 <el-input-number id="mkdirCount" v-model="mkdir.count" :min="1" :max="1000" controls-position="right" />
               </div>
             </div>
@@ -3158,47 +3601,47 @@ function clearPreset() {
             <div class="panel-section">
               <label class="p-check">
                 <el-checkbox v-model="mkdir.onlyNumber" />
-                <span class="p-check-title">仅使用编号作为名称</span>
+                <span class="p-check-title">{{ t("wb.mkdir.onlyNumber") }}</span>
               </label>
               <div class="p-field">
-                <div class="p-label">位置</div>
+                <div class="p-label">{{ t("wb.field.position") }}</div>
                 <div class="p-radio-row">
-                  <label class="p-radio"><input v-model="mkdir.position" type="radio" value="prefix" :disabled="mkdir.onlyNumber" /><span>开头</span></label>
-                  <label class="p-radio"><input v-model="mkdir.position" type="radio" value="suffix" :disabled="mkdir.onlyNumber" /><span>末尾</span></label>
+                  <label class="p-radio"><input v-model="mkdir.position" type="radio" value="prefix" :disabled="mkdir.onlyNumber" /><span>{{ t("wb.field.start") }}</span></label>
+                  <label class="p-radio"><input v-model="mkdir.position" type="radio" value="suffix" :disabled="mkdir.onlyNumber" /><span>{{ t("wb.field.end") }}</span></label>
                 </div>
               </div>
               <div class="p-field">
-                <div class="p-label">类型</div>
+                <div class="p-label">{{ t("wb.numbering.type") }}</div>
                 <div class="p-radio-row p-radio-wrap">
-                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="number" /><span>数字</span></label>
-                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="alpha" /><span>字母</span></label>
-                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="random" /><span>随机字符</span></label>
-                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="time" /><span>时间</span></label>
+                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="number" /><span>{{ t("wb.numbering.number") }}</span></label>
+                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="alpha" /><span>{{ t("wb.numbering.alpha") }}</span></label>
+                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="random" /><span>{{ t("wb.numbering.random") }}</span></label>
+                  <label class="p-radio"><input v-model="mkdir.mode" type="radio" value="time" /><span>{{ t("wb.numbering.time") }}</span></label>
                 </div>
               </div>
               <div class="p-grid-3">
                 <div v-if="mkdir.mode !== 'time'" class="p-field">
-                  <label class="p-label" for="mkdirStart">起始</label>
+                  <label class="p-label" for="mkdirStart">{{ t("wb.numbering.start") }}</label>
                   <el-input-number id="mkdirStart" v-model="mkdir.start" :min="0" :max="999999" controls-position="right" />
                 </div>
                 <div v-if="mkdir.mode === 'number' || mkdir.mode === 'random'" class="p-field">
-                  <label class="p-label" for="mkdirPadding">{{ mkdir.mode === "random" ? "位数" : "补零" }}</label>
+                  <label class="p-label" for="mkdirPadding">{{ mkdir.mode === "random" ? t("wb.numbering.digits") : t("wb.numbering.padding") }}</label>
                   <el-input-number id="mkdirPadding" v-model="mkdir.padding" :min="0" :max="12" controls-position="right" />
                 </div>
                 <div v-if="mkdir.mode === 'number'" class="p-field">
-                  <label class="p-label" for="mkdirStep">增量</label>
+                  <label class="p-label" for="mkdirStep">{{ t("wb.numbering.step") }}</label>
                   <el-input-number id="mkdirStep" v-model="mkdir.step" :min="1" :max="10000" controls-position="right" />
                 </div>
                 <div v-if="mkdir.mode === 'time'" class="p-field p-span-2">
-                  <label class="p-label" for="mkdirFormat">时间格式</label>
+                  <label class="p-label" for="mkdirFormat">{{ t("wb.numbering.format") }}</label>
                   <el-input id="mkdirFormat" v-model="mkdir.format" placeholder="yyyyMMdd" />
                 </div>
                 <div v-if="mkdir.mode !== 'time' && mkdir.mode !== 'alpha'" class="p-field">
-                  <label class="p-label" for="mkdirSeparator">分隔符</label>
-                  <el-input id="mkdirSeparator" v-model="mkdir.separator" maxlength="8" placeholder="例如 -" />
+                  <label class="p-label" for="mkdirSeparator">{{ t("wb.numbering.separator") }}</label>
+                  <el-input id="mkdirSeparator" v-model="mkdir.separator" maxlength="8" :placeholder="t('wb.field.delimiterPlaceholder')" />
                 </div>
               </div>
-              <p class="p-hint">修改参数后，左侧会自动刷新预览；已存在的同名文件夹会被跳过。</p>
+              <p class="p-hint">{{ t("wb.mkdir.hint") }}</p>
             </div>
           </div>
         </template>
@@ -3210,30 +3653,30 @@ function clearPreset() {
       <div class="modal browser-modal" role="dialog" aria-modal="true" :aria-label="browser.title">
         <div class="modal-head">
           <h2>{{ browser.title }}</h2>
-          <button type="button" class="modal-close" aria-label="关闭" @click="browserClose">×</button>
+          <button type="button" class="modal-close" :aria-label="t('wb.browser.close')" @click="browserClose">×</button>
         </div>
         <div class="browser-bar">
-          <el-select v-model="browser.path" class="browser-drive" placeholder="选择磁盘" @change="loadBrowser">
+          <el-select v-model="browser.path" class="browser-drive" :placeholder="t('wb.browser.drivePlaceholder')" @change="loadBrowser">
             <el-option
               v-for="drive in browser.drives"
               :key="drive.root"
-              :label="`${drive.letter}: ${drive.letter.toUpperCase() === 'C' ? '系统盘' : drive.label || '本地磁盘'} · 可用 ${formatBytes(drive.free_bytes)}`"
+              :label="t('wb.browser.driveLabel', { letter: drive.letter, label: drive.letter.toUpperCase() === 'C' ? t('wb.browser.systemDrive') : drive.label || t('wb.browser.localDisk'), free: formatBytes(drive.free_bytes) })"
               :value="drive.root"
             />
           </el-select>
           <el-input
             v-model="browserInput"
             class="browser-path"
-            placeholder="输入文件夹绝对路径"
+            :placeholder="t('wb.browser.pathPlaceholder')"
             @keyup.enter="loadBrowser(browserInput)"
           />
-          <el-button type="primary" @click="loadBrowser(browserInput)">打开</el-button>
-          <el-button :icon="ArrowUp" :disabled="!getParentPath(browser.path)" aria-label="上一级" @click="browserUp" />
+          <el-button type="primary" @click="loadBrowser(browserInput)">{{ t("wb.browser.open") }}</el-button>
+          <el-button :icon="ArrowUp" :disabled="!getParentPath(browser.path)" :aria-label="t('wb.browser.up')" @click="browserUp" />
         </div>
         <div class="browser-tools">
           <span class="browser-crumbs" :title="browser.path">{{ browser.path }}</span>
-          <el-input v-model="browserFilterInput" class="browser-filter" placeholder="筛选当前目录" clearable :prefix-icon="Search" @input="browser.filter = browserFilterInput" />
-          <el-button text type="primary" @click="browserSelectAll">全选</el-button>
+          <el-input v-model="browserFilterInput" class="browser-filter" :placeholder="t('wb.browser.filterPlaceholder')" clearable :prefix-icon="Search" @input="browser.filter = browserFilterInput" />
+          <el-button text type="primary" @click="browserSelectAll">{{ t("wb.browser.selectAll") }}</el-button>
         </div>
         <div class="browser-list" v-loading="browser.loading">
           <div
@@ -3250,19 +3693,19 @@ function clearPreset() {
               <el-icon><component :is="entry.is_directory ? Folder : Document" /></el-icon>
               <span class="browser-name">{{ entry.name }}</span>
             </button>
-            <span class="browser-meta">{{ entry.is_directory ? "文件夹" : formatBytes(entry.size) }}</span>
+            <span class="browser-meta">{{ entry.is_directory ? t("wb.browser.folder") : formatBytes(entry.size) }}</span>
           </div>
           <div v-if="browserVisibleEntries.length === 0" class="browser-empty">
-            {{ browser.filter ? "没有匹配的项目" : "这个文件夹是空的" }}
+            {{ browser.filter ? t("wb.browser.emptyFiltered") : t("wb.browser.emptyFolder") }}
           </div>
         </div>
         <div class="modal-foot">
           <span class="browser-note">
-            {{ browser.mode === "dir-pick" ? `当前目录：${browser.path}` : `已选 ${browser.selected.size} 项` }}
+            {{ browser.mode === "dir-pick" ? t("wb.browser.currentDir", { path: browser.path }) : t("wb.browser.selectedCount", { n: browser.selected.size }) }}
           </span>
-          <el-button @click="browserClose">取消</el-button>
+          <el-button @click="browserClose">{{ t("wb.browser.cancel") }}</el-button>
           <el-button type="primary" @click="browserConfirm">
-            {{ browser.mode === "dir-pick" ? "选择当前目录" : browser.mode === "file" ? "添加所选文件" : "添加所选文件夹" }}
+            {{ browser.mode === "dir-pick" ? t("wb.browser.confirmDir") : browser.mode === "file" ? t("wb.browser.confirmFile") : t("wb.browser.confirmFolder") }}
           </el-button>
         </div>
       </div>
@@ -3560,7 +4003,10 @@ function clearPreset() {
 }
 
 .col-action {
-  text-align: right;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
 }
 
 .row-remove {
@@ -3579,6 +4025,31 @@ function clearPreset() {
 .row-remove:hover {
   color: var(--rh-danger-ink);
   background: var(--rh-danger-soft);
+}
+
+.row-drag {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  color: var(--rh-faint);
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: -2px;
+  cursor: grab;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+}
+
+.row-drag:hover {
+  color: var(--rh-accent-strong);
+  background: var(--rh-accent-soft);
+}
+
+.row-drag:active {
+  cursor: grabbing;
 }
 
 .tool-page.mode-mkdir .batch-row {
@@ -3756,6 +4227,24 @@ function clearPreset() {
 
 .current-rules-list .rule-chip.is-disabled {
   opacity: 0.55;
+}
+
+.current-rules-list .rule-chip[draggable="true"] {
+  cursor: grab;
+}
+
+.current-rules-list .rule-chip[draggable="true"]:active {
+  cursor: grabbing;
+}
+
+.current-rules-list .rule-chip.is-dragging {
+  opacity: 0.45;
+}
+
+.current-rules-list .rule-chip.is-drag-over {
+  outline: 2px dashed var(--rh-accent);
+  outline-offset: 1px;
+  background: var(--rh-accent-soft);
 }
 
 .rule-disabled-tag {
@@ -4497,20 +4986,61 @@ function clearPreset() {
 
 .live-table {
   margin-top: 10px;
+  overflow-anchor: none;
 }
 
 .live-row {
-  grid-template-columns: 38px minmax(140px, 1.02fr) minmax(160px, 1.25fr) 124px 42px;
+  grid-template-columns: 38px minmax(140px, 1.02fr) minmax(160px, 1.25fr) 124px 64px;
 }
 
 .tool-page.mode-time-files .live-row,
 .tool-page.mode-time-folders .live-row {
-  grid-template-columns: 38px minmax(130px, 0.9fr) minmax(130px, 1.02fr) minmax(140px, 1.05fr) 112px 42px;
+  grid-template-columns: 38px minmax(130px, 0.9fr) minmax(130px, 1.02fr) minmax(140px, 1.05fr) 112px 64px;
 }
 
 .tool-page.mode-extract-files .live-row,
 .tool-page.mode-extract-folders .live-row {
-  grid-template-columns: 38px minmax(170px, 1.4fr) minmax(100px, 0.75fr) 124px 42px;
+  grid-template-columns: 38px minmax(170px, 1.4fr) minmax(100px, 0.75fr) 124px 64px;
+}
+
+/* Virtualized live table: fixed 64px rows (mirrored by VIRTUAL_ROW_HEIGHT in
+   the script), a spacer for the full scroll height and an absolutely
+   positioned window translated to the first visible row. */
+.live-table .batch-row.is-head.live-row {
+  height: 34px;
+  padding: 0 12px;
+}
+
+.live-table .virtual-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.live-table .virtual-window {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  will-change: transform;
+}
+
+.live-table .virtual-window .batch-row.live-row {
+  height: 64px;
+  padding: 6px 12px;
+  overflow: hidden;
+}
+
+.live-table .virtual-window .batch-row:last-child {
+  border-bottom: 1px solid var(--rh-border-soft);
+}
+
+.live-row.is-row-dragging {
+  opacity: 0.45;
+}
+
+.live-row.is-row-drag-over {
+  box-shadow: inset 0 2px 0 var(--rh-accent);
+  background: var(--rh-accent-soft);
 }
 
 .col-index {
@@ -4642,12 +5172,12 @@ function clearPreset() {
   }
 
   .live-row {
-    grid-template-columns: 32px minmax(110px, 0.95fr) minmax(120px, 1.1fr) 104px 38px;
+    grid-template-columns: 32px minmax(110px, 0.95fr) minmax(120px, 1.1fr) 104px 64px;
   }
 
   .tool-page.mode-time-files .live-row,
   .tool-page.mode-time-folders .live-row {
-    grid-template-columns: 32px minmax(100px, 0.85fr) minmax(100px, 0.95fr) minmax(100px, 0.95fr) 96px 38px;
+    grid-template-columns: 32px minmax(100px, 0.85fr) minmax(100px, 0.95fr) minmax(100px, 0.95fr) 96px 64px;
   }
 }
 
@@ -4687,7 +5217,7 @@ function clearPreset() {
   .tool-page.mode-time-folders .live-row,
   .tool-page.mode-extract-files .live-row,
   .tool-page.mode-extract-folders .live-row {
-    grid-template-columns: 28px minmax(120px, 1fr) minmax(130px, 1.15fr) 92px 36px;
+    grid-template-columns: 28px minmax(120px, 1fr) minmax(130px, 1.15fr) 92px 64px;
   }
 
   .live-row .col-current {

@@ -1,7 +1,9 @@
 #include "renamehub/local_hub.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
@@ -9,7 +11,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 #ifdef _WIN32
@@ -19,6 +24,7 @@
 
 #include "renamehub/filesystem.hpp"
 #include "renamehub/collector.hpp"
+#include "renamehub/automation_runtime.hpp"
 #include "renamehub/planner.hpp"
 #include "renamehub/version.hpp"
 
@@ -746,11 +752,82 @@ std::string CurrentTimeText(const std::string& format) {
   return output;
 }
 
+bool JobIsActiveState(const std::string& state) {
+  return state == "running" || state == "paused" || state == "cancelling";
+}
+
+bool JobIsTerminalState(const std::string& state) {
+  return state == "succeeded" || state == "partial" || state == "failed" ||
+         state == "cancelled" || state == "undone" || state == "undo_partial";
+}
+
+std::string ReadStringField(const nlohmann::json& object, const char* key,
+                            const std::string& fallback = {}) {
+  if (!object.is_object() || !object.contains(key) ||
+      !object[key].is_string()) {
+    return fallback;
+  }
+  return object[key].get<std::string>();
+}
+
+int ReadIntField(const nlohmann::json& object, const char* key, int fallback,
+                 int minimum, int maximum) {
+  if (!object.is_object() || !object.contains(key) ||
+      (!object[key].is_number_integer() && !object[key].is_number_unsigned())) {
+    return fallback;
+  }
+  long long value = 0;
+  if (object[key].is_number_unsigned()) {
+    const unsigned long long raw = object[key].get<unsigned long long>();
+    if (raw > static_cast<unsigned long long>(maximum)) {
+      return maximum;
+    }
+    value = static_cast<long long>(raw);
+  } else {
+    value = object[key].get<long long>();
+  }
+  if (value < minimum) {
+    return minimum;
+  }
+  if (value > maximum) {
+    return maximum;
+  }
+  return static_cast<int>(value);
+}
+
+std::int64_t NowEpochMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             SystemClock::now().time_since_epoch())
+      .count();
+}
+
 }  // namespace
 
 LocalHub::LocalHub(std::string data_dir)
     : data_dir_(std::move(data_dir)),
       store_(Utf8ToPath(data_dir_) / L"jobs.db") {}
+
+LocalHub::~LocalHub() {
+  if (automation_) {
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    automation_->Stop(ignoredCode, ignoredMessage);
+    automation_.reset();
+  }
+  {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    stop_worker_ = true;
+    for (auto& entry : controls_) {
+      if (entry.second) {
+        entry.second->stop.store(true);
+      }
+    }
+    worker_cv_.notify_all();
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+}
 
 bool LocalHub::Init(std::string& code, std::string& message) {
   if (!store_.Open(code, message)) {
@@ -759,6 +836,91 @@ bool LocalHub::Init(std::string& code, std::string& message) {
   int recovered = 0;
   if (!store_.RecoverInterruptedJobs(recovered, code, message)) {
     return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    stop_worker_ = false;
+    worker_wake_ = false;
+  }
+  worker_ = std::thread(&LocalHub::WorkerLoop, this);
+
+  // Automation runtime (AUTO-002/003/004/006). A malformed automation.json
+  // must not prevent the local Hub from serving rename/preview/undo.
+  AutomationJobBackend backend;
+  backend.submit = [this](const AutomationJobRequest& request) {
+    nlohmann::json body = {
+        {"paths", request.paths},
+        {"rules", request.rules},
+        {"output", request.output},
+        {"conflict", request.conflict},
+        {"kind", request.kind},
+        {"async", true},
+        {"origin", request.origin},
+        {"priority", request.priority},
+        {"max_attempts", request.max_attempts},
+        {"idempotency_key", request.idempotency_key},
+    };
+    int status = 200;
+    std::string submitCode;
+    std::string submitMessage;
+    const nlohmann::json result =
+        ApplyAsync(body, status, submitCode, submitMessage);
+    AutomationJobHandle handle;
+    if (!result.value("ok", false)) {
+      handle.code = result.value("code", submitCode);
+      handle.message = result.value("message", submitMessage);
+      return handle;
+    }
+    const nlohmann::json& data = result["data"];
+    handle.ok = true;
+    handle.job_id = data.value("id", std::string());
+    handle.state = data.value("state", std::string("running"));
+    handle.total = data.value("items", nlohmann::json::array()).size();
+    if (data.contains("summary") && data["summary"].is_object()) {
+      handle.done = data["summary"].value("done", 0);
+      handle.failed = data["summary"].value("failed", 0);
+    }
+    return handle;
+  };
+  backend.poll = [this](const std::string& job_id) {
+    AutomationJobStatus status;
+    int httpStatus = 200;
+    std::string pollCode;
+    std::string pollMessage;
+    const nlohmann::json result =
+        Job(job_id, httpStatus, pollCode, pollMessage);
+    if (!result.value("ok", false)) {
+      status.ok = false;
+      status.code = result.value("code", pollCode);
+      status.message = result.value("message", pollMessage);
+      return status;
+    }
+    const nlohmann::json& data = result["data"];
+    status.ok = true;
+    status.found = true;
+    status.state = data.value("state", std::string());
+    status.total = data.value("items", nlohmann::json::array()).size();
+    if (data.contains("summary") && data["summary"].is_object()) {
+      status.done = data["summary"].value("done", 0);
+      status.failed = data["summary"].value("failed", 0);
+      status.cancelled = data["summary"].value("cancelled", 0);
+    }
+    return status;
+  };
+  automation_ = std::make_unique<AutomationRuntime>(Utf8ToPath(data_dir_),
+                                                    std::move(backend));
+  std::string automationCode;
+  std::string automationMessage;
+  if (!automation_->Load(automationCode, automationMessage)) {
+    automation_load_error_ = automationCode + ": " + automationMessage;
+  }
+  if (automation_->Config().value("enabled", false) &&
+      automation_->config_loaded()) {
+    std::string startCode;
+    std::string startMessage;
+    if (!automation_->Start(startCode, startMessage)) {
+      automation_load_error_ = startCode + ": " + startMessage;
+    }
   }
   started_at_ = std::chrono::steady_clock::now();
   initialized_ = true;
@@ -1351,6 +1513,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   int undoFailedCount = 0;
   int pendingCount = 0;
   int skippedCount = 0;
+  int cancelledCount = 0;
   for (const JobItemRecord& item : job.items) {
     const FsPath sourcePath = Utf8ToPath(item.source);
     const FsPath targetPath = Utf8ToPath(item.target);
@@ -1382,6 +1545,8 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
       ++pendingCount;
     } else if (item.status == "skipped") {
       ++skippedCount;
+    } else if (item.status == "cancelled") {
+      ++cancelledCount;
     }
   }
   nlohmann::json rules = nlohmann::json::array();
@@ -1393,17 +1558,49 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   if (!job.items.empty()) {
     sourceDir = PathToUtf8(Utf8ToPath(job.items.front().source).parent_path());
   }
+  const bool active = JobIsActiveState(job.state);
+  const bool canPause = job.state == "running" && job.control.empty();
+  const bool canResume = job.state == "paused" ||
+                         (job.state == "running" && job.control == "pause");
+  const bool canCancel = active;
+  const bool canRetry = job.state == "failed" || job.state == "cancelled" ||
+                        job.state == "partial";
+  const int totalCount = static_cast<int>(job.items.size());
+  int processedCount = doneCount + failedCount + unchangedCount + skippedCount +
+                       cancelledCount + undoneCount + undoFailedCount;
+  if (processedCount > totalCount) {
+    processedCount = totalCount;
+  }
   return nlohmann::json{
       {"id", job.id},
       {"created_at", job.created_at},
       {"state", job.state},
+      {"updated_at", job.updated_at},
       {"can_undo", canUndo},
+      {"can_pause", canPause},
+      {"can_resume", canResume},
+      {"can_cancel", canCancel},
+      {"can_retry", canRetry},
+      {"priority", job.priority},
+      {"control", job.control},
+      {"attempt", job.attempt},
+      {"max_attempts", job.max_attempts < 1 ? 1 : job.max_attempts},
+      {"origin", job.origin.empty() ? "manual" : job.origin},
+      {"idempotency_key", job.idempotency_key},
+      {"error", job.error},
+      {"verify_hash", job.verify_hash},
+      {"backup_dir", job.backup_dir},
       {"source_dir", sourceDir},
       {"output_mode", job.output_mode.empty() ? "inplace" : job.output_mode},
       {"output_dir", job.output_dir},
       {"conflict_policy", job.conflict_policy.empty() ? "fail" : job.conflict_policy},
       {"rules", std::move(rules)},
       {"items", std::move(items)},
+      {"progress", {
+          {"total", totalCount},
+          {"processed", processedCount},
+          {"percent", totalCount > 0 ? (processedCount * 100) / totalCount : 0},
+      }},
       {"summary", {
           {"done", doneCount},
           {"failed", failedCount},
@@ -1412,6 +1609,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
           {"undo_failed", undoFailedCount},
           {"pending", pendingCount},
           {"skipped", skippedCount},
+          {"cancelled", cancelledCount},
       }},
   };
 }
@@ -1438,9 +1636,10 @@ nlohmann::json LocalHub::Preview(const nlohmann::json& request,
   return MakeOk(PlanToJson(plan));
 }
 
-nlohmann::json LocalHub::Apply(const nlohmann::json& request,
-                               int& http_status, std::string& code,
-                               std::string& message) {
+bool LocalHub::PrepareJobRecord(const nlohmann::json& request, bool async,
+                                JobRecord& job, nlohmann::json& error,
+                                int& http_status, std::string& code,
+                                std::string& message) {
   std::vector<std::string> paths;
   RuleSet rules;
   Filters filters;
@@ -1452,37 +1651,56 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   NameOverrides overrides;
   if (!ParseRequest(request, paths, rules, filters, rawRules, code, message,
                     allowDirectories, allowFiles, output, conflict, overrides)) {
-    return MakeError(http_status, 422, code, message);
+    error = MakeError(http_status, 422, code, message);
+    return false;
   }
   if (paths.empty()) {
-    return MakeError(http_status, 422, "no_items", "no paths were provided");
-  }
-  std::lock_guard<std::mutex> lock(job_mutex_);
-  CrossProcessApplyLock processLock;
-  if (!processLock.locked()) {
-    return MakeError(http_status, 409, "busy",
-                     "another rename operation is in progress");
+    error = MakeError(http_status, 422, "no_items", "no paths were provided");
+    return false;
   }
   const Plan plan =
       BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles,
                 conflict, overrides);
   if (plan.summary.conflict > 0 || plan.summary.error > 0) {
-    return MakeError(http_status, 409, "plan_blocked",
-                     "preview contains conflicts or errors", PlanToJson(plan));
+    error = MakeError(http_status, 409, "plan_blocked",
+                      "preview contains conflicts or errors", PlanToJson(plan));
+    return false;
   }
 
-  JobRecord job;
+  job = JobRecord{};
   job.id = GenerateRandomHex(16);
   if (job.id.empty()) {
-    return MakeError(http_status, 500, "random_failed",
-                     "could not generate job id");
+    error = MakeError(http_status, 500, "random_failed",
+                      "could not generate job id");
+    return false;
   }
   job.created_at = UtcNowIso();
+  job.updated_at = job.created_at;
   job.state = "running";
   job.rules_json = rawRules;
   job.output_mode = output.mode;
   job.output_dir = output.mode == "inplace" ? std::string() : output.dir;
   job.conflict_policy = conflict.policy;
+  job.verify_hash = output.verify_hash;
+  job.backup_dir = conflict.backup_dir;
+  job.origin = ReadStringField(request, "origin", "manual");
+  if (job.origin.empty()) {
+    job.origin = "manual";
+  }
+  if (job.origin.size() > 200) {
+    job.origin.resize(200);
+  }
+  job.idempotency_key = ReadStringField(request, "idempotency_key");
+  if (job.idempotency_key.size() > 256) {
+    error = MakeError(http_status, 422, "invalid_request",
+                      "idempotency_key must be at most 256 characters");
+    return false;
+  }
+  job.priority = ReadIntField(request, "priority", 0, -100000, 100000);
+  job.max_attempts = ReadIntField(request, "max_attempts", 1, 1, 10);
+  // The synchronous path counts its single attempt up front; async jobs are
+  // counted when the worker starts executing them.
+  job.attempt = async ? 0 : 1;
   job.item_count = static_cast<int>(plan.items.size());
   job.items.reserve(plan.items.size());
   for (const PlanItem& item : plan.items) {
@@ -1511,156 +1729,64 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
     }
     job.items.push_back(std::move(record));
   }
+  return true;
+}
 
-  if (!store_.CreateJob(job, code, message)) {
-    return MakeError(http_status, 500, code, message);
+nlohmann::json LocalHub::Apply(const nlohmann::json& request,
+                               int& http_status, std::string& code,
+                               std::string& message) {
+  http_status = 200;
+  if (request.is_object() && request.contains("async") &&
+      request["async"].is_boolean() && request["async"].get<bool>()) {
+    return ApplyAsync(request, http_status, code, message);
   }
-
-  std::size_t doneCount = 0;
-  std::size_t failedCount = 0;
-  std::string storeErrorCode;
-  std::string storeErrorMessage;
-  FsPath backupRoot;
-  if (conflict.policy == "replace") {
-    const FsPath base = conflict.backup_dir.empty()
-                            ? Utf8ToPath(GetDefaultDataDirectory()) / L"backups"
-                            : Utf8ToPath(conflict.backup_dir);
-    backupRoot = base / Utf8ToPath(job.id);
-  }
-
-  for (std::size_t index = 0; index < plan.items.size(); ++index) {
-    const PlanItem& item = plan.items[index];
-    if (item.state != PlanState::Ready) {
-      continue;
-    }
-    DebugApplyLog("start index=" + std::to_string(index) + " source=" + item.source);
-    JobItemRecord& record = job.items[index];
-    std::string failureCode;
-    std::string failureMessage;
-    const FsPath sourcePath = Utf8ToPath(item.source);
-    const FsPath targetPath = Utf8ToPath(item.target);
-
-    if (!PathExists(sourcePath)) {
-      failureCode = "source_not_found";
-      failureMessage = "source no longer exists";
-    } else {
-      const auto currentIdentity = GetFileIdentity(sourcePath);
-      if (!currentIdentity.has_value() ||
-          !SameIdentity(item.identity, *currentIdentity)) {
-        failureCode = "source_changed";
-        failureMessage = "source changed since preview";
-      } else {
-        bool backedUp = false;
-        FsPath backupPath;
-        if (PathExists(targetPath)) {
-          if (item.replace_existing) {
-            std::error_code directoryError;
-            std::filesystem::create_directories(backupRoot, directoryError);
-            if (directoryError) {
-              failureCode = "backup_failed";
-              failureMessage = "could not create backup directory";
-            } else {
-              backupPath = backupRoot /
-                           Utf8ToPath(std::to_string(item.index) + "-" +
-                                      PathToUtf8(targetPath.filename()));
-              std::string backupCode;
-              std::string backupMessage;
-              if (MovePathNoReplace(targetPath, backupPath, backupCode,
-                                    backupMessage)) {
-                backedUp = true;
-                record.backup = PathToUtf8(backupPath);
-                store_.SetItemBackup(job.id, record.index, record.backup,
-                                     storeErrorCode, storeErrorMessage);
-              } else {
-                failureCode = "backup_failed";
-                failureMessage = backupMessage;
-              }
-            }
-          } else {
-            failureCode = "target_exists";
-            failureMessage = "target already exists";
-          }
-        }
-        if (failureCode.empty()) {
-          std::string operationCode;
-          std::string operationMessage;
-          bool operated = false;
-          if (output.mode == "copy") {
-            operated = CopyPathNoReplace(sourcePath, targetPath, operationCode,
-                                         operationMessage);
-          } else if (output.mode == "move") {
-            operated = MovePathNoReplace(sourcePath, targetPath, operationCode,
-                                         operationMessage);
-          } else {
-            operated = RenameNoReplace(sourcePath, targetPath, operationCode,
-                                       operationMessage);
-          }
-          if (operated && output.verify_hash && !IsDirectory(sourcePath)) {
-            const std::string sourceHash = FileSha256Hex(item.source);
-            const std::string targetHash = FileSha256Hex(item.target);
-            if (sourceHash.empty() || targetHash.empty() ||
-                sourceHash != targetHash) {
-              std::string removeCode;
-              std::string removeMessage;
-              RemovePath(targetPath, removeCode, removeMessage);
-              operated = false;
-              operationCode = "hash_mismatch";
-              operationMessage = "copied file hash did not match source";
-            }
-          }
-          if (!operated) {
-            failureCode = operationCode;
-            failureMessage = operationMessage;
-            if (backedUp) {
-              std::string restoreCode;
-              std::string restoreMessage;
-              if (MovePathNoReplace(backupPath, targetPath, restoreCode,
-                                    restoreMessage)) {
-                record.backup.clear();
-                store_.SetItemBackup(job.id, record.index, "", storeErrorCode,
-                                     storeErrorMessage);
-              } else {
-                failureMessage += "; backup kept at " +
-                                  PathToUtf8(backupPath);
-              }
-            }
-          }
-        }
+  const std::string idempotencyKey =
+      ReadStringField(request, "idempotency_key");
+  if (!idempotencyKey.empty()) {
+    std::string existingId;
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    if (store_.FindJobIdByIdempotencyKey(idempotencyKey, existingId,
+                                         ignoredCode, ignoredMessage)) {
+      JobRecord existing;
+      if (store_.GetJob(existingId, existing, code, message)) {
+        nlohmann::json data = JobToJson(existing);
+        data["idempotent_replay"] = true;
+        return MakeOk(std::move(data));
       }
     }
-
-    if (failureCode.empty()) {
-      record.status = "done";
-      record.code.clear();
-      record.message.clear();
-      ++doneCount;
-    } else {
-      record.status = "failed";
-      record.code = failureCode;
-      record.message = failureMessage;
-      ++failedCount;
-    }
-    if (!store_.SetItemStatus(job.id, record.index, record.status, record.code,
-                              record.message, storeErrorCode,
-                              storeErrorMessage)) {
-      DebugApplyLog("set status failed index=" + std::to_string(index) + " code=" + storeErrorCode);
-      break;
-    }
-    DebugApplyLog("done index=" + std::to_string(index) + " status=" + record.status);
   }
-  DebugApplyLog("loop finished");
-
-  if (!storeErrorCode.empty()) {
+  std::lock_guard<std::mutex> lock(job_mutex_);
+  CrossProcessApplyLock processLock;
+  if (!processLock.locked()) {
+    return MakeError(http_status, 409, "busy",
+                     "another rename operation is in progress");
+  }
+  JobRecord job;
+  nlohmann::json error;
+  if (!PrepareJobRecord(request, false, job, error, http_status, code,
+                        message)) {
+    return error;
+  }
+  // Register the active job + control object before the row exists so the
+  // worker cannot claim it and pause/cancel requests observe it atomically.
+  auto control = std::make_shared<ExecutionControl>();
+  {
+    std::lock_guard<std::mutex> controlLock(control_mutex_);
+    controls_[job.id] = control;
+    sync_job_id_ = job.id;
+  }
+  if (!store_.CreateJob(job, code, message)) {
+    ReleaseActive(job.id, true);
+    return MakeError(http_status, 500, code, message);
+  }
+  const JobExecutionResult result = RunJobItems(job, control, false);
+  ReleaseActive(job.id, true);
+  if (result.store_error) {
     std::string ignoredCode;
     std::string ignoredMessage;
     store_.SetJobState(job.id, "partial", ignoredCode, ignoredMessage);
-    return MakeError(http_status, 500, "db_error", storeErrorMessage);
-  }
-
-  const std::string finalState =
-      failedCount == 0 ? "succeeded" : (doneCount > 0 ? "partial" : "failed");
-  if (!store_.SetJobState(job.id, finalState, code, message)) {
-    return MakeError(http_status, 500, code, message);
+    return MakeError(http_status, 500, "db_error", result.error_message);
   }
   JobRecord finalJob;
   if (!store_.GetJob(job.id, finalJob, code, message)) {
@@ -1669,18 +1795,902 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
   return MakeOk(JobToJson(finalJob));
 }
 
-nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
-                              std::string& code, std::string& message) {
-  std::lock_guard<std::mutex> lock(job_mutex_);
+nlohmann::json LocalHub::ApplyAsync(const nlohmann::json& request,
+                                    int& http_status, std::string& code,
+                                    std::string& message) {
+  http_status = 200;
+  const std::string idempotencyKey =
+      ReadStringField(request, "idempotency_key");
+  auto replay = [&]() -> std::optional<nlohmann::json> {
+    if (idempotencyKey.empty()) {
+      return std::nullopt;
+    }
+    std::string existingId;
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    if (!store_.FindJobIdByIdempotencyKey(idempotencyKey, existingId,
+                                          ignoredCode, ignoredMessage)) {
+      return std::nullopt;
+    }
+    JobRecord existing;
+    if (!store_.GetJob(existingId, existing, code, message)) {
+      return std::nullopt;
+    }
+    nlohmann::json data = JobToJson(existing);
+    data["idempotent_replay"] = true;
+    return MakeOk(std::move(data));
+  };
+  if (auto replayed = replay(); replayed.has_value()) {
+    return *replayed;
+  }
+  JobRecord job;
+  nlohmann::json error;
+  if (!PrepareJobRecord(request, true, job, error, http_status, code,
+                        message)) {
+    return error;
+  }
+  if (!store_.CreateJob(job, code, message)) {
+    // A concurrent request with the same idempotency key may have won the
+    // unique index race; replay its job instead of failing.
+    if (auto replayed = replay(); replayed.has_value()) {
+      return *replayed;
+    }
+    return MakeError(http_status, 500, code, message);
+  }
+  NotifyWorker();
+  return MakeOk(JobToJson(job));
+}
+
+LocalHub::JobExecutionResult LocalHub::RunJobItems(
+    JobRecord& job, const std::shared_ptr<ExecutionControl>& control,
+    bool from_worker) {
+  (void)from_worker;
+  JobExecutionResult result;
+  const std::string mode = job.output_mode.empty() ? "inplace" : job.output_mode;
+  const std::string policy =
+      job.conflict_policy.empty() ? "fail" : job.conflict_policy;
+  FsPath backupRoot;
+  if (policy == "replace") {
+    const FsPath base =
+        job.backup_dir.empty()
+            ? Utf8ToPath(GetDefaultDataDirectory()) / L"backups"
+            : Utf8ToPath(job.backup_dir);
+    backupRoot = base / Utf8ToPath(job.id);
+  }
+  std::string storeErrorCode;
+  std::string storeErrorMessage;
+  // Test-only pacing hook: lets queue/control tests observe item boundaries
+  // deterministically without slowing normal execution. Ignored unless
+  // RH_TEST_ITEM_DELAY_MS is set to a positive number of milliseconds.
+  int testDelayMs = 0;
+#ifdef _WIN32
+  {
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "RH_TEST_ITEM_DELAY_MS") == 0 &&
+        value != nullptr) {
+      testDelayMs = std::atoi(value);
+      std::free(value);
+    }
+  }
+#endif
+  testDelayMs = std::clamp(testDelayMs, 0, 5000);
+  auto count_status = [&](const char* status) {
+    int count = 0;
+    for (const JobItemRecord& item : job.items) {
+      if (item.status == status) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  for (;;) {
+    bool paused = false;
+    bool cancelled = false;
+    bool stopped = false;
+    for (std::size_t index = 0; index < job.items.size(); ++index) {
+      JobItemRecord& record = job.items[index];
+      if (record.status != "pending") {
+        continue;
+      }
+      // SAFE-006: control flags are only observed at item (transaction)
+      // boundaries so a partially completed item is always left consistent.
+      if (control) {
+        if (control->stop.load()) {
+          stopped = true;
+          break;
+        }
+        if (control->cancel.load()) {
+          cancelled = true;
+          break;
+        }
+        if (control->pause.load()) {
+          paused = true;
+          break;
+        }
+      }
+      if (testDelayMs > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(testDelayMs));
+        if (control) {
+          if (control->stop.load()) {
+            stopped = true;
+            break;
+          }
+          if (control->cancel.load()) {
+            cancelled = true;
+            break;
+          }
+          if (control->pause.load()) {
+            paused = true;
+            break;
+          }
+        }
+      }
+      DebugApplyLog("start index=" + std::to_string(record.index) +
+                    " source=" + record.source);
+      std::string failureCode;
+      std::string failureMessage;
+      const FsPath sourcePath = Utf8ToPath(record.source);
+      const FsPath targetPath = Utf8ToPath(record.target);
+      if (!PathExists(sourcePath)) {
+        failureCode = "source_not_found";
+        failureMessage = "source no longer exists";
+      } else {
+        FileIdentity expected;
+        expected.valid = record.file_index != 0;
+        expected.size = record.size;
+        expected.last_write_filetime = record.last_write_filetime;
+        expected.volume_serial = record.volume_serial;
+        expected.file_index = record.file_index;
+        const auto currentIdentity = GetFileIdentity(sourcePath);
+        if (!currentIdentity.has_value() ||
+            !SameIdentity(expected, *currentIdentity)) {
+          failureCode = "source_changed";
+          failureMessage = "source changed since preview";
+        } else {
+          bool backedUp = false;
+          FsPath backupPath;
+          // A case-only rename targets the same directory entry; treat it as a
+          // real rename instead of an existing-target conflict.
+          const bool caseOnlyTarget =
+              PathExists(sourcePath) && IsSameFile(sourcePath, targetPath);
+          if (PathExists(targetPath) && !caseOnlyTarget) {
+            if (policy == "replace") {
+              std::error_code directoryError;
+              std::filesystem::create_directories(backupRoot, directoryError);
+              if (directoryError) {
+                failureCode = "backup_failed";
+                failureMessage = "could not create backup directory";
+              } else {
+                backupPath =
+                    backupRoot /
+                    Utf8ToPath(std::to_string(record.index) + "-" +
+                               PathToUtf8(targetPath.filename()));
+                std::string backupCode;
+                std::string backupMessage;
+                if (MovePathNoReplace(targetPath, backupPath, backupCode,
+                                      backupMessage)) {
+                  backedUp = true;
+                  record.backup = PathToUtf8(backupPath);
+                  store_.SetItemBackup(job.id, record.index, record.backup,
+                                       storeErrorCode, storeErrorMessage);
+                } else {
+                  failureCode = "backup_failed";
+                  failureMessage = backupMessage;
+                }
+              }
+            } else {
+              failureCode = "target_exists";
+              failureMessage = "target already exists";
+            }
+          }
+          if (failureCode.empty()) {
+            std::string operationCode;
+            std::string operationMessage;
+            bool operated = false;
+            if (mode == "copy") {
+              operated = CopyPathNoReplace(sourcePath, targetPath,
+                                           operationCode, operationMessage);
+            } else if (mode == "move") {
+              operated = MovePathNoReplace(sourcePath, targetPath,
+                                           operationCode, operationMessage);
+            } else {
+              operated = RenameNoReplace(sourcePath, targetPath,
+                                         operationCode, operationMessage);
+            }
+            if (operated && job.verify_hash && !IsDirectory(sourcePath)) {
+              const std::string sourceHash = FileSha256Hex(record.source);
+              const std::string targetHash = FileSha256Hex(record.target);
+              if (sourceHash.empty() || targetHash.empty() ||
+                  sourceHash != targetHash) {
+                std::string removeCode;
+                std::string removeMessage;
+                RemovePath(targetPath, removeCode, removeMessage);
+                operated = false;
+                operationCode = "hash_mismatch";
+                operationMessage = "copied file hash did not match source";
+              }
+            }
+            if (!operated) {
+              failureCode = operationCode;
+              failureMessage = operationMessage;
+              if (backedUp) {
+                std::string restoreCode;
+                std::string restoreMessage;
+                if (MovePathNoReplace(backupPath, targetPath, restoreCode,
+                                      restoreMessage)) {
+                  record.backup.clear();
+                  store_.SetItemBackup(job.id, record.index, "", storeErrorCode,
+                                       storeErrorMessage);
+                } else {
+                  failureMessage +=
+                      "; backup kept at " + PathToUtf8(backupPath);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (failureCode.empty()) {
+        record.status = "done";
+        record.code.clear();
+        record.message.clear();
+      } else {
+        record.status = "failed";
+        record.code = failureCode;
+        record.message = failureMessage;
+      }
+      if (!store_.SetItemStatus(job.id, record.index, record.status,
+                                record.code, record.message, storeErrorCode,
+                                storeErrorMessage)) {
+        DebugApplyLog("set status failed index=" + std::to_string(index) +
+                      " code=" + storeErrorCode);
+        break;
+      }
+      DebugApplyLog("done index=" + std::to_string(record.index) +
+                    " status=" + record.status);
+    }
+
+    if (!storeErrorCode.empty()) {
+      result.store_error = true;
+      result.error_code = storeErrorCode;
+      result.error_message = storeErrorMessage;
+      result.state = "partial";
+      return result;
+    }
+
+    const int doneCount = count_status("done");
+    const int failedCount = count_status("failed");
+    std::string ignoredCode;
+    std::string ignoredMessage;
+
+    if (stopped) {
+      // Process is shutting down: record remaining items as interrupted so a
+      // restart never re-runs them silently.
+      int interrupted = 0;
+      for (JobItemRecord& record : job.items) {
+        if (record.status != "pending") {
+          continue;
+        }
+        record.status = "failed";
+        record.code = "interrupted";
+        record.message = "process exited before this item completed";
+        ++interrupted;
+        store_.SetItemStatus(job.id, record.index, record.status, record.code,
+                             record.message, ignoredCode, ignoredMessage);
+      }
+      const std::string finalState = doneCount > 0 ? "partial" : "failed";
+      store_.SetJobStateAndControl(job.id, finalState, "", ignoredCode,
+                                   ignoredMessage);
+      store_.SetJobError(job.id, "runtime stopped before the job completed",
+                         ignoredCode, ignoredMessage);
+      result.state = finalState;
+      result.done = doneCount;
+      result.failed = failedCount + interrupted;
+      result.interrupted = true;
+      return result;
+    }
+    if (cancelled) {
+      int cancelledItems = 0;
+      store_.CancelPendingItems(job.id, cancelledItems, ignoredCode,
+                                ignoredMessage);
+      for (JobItemRecord& record : job.items) {
+        if (record.status == "pending") {
+          record.status = "cancelled";
+          record.code = "job_cancelled";
+          record.message = "job was cancelled before this item ran";
+        }
+      }
+      store_.SetJobStateAndControl(job.id, "cancelled", "", ignoredCode,
+                                   ignoredMessage);
+      result.state = "cancelled";
+      result.done = doneCount;
+      result.failed = failedCount;
+      result.cancelled = cancelledItems;
+      result.cancelled_by_user = true;
+      return result;
+    }
+    if (paused) {
+      store_.SetJobStateAndControl(job.id, "paused", "", ignoredCode,
+                                   ignoredMessage);
+      result.state = "paused";
+      result.done = doneCount;
+      result.failed = failedCount;
+      result.paused = true;
+      return result;
+    }
+    if (failedCount == 0) {
+      store_.SetJobStateAndControl(job.id, "succeeded", "", ignoredCode,
+                                   ignoredMessage);
+      result.state = "succeeded";
+      result.done = doneCount;
+      result.failed = 0;
+      return result;
+    }
+    // ENT-012: bounded automatic retry of failed items.
+    if (job.attempt < job.max_attempts) {
+      ++job.attempt;
+      store_.SetJobAttempt(job.id, job.attempt, ignoredCode, ignoredMessage);
+      int reset = 0;
+      store_.ResetItemsForRetry(job.id, reset, ignoredCode, ignoredMessage);
+      if (reset > 0) {
+        for (JobItemRecord& record : job.items) {
+          if (record.status == "failed") {
+            record.status = "pending";
+            record.code.clear();
+            record.message.clear();
+          }
+        }
+        DebugApplyLog("auto retry attempt=" + std::to_string(job.attempt));
+        continue;
+      }
+    }
+    const std::string finalState = doneCount > 0 ? "partial" : "failed";
+    store_.SetJobStateAndControl(job.id, finalState, "", ignoredCode,
+                                 ignoredMessage);
+    result.state = finalState;
+    result.done = doneCount;
+    result.failed = failedCount;
+    return result;
+  }
+}
+
+void LocalHub::ExecuteJob(const std::string& job_id,
+                          const std::shared_ptr<ExecutionControl>& control) {
+  JobRecord job;
+  std::string code;
+  std::string message;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    return;
+  }
+  // Honour control flags persisted before the worker claimed the job.
+  if (job.control == "cancel") {
+    control->cancel.store(true);
+  }
+  if (job.control == "pause") {
+    control->pause.store(true);
+  }
+  std::string ignoredCode;
+  std::string ignoredMessage;
+  if (control->cancel.load()) {
+    int cancelledItems = 0;
+    store_.CancelPendingItems(job_id, cancelledItems, ignoredCode,
+                              ignoredMessage);
+    store_.SetJobStateAndControl(job_id, "cancelled", "", ignoredCode,
+                                 ignoredMessage);
+    return;
+  }
+  if (control->pause.load()) {
+    store_.SetJobStateAndControl(job_id, "paused", "", ignoredCode,
+                                 ignoredMessage);
+    return;
+  }
   CrossProcessApplyLock processLock;
   if (!processLock.locked()) {
-    return MakeError(http_status, 409, "busy",
-                     "another rename operation is in progress");
+    // Another process is renaming right now. Requeue the job and let the
+    // worker retry after a short delay; never run two apply operations at
+    // once.
+    if (control->cancel.load()) {
+      int cancelledItems = 0;
+      store_.CancelPendingItems(job_id, cancelledItems, ignoredCode,
+                                ignoredMessage);
+      store_.SetJobStateAndControl(job_id, "cancelled", "", ignoredCode,
+                                   ignoredMessage);
+    } else if (control->pause.load()) {
+      store_.SetJobStateAndControl(job_id, "paused", "", ignoredCode,
+                                   ignoredMessage);
+    } else {
+      store_.SetJobStateAndControl(job_id, "running", "", ignoredCode,
+                                   ignoredMessage);
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    return;
   }
+  // Pause/cancel may have arrived while waiting for the cross-process lock.
+  if (control->cancel.load()) {
+    int cancelledItems = 0;
+    store_.CancelPendingItems(job_id, cancelledItems, ignoredCode,
+                              ignoredMessage);
+    store_.SetJobStateAndControl(job_id, "cancelled", "", ignoredCode,
+                                 ignoredMessage);
+    return;
+  }
+  if (control->pause.load()) {
+    store_.SetJobStateAndControl(job_id, "paused", "", ignoredCode,
+                                 ignoredMessage);
+    return;
+  }
+  // Count this execution attempt and clear any stale error/control.
+  ++job.attempt;
+  store_.SetJobAttempt(job_id, job.attempt, ignoredCode, ignoredMessage);
+  store_.SetJobStateAndControl(job_id, "running", "", ignoredCode,
+                               ignoredMessage);
+  store_.SetJobError(job_id, "", ignoredCode, ignoredMessage);
+  RunJobItems(job, control, true);
+}
+
+void LocalHub::WorkerLoop() {
+  for (;;) {
+    std::string jobId;
+    std::shared_ptr<ExecutionControl> control;
+    {
+      std::unique_lock<std::mutex> lock(control_mutex_);
+      if (stop_worker_) {
+        break;
+      }
+      if (!sync_job_id_.empty()) {
+        // A synchronous Apply/Undo is using the executor; do not claim work.
+        worker_cv_.wait_for(lock, std::chrono::milliseconds(50), [&] {
+          return stop_worker_ || sync_job_id_.empty();
+        });
+        continue;
+      }
+      std::string code;
+      std::string message;
+      if (!store_.NextQueuedJob(jobId, code, message)) {
+        worker_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+          return stop_worker_ || worker_wake_;
+        });
+        worker_wake_ = false;
+        continue;
+      }
+      control = std::make_shared<ExecutionControl>();
+      controls_[jobId] = control;
+      active_job_id_ = jobId;
+    }
+    ExecuteJob(jobId, control);
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      if (active_job_id_ == jobId) {
+        active_job_id_.clear();
+      }
+      controls_.erase(jobId);
+      worker_wake_ = false;
+      control_cv_.notify_all();
+    }
+  }
+}
+
+void LocalHub::NotifyWorker() {
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  worker_wake_ = true;
+  worker_cv_.notify_all();
+}
+
+void LocalHub::ReleaseActive(const std::string& job_id, bool remove_control) {
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  if (active_job_id_ == job_id) {
+    active_job_id_.clear();
+  }
+  if (sync_job_id_ == job_id) {
+    sync_job_id_.clear();
+  }
+  if (remove_control) {
+    controls_.erase(job_id);
+  }
+  worker_cv_.notify_all();
+  control_cv_.notify_all();
+}
+
+nlohmann::json LocalHub::ControlError(int& http_status, int status,
+                                      const std::string& error_code,
+                                      const std::string& message,
+                                      const JobRecord* job) const {
+  if (job != nullptr) {
+    return MakeError(http_status, status, error_code, message,
+                     JobToJson(*job));
+  }
+  return MakeError(http_status, status, error_code, message);
+}
+
+nlohmann::json LocalHub::JobResult(const std::string& job_id,
+                                   int& http_status, std::string& code,
+                                   std::string& message) {
+  http_status = 200;
   JobRecord job;
   if (!store_.GetJob(job_id, job, code, message)) {
     const int status = code == "job_not_found" ? 404 : 500;
     return MakeError(http_status, status, code, message);
+  }
+  return MakeOk(JobToJson(job));
+}
+
+nlohmann::json LocalHub::PauseJob(const std::string& job_id,
+                                  int& http_status, std::string& code,
+                                  std::string& message) {
+  http_status = 200;
+  std::unique_lock<std::mutex> lock(control_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  if (job.state == "paused") {
+    return MakeOk(JobToJson(job));
+  }
+  if (job.state != "running") {
+    return ControlError(
+        http_status, 409, "invalid_state",
+        "job cannot be paused in state '" + job.state + "'", &job);
+  }
+  const bool active = active_job_id_ == job_id || sync_job_id_ == job_id;
+  if (!active) {
+    // Queued job: pause immediately. Holding control_mutex_ stops the worker
+    // from claiming the job concurrently.
+    if (!store_.SetJobStateAndControl(job_id, "paused", "", code, message)) {
+      return MakeError(http_status, 500, code, message);
+    }
+    lock.unlock();
+    return JobResult(job_id, http_status, code, message);
+  }
+  auto control = controls_[job_id];
+  if (control) {
+    control->pause.store(true);
+  }
+  if (!store_.SetJobControl(job_id, "pause", code, message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  lock.unlock();
+  // Wait briefly for the worker to reach the next item boundary.
+  {
+    std::unique_lock<std::mutex> waitLock(control_mutex_);
+    control_cv_.wait_for(waitLock, std::chrono::milliseconds(2000),
+                         [&] {
+                           return active_job_id_ != job_id &&
+                                  sync_job_id_ != job_id;
+                         });
+  }
+  return JobResult(job_id, http_status, code, message);
+}
+
+nlohmann::json LocalHub::ResumeJob(const std::string& job_id,
+                                   int& http_status, std::string& code,
+                                   std::string& message) {
+  http_status = 200;
+  std::unique_lock<std::mutex> lock(control_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  if (job.state == "paused") {
+    if (!store_.SetJobStateAndControl(job_id, "running", "", code, message)) {
+      return MakeError(http_status, 500, code, message);
+    }
+    worker_wake_ = true;
+    worker_cv_.notify_all();
+    lock.unlock();
+    return JobResult(job_id, http_status, code, message);
+  }
+  if (job.state == "running") {
+    if (job.control == "pause") {
+      auto control = controls_[job_id];
+      if (control) {
+        control->pause.store(false);
+      }
+      if (!store_.SetJobControl(job_id, "", code, message)) {
+        return MakeError(http_status, 500, code, message);
+      }
+      lock.unlock();
+      return JobResult(job_id, http_status, code, message);
+    }
+    return MakeOk(JobToJson(job));
+  }
+  return ControlError(
+      http_status, 409, "invalid_state",
+      "job cannot be resumed in state '" + job.state + "'", &job);
+}
+
+nlohmann::json LocalHub::CancelJob(const std::string& job_id,
+                                   int& http_status, std::string& code,
+                                   std::string& message) {
+  http_status = 200;
+  std::unique_lock<std::mutex> lock(control_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  if (job.state == "cancelled") {
+    return MakeOk(JobToJson(job));
+  }
+  if (!JobIsActiveState(job.state)) {
+    return ControlError(
+        http_status, 409, "invalid_state",
+        "job is already finished and cannot be cancelled", &job);
+  }
+  const bool active = active_job_id_ == job_id || sync_job_id_ == job_id;
+  if (!active) {
+    // Queued or paused job: nothing is executing, so finalize immediately.
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    store_.SetJobStateAndControl(job_id, "cancelling", "cancel", ignoredCode,
+                                 ignoredMessage);
+    int cancelledItems = 0;
+    store_.CancelPendingItems(job_id, cancelledItems, ignoredCode,
+                              ignoredMessage);
+    store_.SetJobStateAndControl(job_id, "cancelled", "", ignoredCode,
+                                 ignoredMessage);
+    lock.unlock();
+    return JobResult(job_id, http_status, code, message);
+  }
+  auto control = controls_[job_id];
+  if (control) {
+    control->cancel.store(true);
+  }
+  if (!store_.SetJobStateAndControl(job_id, "cancelling", "cancel", code,
+                                    message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  lock.unlock();
+  {
+    std::unique_lock<std::mutex> waitLock(control_mutex_);
+    control_cv_.wait_for(waitLock, std::chrono::milliseconds(3000),
+                         [&] {
+                           return active_job_id_ != job_id &&
+                                  sync_job_id_ != job_id;
+                         });
+  }
+  return JobResult(job_id, http_status, code, message);
+}
+
+nlohmann::json LocalHub::RetryJob(const std::string& job_id,
+                                  int& http_status, std::string& code,
+                                  std::string& message) {
+  http_status = 200;
+  std::unique_lock<std::mutex> lock(control_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  if (active_job_id_ == job_id || sync_job_id_ == job_id ||
+      JobIsActiveState(job.state)) {
+    return ControlError(
+        http_status, 409, "job_active",
+        "job is still active; cancel it or wait before retrying", &job);
+  }
+  if (job.state != "failed" && job.state != "cancelled" &&
+      job.state != "partial") {
+    return ControlError(
+        http_status, 409, "nothing_to_retry",
+        "job in state '" + job.state + "' cannot be retried", &job);
+  }
+  std::string ignoredCode;
+  std::string ignoredMessage;
+  int reset = 0;
+  if (!store_.ResetItemsForRetry(job_id, reset, ignoredCode, ignoredMessage)) {
+    return MakeError(http_status, 500, ignoredCode, ignoredMessage);
+  }
+  if (reset == 0) {
+    bool hasPending = false;
+    for (const JobItemRecord& item : job.items) {
+      if (item.status == "pending") {
+        hasPending = true;
+      }
+    }
+    if (!hasPending) {
+      return ControlError(
+          http_status, 409, "nothing_to_retry",
+          "job has no failed or cancelled items to retry", &job);
+    }
+  }
+  store_.SetJobError(job_id, "", ignoredCode, ignoredMessage);
+  if (!store_.SetJobStateAndControl(job_id, "running", "", code, message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  worker_wake_ = true;
+  worker_cv_.notify_all();
+  lock.unlock();
+  return JobResult(job_id, http_status, code, message);
+}
+
+nlohmann::json LocalHub::SetJobPriority(const std::string& job_id,
+                                        int priority, int& http_status,
+                                        std::string& code,
+                                        std::string& message) {
+  http_status = 200;
+  if (priority < -100000) {
+    priority = -100000;
+  } else if (priority > 100000) {
+    priority = 100000;
+  }
+  std::unique_lock<std::mutex> lock(control_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  if (JobIsTerminalState(job.state)) {
+    return ControlError(http_status, 409, "invalid_state",
+                        "priority of a finished job cannot be changed", &job);
+  }
+  if (!store_.SetJobPriority(job_id, priority, code, message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  lock.unlock();
+  return JobResult(job_id, http_status, code, message);
+}
+
+nlohmann::json LocalHub::AutomationStatus() {
+  if (!automation_) {
+    return nlohmann::json{{"ok", false},
+                          {"code", "not_initialized"},
+                          {"message", "automation runtime is not initialized"}};
+  }
+  nlohmann::json data = automation_->Status();
+  if (!automation_load_error_.empty()) {
+    data["load_error"] = automation_load_error_;
+  }
+  return MakeOk(std::move(data));
+}
+
+nlohmann::json LocalHub::AutomationConfig() {
+  if (!automation_) {
+    return nlohmann::json{{"ok", false},
+                          {"code", "not_initialized"},
+                          {"message", "automation runtime is not initialized"}};
+  }
+  return MakeOk(automation_->Config());
+}
+
+nlohmann::json LocalHub::AutomationSaveConfig(const nlohmann::json& config,
+                                              int& http_status,
+                                              std::string& code,
+                                              std::string& message) {
+  http_status = 200;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  std::string saveCode;
+  std::string saveMessage;
+  if (!automation_->SaveConfig(config, saveCode, saveMessage)) {
+    code = saveCode;
+    message = saveMessage;
+    const int status = (saveCode == "io_error" || saveCode == "config_write_failed")
+                           ? 500
+                           : 422;
+    return MakeError(http_status, status, saveCode, saveMessage);
+  }
+  nlohmann::json data = {
+      {"saved", true},
+      {"status", automation_->Status()},
+  };
+  return MakeOk(std::move(data));
+}
+
+nlohmann::json LocalHub::AutomationStart(int& http_status, std::string& code,
+                                         std::string& message) {
+  http_status = 200;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  if (!automation_->Start(code, message)) {
+    const int status = code == "config_invalid" ? 422 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  return MakeOk(automation_->Status());
+}
+
+nlohmann::json LocalHub::AutomationStop(int& http_status, std::string& code,
+                                        std::string& message) {
+  http_status = 200;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  if (!automation_->Stop(code, message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  return MakeOk(automation_->Status());
+}
+
+nlohmann::json LocalHub::AutomationRun(const nlohmann::json& request,
+                                       int& http_status, std::string& code,
+                                       std::string& message) {
+  http_status = 200;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  if (!request.is_object() || !request.contains("task_id") ||
+      !request["task_id"].is_string()) {
+    return MakeError(http_status, 422, "invalid_request",
+                     "task_id is required");
+  }
+  const std::string taskId = request["task_id"].get<std::string>();
+  const int waitMs = ReadIntField(request, "wait_ms", 10000, 0, 60000);
+  return automation_->RunNow(taskId, waitMs, http_status, code, message);
+}
+
+nlohmann::json LocalHub::AutomationEvents(int limit, int& http_status,
+                                          std::string& code,
+                                          std::string& message) {
+  http_status = 200;
+  (void)code;
+  (void)message;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  return MakeOk(nlohmann::json{{"events", automation_->Events(limit)}});
+}
+
+nlohmann::json LocalHub::AutomationClearEvents(int& http_status,
+                                               std::string& code,
+                                               std::string& message) {
+  http_status = 200;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  if (!automation_->ClearEvents(code, message)) {
+    return MakeError(http_status, 500, code, message);
+  }
+  return MakeOk(nlohmann::json{{"cleared", true}});
+}
+
+nlohmann::json LocalHub::AutomationWatchControl(const std::string& watch_id,
+                                                bool pause, int& http_status,
+                                                std::string& code,
+                                                std::string& message) {
+  http_status = 200;
+  if (!automation_) {
+    return MakeError(http_status, 500, "not_initialized",
+                     "automation runtime is not initialized");
+  }
+  const bool ok = pause ? automation_->PauseWatch(watch_id, code, message)
+                        : automation_->ResumeWatch(watch_id, code, message);
+  if (!ok) {
+    const int status = code == "watch_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  return MakeOk(automation_->Status());
+}
+nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
+                              std::string& code, std::string& message) {
+  http_status = 200;
+  std::lock_guard<std::mutex> lock(job_mutex_);
+  JobRecord job;
+  if (!store_.GetJob(job_id, job, code, message)) {
+    const int status = code == "job_not_found" ? 404 : 500;
+    return MakeError(http_status, status, code, message);
+  }
+  // A running/paused/cancelling job can still change files; only terminal
+  // jobs may be undone. (An async job does not hold job_mutex_, so this check
+  // is what protects it.)
+  if (JobIsActiveState(job.state)) {
+    return MakeError(http_status, 409, "job_active",
+                     "job is still active; pause/cancel it or wait before undo",
+                     JobToJson(job));
+  }
+  CrossProcessApplyLock processLock;
+  if (!processLock.locked()) {
+    return MakeError(http_status, 409, "busy",
+                     "another rename operation is in progress");
   }
   int attempted = 0;
   int failed = 0;
@@ -1719,7 +2729,8 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
           failureCode = removeCode;
           failureMessage = removeMessage;
         }
-      } else if (PathExists(sourcePath)) {
+      } else if (PathExists(sourcePath) &&
+                 !IsSameFile(sourcePath, targetPath)) {
         failureCode = "undo_source_exists";
         failureMessage = "original path is now occupied";
       } else {
@@ -1795,8 +2806,17 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
 
 nlohmann::json LocalHub::Jobs(int limit, int& http_status, std::string& code,
                               std::string& message) {
+  http_status = 200;
+  JobListQuery query;
+  query.limit = limit;
+  return Jobs(query, http_status, code, message);
+}
+
+nlohmann::json LocalHub::Jobs(const JobListQuery& query, int& http_status,
+                              std::string& code, std::string& message) {
+  http_status = 200;
   std::vector<JobSummary> summaries;
-  if (!store_.ListJobs(limit, summaries, code, message)) {
+  if (!store_.ListJobs(query, summaries, code, message)) {
     return MakeError(http_status, 500, code, message);
   }
   nlohmann::json jobs = nlohmann::json::array();
@@ -1808,9 +2828,17 @@ nlohmann::json LocalHub::Jobs(int limit, int& http_status, std::string& code,
     jobs.push_back({
         {"id", summary.id},
         {"created_at", summary.created_at},
+        {"updated_at", summary.updated_at},
         {"state", summary.state},
         {"item_count", summary.item_count},
         {"source_dir", sourceDir},
+        {"priority", summary.priority},
+        {"control", summary.control},
+        {"attempt", summary.attempt},
+        {"max_attempts", summary.max_attempts < 1 ? 1 : summary.max_attempts},
+        {"origin", summary.origin.empty() ? "manual" : summary.origin},
+        {"done_count", summary.done_count},
+        {"failed_count", summary.failed_count},
     });
   }
   return MakeOk(nlohmann::json{{"jobs", std::move(jobs)}});
@@ -1818,17 +2846,31 @@ nlohmann::json LocalHub::Jobs(int limit, int& http_status, std::string& code,
 
 nlohmann::json LocalHub::ClearJobs(int& deleted, int& http_status,
                                    std::string& code, std::string& message) {
+  http_status = 200;
   std::lock_guard<std::mutex> lock(job_mutex_);
   deleted = 0;
+  int activeCount = 0;
+  {
+    JobListQuery activeQuery;
+    activeQuery.limit = 500;
+    activeQuery.state = "active";
+    std::vector<JobSummary> activeJobs;
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    if (store_.ListJobs(activeQuery, activeJobs, ignoredCode, ignoredMessage)) {
+      activeCount = static_cast<int>(activeJobs.size());
+    }
+  }
   if (!store_.ClearJobs(deleted, code, message)) {
     return MakeError(http_status, 500, code, message);
   }
-  return MakeOk(nlohmann::json{{"deleted", deleted}});
+  return MakeOk(nlohmann::json{{"deleted", deleted},
+                               {"skipped_active", activeCount}});
 }
 
 nlohmann::json LocalHub::Job(const std::string& job_id, int& http_status,
                              std::string& code, std::string& message) {
-  std::lock_guard<std::mutex> lock(job_mutex_);
+  http_status = 200;
   JobRecord job;
   if (!store_.GetJob(job_id, job, code, message)) {
     const int status = code == "job_not_found" ? 404 : 500;

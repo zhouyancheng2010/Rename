@@ -1053,3 +1053,675 @@ TEST_CASE("filters and recursive scan") {
   CHECK(plan.summary.ready == 1);
   CHECK(plan.summary.skipped == 1);
 }
+
+// ===========================================================================
+// Round-1: job queue, pause/resume/cancel, priority, retry, idempotency
+// (SAFE-006 / ENT-012). The tests use RH_TEST_ITEM_DELAY_MS to pace the worker
+// so pause/cancel/priority boundaries are deterministic.
+// ===========================================================================
+
+#include <chrono>
+#include <functional>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+
+void SetItemDelay(int milliseconds) {
+#ifdef _WIN32
+  _putenv_s("RH_TEST_ITEM_DELAY_MS", std::to_string(milliseconds).c_str());
+#else
+  (void)milliseconds;
+#endif
+}
+
+json PollJob(LocalHub& hub, const std::string& jobId,
+             const std::function<bool(const json&)>& predicate,
+             int timeoutMs = 12000) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  json last;
+  while (std::chrono::steady_clock::now() < deadline) {
+    int status = 200;
+    std::string code;
+    std::string message;
+    last = hub.Job(jobId, status, code, message);
+    if (last.value("ok", false) && predicate(last["data"])) {
+      return last;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return last;
+}
+
+bool IsTerminalJob(const json& job) {
+  const std::string state = job.value("state", std::string());
+  return state == "succeeded" || state == "partial" || state == "failed" ||
+         state == "cancelled" || state == "undone" || state == "undo_partial";
+}
+
+json SubmitAsync(LocalHub& hub, const json& request, int expectedStatus = 200) {
+  int status = 200;
+  std::string code;
+  std::string message;
+  json result = hub.ApplyAsync(request, status, code, message);
+  CHECK(status == expectedStatus);
+  return result;
+}
+
+}  // namespace
+
+TEST_CASE("async job pauses between items and resumes to completion") {
+  SetItemDelay(150);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-pause";
+  std::filesystem::create_directories(folder);
+  std::vector<std::filesystem::path> files;
+  json paths = json::array();
+  for (int index = 1; index <= 6; ++index) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%03d-item%d.txt", index, index);
+    files.push_back(WriteFile(folder, Utf8ToPath(name).wstring(), "data"));
+    paths.push_back(PathToUtf8(files.back()));
+  }
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = paths;
+  request["rules"] = json::parse(
+      R"([{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}])");
+  request["async"] = true;
+  request["priority"] = 5;
+  request["max_attempts"] = 2;
+
+  const json accepted = SubmitAsync(hub, request);
+  REQUIRE(accepted["ok"].get<bool>());
+  const std::string jobId = accepted["data"]["id"].get<std::string>();
+  CHECK(accepted["data"]["state"] == "running");
+  CHECK(accepted["data"]["priority"] == 5);
+  CHECK(accepted["data"]["max_attempts"] == 2);
+  CHECK(accepted["data"]["can_pause"].get<bool>());
+
+  // Wait until the worker has completed at least two items.
+  const json running = PollJob(hub, jobId, [](const json& job) {
+    return job["summary"]["done"].get<int>() >= 2;
+  });
+  REQUIRE(running["ok"].get<bool>());
+  CHECK(running["data"]["state"] == "running");
+
+  int status = 200;
+  const json paused = hub.PauseJob(jobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(paused["ok"].get<bool>());
+  CHECK(paused["data"]["state"] == "paused");
+  CHECK(paused["data"]["can_resume"].get<bool>());
+  CHECK_FALSE(paused["data"]["can_pause"].get<bool>());
+  const int doneAtPause = paused["data"]["summary"]["done"].get<int>();
+  CHECK(doneAtPause >= 2);
+  CHECK(doneAtPause < 6);
+  CHECK(paused["data"]["summary"]["pending"].get<int>() == 6 - doneAtPause);
+
+  // While paused nothing else may run.
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  const json stillPaused = PollJob(hub, jobId, [](const json& job) {
+    return job["state"] == "paused";
+  });
+  CHECK(stillPaused["data"]["state"] == "paused");
+  CHECK(stillPaused["data"]["summary"]["done"].get<int>() == doneAtPause);
+
+  // Resume: the worker picks the job up again and finishes the rest.
+  const json resumed = hub.ResumeJob(jobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(resumed["ok"].get<bool>());
+  CHECK(resumed["data"]["state"] == "running");
+  const json finished = PollJob(hub, jobId, IsTerminalJob);
+  REQUIRE(finished["ok"].get<bool>());
+  CHECK(finished["data"]["state"] == "succeeded");
+  CHECK(finished["data"]["summary"]["done"].get<int>() == 6);
+  CHECK(finished["data"]["summary"]["failed"].get<int>() == 0);
+  for (int index = 1; index <= 6; ++index) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "item%d.txt", index);
+    CHECK(std::filesystem::exists(folder / Utf8ToPath(name)));
+  }
+  CHECK_FALSE(std::filesystem::exists(files.front()));
+
+  // A paused/succeeded job rejects pause/resume transitions cleanly.
+  const json pauseAgain = hub.PauseJob(jobId, status, code, message);
+  CHECK(status == 409);
+  CHECK(pauseAgain["code"] == "invalid_state");
+
+  // Undo still works after pause/resume.
+  const json undone = hub.Undo(jobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(files.front()));
+  SetItemDelay(0);
+}
+
+TEST_CASE("cancel marks remaining items and retry completes them") {
+  SetItemDelay(150);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-cancel";
+  std::filesystem::create_directories(folder);
+  std::vector<std::filesystem::path> files;
+  json paths = json::array();
+  for (int index = 1; index <= 5; ++index) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%03d-part%d.txt", index, index);
+    files.push_back(WriteFile(folder, Utf8ToPath(name).wstring(), "data"));
+    paths.push_back(PathToUtf8(files.back()));
+  }
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = paths;
+  request["rules"] = json::parse(
+      R"([{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}])");
+  request["async"] = true;
+  const json accepted = SubmitAsync(hub, request);
+  REQUIRE(accepted["ok"].get<bool>());
+  const std::string jobId = accepted["data"]["id"].get<std::string>();
+
+  const json running = PollJob(hub, jobId, [](const json& job) {
+    return job["summary"]["done"].get<int>() >= 2;
+  });
+  REQUIRE(running["ok"].get<bool>());
+
+  int status = 200;
+  const json cancelled = hub.CancelJob(jobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(cancelled["ok"].get<bool>());
+  CHECK(cancelled["data"]["state"] == "cancelled");
+  const int done = cancelled["data"]["summary"]["done"].get<int>();
+  const int cancelledItems = cancelled["data"]["summary"]["cancelled"].get<int>();
+  CHECK(done >= 2);
+  CHECK(cancelledItems == 5 - done);
+  CHECK(cancelled["data"]["summary"]["failed"].get<int>() == 0);
+  CHECK(cancelled["data"]["can_undo"].get<bool>());
+  CHECK(cancelled["data"]["can_retry"].get<bool>());
+  CHECK_FALSE(cancelled["data"]["can_cancel"].get<bool>());
+  for (const auto& item : cancelled["data"]["items"]) {
+    if (item["status"] == "cancelled") {
+      CHECK(item["code"] == "job_cancelled");
+    }
+  }
+  // Executed items are renamed, cancelled items are still untouched.
+  int renamed = 0;
+  int untouched = 0;
+  for (int index = 1; index <= 5; ++index) {
+    char renamedName[32];
+    std::snprintf(renamedName, sizeof(renamedName), "part%d.txt", index);
+    if (std::filesystem::exists(folder / Utf8ToPath(renamedName))) {
+      ++renamed;
+    }
+    if (std::filesystem::exists(files[static_cast<std::size_t>(index - 1)])) {
+      ++untouched;
+    }
+  }
+  CHECK(renamed == done);
+  CHECK(untouched == 5 - done);
+
+  // Cancelling again is idempotent; retrying a finished job is rejected.
+  const json cancelAgain = hub.CancelJob(jobId, status, code, message);
+  CHECK(status == 200);
+  CHECK(cancelAgain["data"]["state"] == "cancelled");
+
+  const json retried = hub.RetryJob(jobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(retried["ok"].get<bool>());
+  CHECK(retried["data"]["state"] == "running");
+  CHECK(retried["data"]["can_pause"].get<bool>());
+  const json finished = PollJob(hub, jobId, IsTerminalJob);
+  REQUIRE(finished["ok"].get<bool>());
+  CHECK(finished["data"]["state"] == "succeeded");
+  CHECK(finished["data"]["summary"]["done"].get<int>() == 5);
+  CHECK(finished["data"]["summary"]["cancelled"].get<int>() == 0);
+  CHECK(finished["data"]["attempt"].get<int>() == 2);
+
+  const json retryAgain = hub.RetryJob(jobId, status, code, message);
+  CHECK(status == 409);
+  CHECK(retryAgain["code"] == "nothing_to_retry");
+
+  // Undo the fully retried job.
+  const json undone = hub.Undo(jobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(files.front()));
+  SetItemDelay(0);
+}
+
+TEST_CASE("priority queue runs high priority jobs first") {
+  SetItemDelay(120);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-priority";
+  std::filesystem::create_directories(folder);
+  auto makeJob = [&](const wchar_t* prefix, int count) {
+    json paths = json::array();
+    for (int index = 1; index <= count; ++index) {
+      wchar_t name[64];
+      std::swprintf(name, 64, L"%ls-%03d.txt", prefix, index);
+      paths.push_back(PathToUtf8(WriteFile(folder, name, "data")));
+    }
+    return paths;
+  };
+  const json pathsA = makeJob(L"a", 4);
+  const json pathsLow = makeJob(L"l", 4);
+  const json pathsHigh = makeJob(L"h", 1);
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json requestA;
+  requestA["paths"] = pathsA;
+  requestA["rules"] = json::parse(R"([{"type":"add_prefix","text":"done-"}])");
+  requestA["async"] = true;
+  requestA["priority"] = 5;
+  const json acceptedA = SubmitAsync(hub, requestA);
+  REQUIRE(acceptedA["ok"].get<bool>());
+  const std::string jobA = acceptedA["data"]["id"].get<std::string>();
+  // Wait until A is actively running so low/high queue behind it.
+  const json aRunning = PollJob(hub, jobA, [](const json& job) {
+    return job["summary"]["done"].get<int>() >= 1;
+  });
+  REQUIRE(aRunning["ok"].get<bool>());
+
+  json requestLow;
+  requestLow["paths"] = pathsLow;
+  requestLow["rules"] = json::parse(R"([{"type":"add_prefix","text":"done-"}])");
+  requestLow["async"] = true;
+  requestLow["priority"] = 0;
+  const json acceptedLow = SubmitAsync(hub, requestLow);
+  REQUIRE(acceptedLow["ok"].get<bool>());
+  const std::string jobLow = acceptedLow["data"]["id"].get<std::string>();
+
+  json requestHigh;
+  requestHigh["paths"] = pathsHigh;
+  requestHigh["rules"] = json::parse(R"([{"type":"add_prefix","text":"done-"}])");
+  requestHigh["async"] = true;
+  requestHigh["priority"] = 20;
+  const json acceptedHigh = SubmitAsync(hub, requestHigh);
+  REQUIRE(acceptedHigh["ok"].get<bool>());
+  const std::string jobHigh = acceptedHigh["data"]["id"].get<std::string>();
+
+  const json highFinished = PollJob(hub, jobHigh, IsTerminalJob);
+  REQUIRE(highFinished["ok"].get<bool>());
+  CHECK(highFinished["data"]["state"] == "succeeded");
+  // High priority (20) must finish before low priority (0) even though low
+  // was submitted first.
+  int lowStatus = 200;
+  const json lowAtHighFinish = hub.Job(jobLow, lowStatus, code, message);
+  REQUIRE(lowAtHighFinish["ok"].get<bool>());
+  CHECK(lowAtHighFinish["data"]["state"] != "succeeded");
+  CHECK(lowAtHighFinish["data"]["summary"]["done"].get<int>() < 4);
+
+  const json lowFinished = PollJob(hub, jobLow, IsTerminalJob);
+  CHECK(lowFinished["data"]["state"] == "succeeded");
+  const json aFinished = PollJob(hub, jobA, IsTerminalJob);
+  CHECK(aFinished["data"]["state"] == "succeeded");
+
+  // Reprioritizing a finished job is rejected; filters use priority/state.
+  int status = 200;
+  const json reprioritized = hub.SetJobPriority(jobHigh, 1, status, code, message);
+  CHECK(status == 409);
+  CHECK(reprioritized["code"] == "invalid_state");
+
+  JobListQuery highQuery;
+  highQuery.limit = 50;
+  highQuery.min_priority = 20;
+  const json highList = hub.Jobs(highQuery, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(highList["data"]["jobs"].size() == 1);
+  CHECK(highList["data"]["jobs"][0]["id"] == jobHigh);
+
+  JobListQuery succeededQuery;
+  succeededQuery.limit = 50;
+  succeededQuery.state = "succeeded";
+  const json succeededList = hub.Jobs(succeededQuery, status, code, message);
+  CHECK(succeededList["data"]["jobs"].size() == 3);
+
+  JobListQuery failedQuery;
+  failedQuery.limit = 50;
+  failedQuery.state = "failed";
+  const json failedList = hub.Jobs(failedQuery, status, code, message);
+  CHECK(failedList["data"]["jobs"].empty());
+
+  JobListQuery priorityOrder;
+  priorityOrder.limit = 50;
+  priorityOrder.order = "priority";
+  const json ordered = hub.Jobs(priorityOrder, status, code, message);
+  REQUIRE(ordered["data"]["jobs"].size() == 3);
+  CHECK(ordered["data"]["jobs"][0]["id"] == jobHigh);
+  SetItemDelay(0);
+}
+
+TEST_CASE("partial failure can be retried after the blocker is removed") {
+  SetItemDelay(120);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-retry";
+  std::filesystem::create_directories(folder);
+  const auto first = WriteFile(folder, L"001-a.txt", "A");
+  const auto second = WriteFile(folder, L"002-b.txt", "B");
+  const auto third = WriteFile(folder, L"003-c.txt", "C");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = json::array(
+      {PathToUtf8(first), PathToUtf8(second), PathToUtf8(third)});
+  request["rules"] = json::parse(
+      R"([{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}])");
+  request["async"] = true;
+  const json accepted = SubmitAsync(hub, request);
+  REQUIRE(accepted["ok"].get<bool>());
+  const std::string jobId = accepted["data"]["id"].get<std::string>();
+
+  // The planner saw no conflicts; create the blocker before the worker reaches
+  // item 2 (the worker is paced by RH_TEST_ITEM_DELAY_MS).
+  WriteFile(folder, L"b.txt", "blocker");
+
+  const json finished = PollJob(hub, jobId, IsTerminalJob);
+  REQUIRE(finished["ok"].get<bool>());
+  CHECK(finished["data"]["state"] == "partial");
+  CHECK(finished["data"]["summary"]["done"].get<int>() == 2);
+  CHECK(finished["data"]["summary"]["failed"].get<int>() == 1);
+  CHECK(finished["data"]["can_retry"].get<bool>());
+  const json failedItem = finished["data"]["items"][1];
+  CHECK(failedItem["status"] == "failed");
+  CHECK(failedItem["code"] == "target_exists");
+  CHECK(std::filesystem::exists(folder / L"a.txt"));
+  CHECK(std::filesystem::exists(folder / L"c.txt"));
+  CHECK(ReadFileBytes(folder / L"b.txt") == "blocker");
+
+  // Remove the blocker, then retry: only the failed item runs again.
+  std::filesystem::remove(folder / L"b.txt");
+  int status = 200;
+  const json retried = hub.RetryJob(jobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(retried["ok"].get<bool>());
+  CHECK(retried["data"]["state"] == "running");
+  const json retriedDone = PollJob(hub, jobId, IsTerminalJob);
+  REQUIRE(retriedDone["ok"].get<bool>());
+  CHECK(retriedDone["data"]["state"] == "succeeded");
+  CHECK(retriedDone["data"]["summary"]["done"].get<int>() == 3);
+  CHECK(retriedDone["data"]["summary"]["failed"].get<int>() == 0);
+  CHECK(retriedDone["data"]["attempt"].get<int>() == 2);
+  CHECK(ReadFileBytes(folder / L"b.txt") == "B");
+
+  // Undo restores all three originals.
+  const json undone = hub.Undo(jobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(ReadFileBytes(first) == "A");
+  CHECK(ReadFileBytes(second) == "B");
+  CHECK(ReadFileBytes(third) == "C");
+  SetItemDelay(0);
+}
+
+TEST_CASE("idempotency key replays the existing job") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-idem";
+  std::filesystem::create_directories(folder);
+  const auto first = WriteFile(folder, L"001-idem.txt", "X");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = json::array({PathToUtf8(first)});
+  request["rules"] = json::parse(
+      R"([{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}])");
+  request["async"] = true;
+  request["idempotency_key"] = "idem-key-001";
+
+  const json firstSubmit = SubmitAsync(hub, request);
+  REQUIRE(firstSubmit["ok"].get<bool>());
+  const std::string jobId = firstSubmit["data"]["id"].get<std::string>();
+  CHECK(firstSubmit["data"]["idempotency_key"] == "idem-key-001");
+
+  const json secondSubmit = SubmitAsync(hub, request);
+  REQUIRE(secondSubmit["ok"].get<bool>());
+  CHECK(secondSubmit["data"]["id"] == jobId);
+  CHECK(secondSubmit["data"]["idempotent_replay"].get<bool>());
+
+  const json finished = PollJob(hub, jobId, IsTerminalJob);
+  CHECK(finished["data"]["state"] == "succeeded");
+  CHECK(std::filesystem::exists(folder / L"idem.txt"));
+
+  int status = 200;
+  const json jobs = hub.Jobs(50, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(jobs["data"]["jobs"].size() == 1);
+  CHECK(jobs["data"]["jobs"][0]["id"] == jobId);
+}
+
+TEST_CASE("auto retry re-runs a failed item until max_attempts") {
+  SetItemDelay(250);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-autoretry";
+  std::filesystem::create_directories(folder);
+  const auto first = WriteFile(folder, L"001-locked.txt", "LOCK");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  // Hold the source file without share-delete so the first rename attempt
+  // fails; close it before the automatic retry runs.
+  HANDLE lock = CreateFileW(first.c_str(), GENERIC_READ, 0, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  REQUIRE(lock != INVALID_HANDLE_VALUE);
+
+  json request;
+  request["paths"] = json::array({PathToUtf8(first)});
+  request["rules"] = json::parse(
+      R"([{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}])");
+  request["async"] = true;
+  request["max_attempts"] = 2;
+  const json accepted = SubmitAsync(hub, request);
+  REQUIRE(accepted["ok"].get<bool>());
+  const std::string jobId = accepted["data"]["id"].get<std::string>();
+
+  // Wait until the worker has started attempt 1, then release the lock while
+  // the worker is inside the retry delay of the second attempt.
+  const json started = PollJob(hub, jobId, [](const json& job) {
+    return job["attempt"].get<int>() >= 1;
+  });
+  REQUIRE(started["ok"].get<bool>());
+  std::this_thread::sleep_for(std::chrono::milliseconds(320));
+  CloseHandle(lock);
+
+  const json finished = PollJob(hub, jobId, IsTerminalJob, 15000);
+  REQUIRE(finished["ok"].get<bool>());
+  CHECK(finished["data"]["state"] == "succeeded");
+  CHECK(finished["data"]["attempt"].get<int>() == 2);
+  CHECK(finished["data"]["summary"]["done"].get<int>() == 1);
+  CHECK(std::filesystem::exists(folder / L"locked.txt"));
+  SetItemDelay(0);
+}
+
+TEST_CASE("clear jobs keeps active jobs and undo refuses active jobs") {
+  SetItemDelay(150);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"queue-clear";
+  std::filesystem::create_directories(folder);
+  json paths = json::array();
+  for (int index = 1; index <= 5; ++index) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%03d-keep%d.txt", index, index);
+    paths.push_back(PathToUtf8(WriteFile(folder, Utf8ToPath(name).wstring(), "k")));
+  }
+  const auto quickFile = WriteFile(folder, L"000-quick.txt", "q");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  // One completed job and one still-running job.
+  json quick;
+  quick["paths"] = json::array({PathToUtf8(quickFile)});
+  quick["rules"] = json::parse(R"([{"type":"add_prefix","text":"done-"}])");
+  int status = 200;
+  const json quickApplied = hub.Apply(quick, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(quickApplied["data"]["state"] == "succeeded");
+
+  json slow;
+  slow["paths"] = paths;
+  slow["rules"] = json::parse(R"([{"type":"add_prefix","text":"run-"}])");
+  slow["async"] = true;
+  const json accepted = SubmitAsync(hub, slow);
+  REQUIRE(accepted["ok"].get<bool>());
+  const std::string slowId = accepted["data"]["id"].get<std::string>();
+  const json running = PollJob(hub, slowId, [](const json& job) {
+    return job["summary"]["done"].get<int>() >= 1;
+  });
+  REQUIRE(running["ok"].get<bool>());
+
+  // Undo of an active job is refused.
+  const json undoActive = hub.Undo(slowId, status, code, message);
+  CHECK(status == 409);
+  CHECK(undoActive["code"] == "job_active");
+
+  // Clear removes finished history but never deletes an active job row.
+  int deleted = 0;
+  const json cleared = hub.ClearJobs(deleted, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(cleared["data"]["deleted"].get<int>() == 1);
+  CHECK(cleared["data"]["skipped_active"].get<int>() == 1);
+
+  const json finished = PollJob(hub, slowId, IsTerminalJob);
+  REQUIRE(finished["ok"].get<bool>());
+  CHECK(finished["data"]["state"] == "succeeded");
+  CHECK(finished["data"]["summary"]["done"].get<int>() == 5);
+  SetItemDelay(0);
+}
+
+TEST_CASE("crash recovery marks unfinished items interrupted and keeps undo safe") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"recover";
+  const std::filesystem::path dataDir = temp.path / L"data";
+  std::filesystem::create_directories(folder);
+  const auto first = WriteFile(folder, L"001-alpha.txt", "A");
+  const auto second = WriteFile(folder, L"002-beta.txt", "B");
+  const auto firstTarget = folder / L"alpha.txt";
+  const auto secondTarget = folder / L"beta.txt";
+  // Simulate a process that crashed after executing item 0 but before item 1.
+  std::filesystem::rename(first, firstTarget);
+  const auto doneIdentity = GetFileIdentity(firstTarget);
+  const auto pendingIdentity = GetFileIdentity(second);
+  REQUIRE(doneIdentity.has_value());
+  REQUIRE(pendingIdentity.has_value());
+  const std::string runningJobId = "abcdef0123456789abcdef0123456789";
+  const std::string pausedJobId = "22222222222222222222222222222222";
+  {
+    JobStore store(dataDir / L"jobs.db");
+    std::string code;
+    std::string message;
+    REQUIRE(store.Open(code, message));
+    JobRecord job;
+    job.id = runningJobId;
+    job.created_at = "2026-12-30T00:00:00Z";
+    job.state = "running";
+    job.rules_json = "[]";
+    job.attempt = 1;
+    job.item_count = 2;
+    JobItemRecord doneItem;
+    doneItem.index = 0;
+    doneItem.source = PathToUtf8(first);
+    doneItem.target = PathToUtf8(firstTarget);
+    doneItem.status = "done";
+    doneItem.size = doneIdentity->size;
+    doneItem.last_write_filetime = doneIdentity->last_write_filetime;
+    doneItem.volume_serial = doneIdentity->volume_serial;
+    doneItem.file_index = doneIdentity->file_index;
+    JobItemRecord pendingItem;
+    pendingItem.index = 1;
+    pendingItem.source = PathToUtf8(second);
+    pendingItem.target = PathToUtf8(secondTarget);
+    pendingItem.status = "pending";
+    pendingItem.size = pendingIdentity->size;
+    pendingItem.last_write_filetime = pendingIdentity->last_write_filetime;
+    pendingItem.volume_serial = pendingIdentity->volume_serial;
+    pendingItem.file_index = pendingIdentity->file_index;
+    job.items = {doneItem, pendingItem};
+    REQUIRE(store.CreateJob(job, code, message));
+
+    // A second job was paused (nothing executed) when the process died.
+    JobRecord paused;
+    paused.id = pausedJobId;
+    paused.created_at = "2026-12-30T00:00:01Z";
+    paused.state = "paused";
+    paused.rules_json = "[]";
+    paused.attempt = 1;
+    paused.item_count = 1;
+    JobItemRecord pausedItem = pendingItem;
+    pausedItem.index = 0;
+    paused.items = {pausedItem};
+    REQUIRE(store.CreateJob(paused, code, message));
+  }
+
+  LocalHub hub(PathToUtf8(dataDir));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  int status = 200;
+  const json recovered = hub.Job(runningJobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(recovered["ok"].get<bool>());
+  CHECK(recovered["data"]["state"] == "partial");
+  CHECK(recovered["data"]["items"][0]["status"] == "done");
+  CHECK(recovered["data"]["items"][1]["status"] == "failed");
+  CHECK(recovered["data"]["items"][1]["code"] == "interrupted");
+  CHECK(recovered["data"]["summary"]["failed"].get<int>() == 1);
+  CHECK(recovered["data"]["can_undo"].get<bool>());
+  CHECK(recovered["data"]["can_retry"].get<bool>());
+
+  // A paused job that never executed anything is recovered as failed.
+  const json pausedJob = hub.Job(pausedJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(pausedJob["data"]["state"] == "failed");
+  CHECK(pausedJob["data"]["items"][0]["status"] == "failed");
+  CHECK(pausedJob["data"]["items"][0]["code"] == "interrupted");
+
+  // Undo only restores the item that actually completed.
+  const json undone = hub.Undo(runningJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(first));
+  CHECK_FALSE(std::filesystem::exists(firstTarget));
+  CHECK(std::filesystem::exists(second));
+  CHECK_FALSE(std::filesystem::exists(secondTarget));
+
+  // The interrupted item can be retried: it re-runs with identity checks and
+  // completes normally.
+  const json retried = hub.RetryJob(pausedJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(retried["data"]["state"] == "running");
+  const json retriedDone = PollJob(hub, pausedJobId, IsTerminalJob);
+  REQUIRE(retriedDone["ok"].get<bool>());
+  CHECK(retriedDone["data"]["state"] == "succeeded");
+  CHECK(retriedDone["data"]["summary"]["done"].get<int>() == 1);
+  CHECK(std::filesystem::exists(secondTarget));
+  CHECK_FALSE(std::filesystem::exists(second));
+}

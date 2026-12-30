@@ -91,6 +91,24 @@ std::string NormalizeDateDigits(const std::string& value) {
   return digits;
 }
 
+void AppendUtf8CodePoint(std::uint32_t codePoint, std::string& out) {
+  if (codePoint <= 0x7F) {
+    out.push_back(static_cast<char>(codePoint));
+  } else if (codePoint <= 0x7FF) {
+    out.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+    out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+  } else if (codePoint <= 0xFFFF) {
+    out.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+  } else if (codePoint <= 0x10FFFF) {
+    out.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+  }
+}
+
 std::string XmlUnescape(const std::string& value) {
   std::string output;
   output.reserve(value.size());
@@ -115,6 +133,49 @@ std::string XmlUnescape(const std::string& value) {
       output.push_back('"');
     } else if (entity == "apos") {
       output.push_back('\'');
+    } else if (entity.size() >= 2 && entity[0] == '#') {
+      // Numeric character reference: &#1234; or &#x1F600;.
+      std::uint32_t codePoint = 0;
+      bool valid = true;
+      if (entity[1] == 'x' || entity[1] == 'X') {
+        if (entity.size() < 3) {
+          valid = false;
+        }
+        for (std::size_t digit = 2; digit < entity.size() && valid; ++digit) {
+          const char character = entity[digit];
+          int digitValue = -1;
+          if (character >= '0' && character <= '9') {
+            digitValue = character - '0';
+          } else if (character >= 'a' && character <= 'f') {
+            digitValue = character - 'a' + 10;
+          } else if (character >= 'A' && character <= 'F') {
+            digitValue = character - 'A' + 10;
+          }
+          if (digitValue < 0 || codePoint > 0x10FFFF) {
+            valid = false;
+          } else {
+            codePoint = (codePoint << 4) |
+                        static_cast<std::uint32_t>(digitValue);
+          }
+        }
+      } else {
+        for (std::size_t digit = 1; digit < entity.size() && valid; ++digit) {
+          const char character = entity[digit];
+          if (character < '0' || character > '9' ||
+              codePoint > 0x10FFFF) {
+            valid = false;
+          } else {
+            codePoint = codePoint * 10 +
+                        static_cast<std::uint32_t>(character - '0');
+          }
+        }
+      }
+      if (valid && codePoint <= 0x10FFFF &&
+          !(codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+        AppendUtf8CodePoint(codePoint, output);
+      } else {
+        output += value.substr(index, end - index + 1);
+      }
     } else {
       output += value.substr(index, end - index + 1);
     }
@@ -318,6 +379,47 @@ void ReadShellGps(IPropertyStore* store, MetadataInfo& out) {
   SetGps(out, latitude, longitude);
 }
 
+std::string ReadShellStringVectorJoined(IPropertyStore* store,
+                                        const PROPERTYKEY& key,
+                                        const char* separator) {
+  PROPVARIANT value;
+  PropVariantInit(&value);
+  std::string output;
+  if (SUCCEEDED(store->GetValue(key, &value))) {
+    if (value.vt == (VT_VECTOR | VT_LPWSTR) && value.calpwstr.cElems > 0 &&
+        value.calpwstr.pElems != nullptr) {
+      for (ULONG index = 0; index < value.calpwstr.cElems && index < 256;
+           ++index) {
+        std::string item =
+            WideToUtf8(value.calpwstr.pElems[index],
+                       static_cast<int>(wcslen(value.calpwstr.pElems[index])));
+        std::size_t start = 0;
+        while (start < item.size() &&
+               (item[start] == ' ' || item[start] == '\t' ||
+                item[start] == '\r' || item[start] == '\n')) {
+          ++start;
+        }
+        std::size_t end = item.size();
+        while (end > start &&
+               (item[end - 1] == ' ' || item[end - 1] == '\t' ||
+                item[end - 1] == '\r' || item[end - 1] == '\n')) {
+          --end;
+        }
+        if (end > start) {
+          if (!output.empty()) {
+            output += separator;
+          }
+          output.append(item, start, end - start);
+        }
+      }
+    } else {
+      output = PropVariantString(value);
+    }
+  }
+  PropVariantClear(&value);
+  return output;
+}
+
 void ReadImageMetadata(const FsPath& path, MetadataInfo& out) {
   const HRESULT init =
       CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -332,6 +434,13 @@ void ReadImageMetadata(const FsPath& path, MetadataInfo& out) {
     out.taken = ReadShellProperty(store, PKEY_Photo_DateTaken);
     out.make = ReadShellProperty(store, PKEY_Photo_CameraManufacturer);
     out.model = ReadShellProperty(store, PKEY_Photo_CameraModel);
+    out.description = ReadShellProperty(store, PKEY_Comment);
+    out.copyright = ReadShellProperty(store, PKEY_Copyright);
+    const std::string keywords =
+        ReadShellStringVectorJoined(store, PKEY_Keywords, "; ");
+    if (!keywords.empty()) {
+      out.keywords = keywords;
+    }
     out.width = static_cast<int>(ReadShellUInt(store, PKEY_Image_HorizontalSize));
     out.height = static_cast<int>(ReadShellUInt(store, PKEY_Image_VerticalSize));
     ReadShellGps(store, out);
@@ -650,6 +759,26 @@ std::uint64_t ReadU64BE(std::string_view data, std::size_t offset) {
   return value;
 }
 
+std::uint64_t ReadU64LE(std::string_view data, std::size_t offset) {
+  if (offset + 8 > data.size()) {
+    return 0;
+  }
+  std::uint64_t value = 0;
+  for (std::size_t index = 0; index < 8; ++index) {
+    value |= static_cast<std::uint64_t>(
+                 static_cast<unsigned char>(data[offset + index]))
+             << (index * 8);
+  }
+  return value;
+}
+
+std::int64_t ReadI64BE(std::string_view data, std::size_t offset) {
+  const std::uint64_t raw = ReadU64BE(data, offset);
+  std::int64_t value = 0;
+  std::memcpy(&value, &raw, sizeof(value));
+  return value;
+}
+
 std::uint32_t ReadSyncSafe32(std::string_view data, std::size_t offset) {
   if (offset + 4 > data.size()) {
     return 0;
@@ -732,24 +861,6 @@ bool ReadFileHead(const FsPath& path, std::size_t maxBytes, std::string& out) {
     return false;
   }
   return true;
-}
-
-void AppendUtf8CodePoint(std::uint32_t codePoint, std::string& out) {
-  if (codePoint <= 0x7F) {
-    out.push_back(static_cast<char>(codePoint));
-  } else if (codePoint <= 0x7FF) {
-    out.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
-    out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-  } else if (codePoint <= 0xFFFF) {
-    out.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
-    out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
-    out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-  } else if (codePoint <= 0x10FFFF) {
-    out.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
-    out.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
-    out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
-    out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-  }
 }
 
 std::string Latin1ToUtf8(std::string_view bytes) {
@@ -1313,6 +1424,616 @@ void ReadId3Metadata(const FsPath& path, MetadataInfo& out) {
 }
 
 // ---------------------------------------------------------------------------
+// Audio: shared Vorbis comments (FLAC / OGG Vorbis / OGG Opus), MP3 duration
+// ---------------------------------------------------------------------------
+
+std::string UpperAscii(std::string_view value) {
+  std::string output;
+  output.reserve(value.size());
+  for (const char character : value) {
+    output.push_back(static_cast<char>(
+        std::toupper(static_cast<unsigned char>(character))));
+  }
+  return output;
+}
+
+std::string DecodeTextBytes(std::string_view bytes) {
+  if (bytes.empty()) {
+    return {};
+  }
+  if (IsValidUtf8(bytes)) {
+    return std::string(bytes);
+  }
+  return Latin1ToUtf8(bytes);
+}
+
+struct VorbisCommentFields {
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string track;
+  std::string year;
+  std::string copyright;
+  std::string description;
+};
+
+void ParseVorbisCommentBlock(std::string_view payload,
+                             VorbisCommentFields& fields) {
+  if (payload.size() < 8) {
+    return;
+  }
+  std::size_t position = 0;
+  const std::uint32_t vendorLength = ReadU32LE(payload, position);
+  position += 4;
+  if (vendorLength > payload.size() - position) {
+    return;
+  }
+  position += vendorLength;
+  if (position + 4 > payload.size()) {
+    return;
+  }
+  const std::uint32_t count = ReadU32LE(payload, position);
+  position += 4;
+  for (std::uint32_t index = 0; index < count && index < 4096; ++index) {
+    if (position + 4 > payload.size()) {
+      break;
+    }
+    const std::uint32_t length = ReadU32LE(payload, position);
+    position += 4;
+    if (length == 0 || length > payload.size() - position) {
+      break;
+    }
+    const std::string_view entry = payload.substr(position, length);
+    position += length;
+    const std::size_t equals = entry.find('=');
+    if (equals == std::string_view::npos || equals == 0) {
+      continue;
+    }
+    const std::string key = UpperAscii(entry.substr(0, equals));
+    const std::string value = DecodeTextBytes(entry.substr(equals + 1));
+    if (value.empty()) {
+      continue;
+    }
+    if (key == "TITLE") {
+      if (fields.title.empty()) {
+        fields.title = value;
+      }
+    } else if (key == "ARTIST") {
+      if (!fields.artist.empty()) {
+        fields.artist.push_back('/');
+      }
+      fields.artist += value;
+    } else if (key == "ALBUM") {
+      if (fields.album.empty()) {
+        fields.album = value;
+      }
+    } else if (key == "TRACKNUMBER") {
+      if (fields.track.empty()) {
+        fields.track = value;
+      }
+    } else if (key == "DATE" || key == "YEAR") {
+      if (fields.year.empty()) {
+        fields.year = FirstFourDigits(value);
+      }
+    } else if (key == "COPYRIGHT") {
+      if (fields.copyright.empty()) {
+        fields.copyright = value;
+      }
+    } else if (key == "COMMENT" || key == "DESCRIPTION") {
+      if (fields.description.empty()) {
+        fields.description = value;
+      }
+    }
+  }
+}
+
+void ApplyVorbisComments(const VorbisCommentFields& fields,
+                         MetadataInfo& out) {
+  if (out.title.empty()) {
+    out.title = fields.title;
+  }
+  if (out.artist.empty()) {
+    out.artist = fields.artist;
+  }
+  if (out.author.empty() && !fields.artist.empty()) {
+    out.author = fields.artist;
+  }
+  if (out.album.empty()) {
+    out.album = fields.album;
+  }
+  if (out.track.empty()) {
+    out.track = fields.track;
+  }
+  if (out.year.empty()) {
+    out.year = fields.year;
+  }
+  if (out.copyright.empty()) {
+    out.copyright = fields.copyright;
+  }
+  if (out.description.empty()) {
+    out.description = fields.description;
+  }
+}
+
+bool HasId3Prefix(const FsPath& path) {
+  std::string prefix;
+  return ReadFileAt(path, 0, 3, prefix) && prefix == "ID3";
+}
+
+std::uint64_t Id3v2EndOffset(const FsPath& path, std::uint64_t fileSize) {
+  std::uint64_t position = 0;
+  for (int guard = 0; guard < 4; ++guard) {
+    std::string header;
+    if (!ReadFileAt(path, position, 10, header) || header.size() < 10 ||
+        header.compare(0, 3, "ID3") != 0) {
+      break;
+    }
+    const int major = static_cast<unsigned char>(header[3]);
+    const int flags = static_cast<unsigned char>(header[5]);
+    if (major < 2 || major > 4) {
+      break;
+    }
+    const std::uint32_t tagSize = ReadSyncSafe32(header, 6);
+    if (tagSize == 0 || tagSize > 64u * 1024u * 1024u) {
+      break;
+    }
+    std::uint64_t next = position + 10 + tagSize;
+    if (major == 4 && (flags & 0x10) != 0) {
+      next += 10;  // ID3v2.4 footer.
+    }
+    if (next > fileSize) {
+      return fileSize;
+    }
+    position = next;
+  }
+  return position;
+}
+
+void ReadFlacMetadata(const FsPath& path, MetadataInfo& out) {
+  std::ifstream probe(path, std::ios::binary);
+  if (!probe) {
+    return;
+  }
+  probe.seekg(0, std::ios::end);
+  const std::streamoff sizeOff = probe.tellg();
+  if (sizeOff < 4) {
+    return;
+  }
+  const std::uint64_t fileSize = static_cast<std::uint64_t>(sizeOff);
+  if (HasId3Prefix(path)) {
+    ReadId3Metadata(path, out);
+  }
+  const std::uint64_t start = Id3v2EndOffset(path, fileSize);
+  if (start >= fileSize) {
+    return;
+  }
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  input.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+  char magic[4] = {0};
+  if (!ReadStreamExact(input, magic, sizeof(magic)) ||
+      std::memcmp(magic, "fLaC", 4) != 0) {
+    return;
+  }
+  out.codec = "flac";
+  VorbisCommentFields comments;
+  double duration = 0.0;
+  int guard = 0;
+  while (guard++ < 256) {
+    unsigned char header[4] = {0};
+    if (!ReadStreamExact(input, header, sizeof(header))) {
+      break;
+    }
+    const bool last = (header[0] & 0x80) != 0;
+    const int type = header[0] & 0x7F;
+    const std::uint32_t length =
+        (static_cast<std::uint32_t>(header[1]) << 16) |
+        (static_cast<std::uint32_t>(header[2]) << 8) |
+        static_cast<std::uint32_t>(header[3]);
+    if (length > 16u * 1024u * 1024u) {
+      break;
+    }
+    if (type == 0) {
+      if (length < 34) {
+        break;
+      }
+      std::string payload(length, '\0');
+      if (!ReadStreamExact(input, payload.data(), payload.size())) {
+        break;
+      }
+      const std::uint64_t packed = ReadU64BE(payload, 10);
+      const std::uint32_t sampleRate =
+          static_cast<std::uint32_t>((packed >> 44) & 0xFFFFF);
+      const std::uint64_t totalSamples = packed & 0xFFFFFFFFFULL;
+      if (sampleRate > 0 && totalSamples > 0) {
+        const double seconds = static_cast<double>(totalSamples) /
+                               static_cast<double>(sampleRate);
+        if (seconds > 0.0 && seconds < 1e9) {
+          duration = seconds;
+        }
+      }
+    } else if (type == 4) {
+      if (length > 8u * 1024u * 1024u) {
+        break;
+      }
+      if (length > 0) {
+        std::string payload(length, '\0');
+        if (!ReadStreamExact(input, payload.data(), payload.size())) {
+          break;
+        }
+        ParseVorbisCommentBlock(payload, comments);
+      }
+    } else {
+      input.seekg(static_cast<std::streamoff>(length), std::ios::cur);
+      if (!input) {
+        break;
+      }
+    }
+    if (last) {
+      break;
+    }
+  }
+  ApplyVorbisComments(comments, out);
+  if (duration > 0.0) {
+    out.duration = duration;
+  }
+}
+
+struct OggCommentInfo {
+  VorbisCommentFields comments;
+  std::string codec;
+  int sampleRate = 0;
+  int preSkip = 0;
+  std::uint64_t lastGranule = 0;
+  bool hasLastGranule = false;
+};
+
+bool ParseOggPageHeader(std::string_view data, std::size_t position,
+                        std::uint64_t& granule, std::size_t& pageLength) {
+  if (position + 27 > data.size() ||
+      data.compare(position, 4, "OggS") != 0 ||
+      static_cast<unsigned char>(data[position + 4]) != 0) {
+    return false;
+  }
+  const unsigned char segments =
+      static_cast<unsigned char>(data[position + 26]);
+  const std::size_t segmentTable = position + 27;
+  if (segmentTable + segments > data.size()) {
+    return false;
+  }
+  std::size_t dataLength = 0;
+  for (std::size_t index = 0; index < segments; ++index) {
+    dataLength += static_cast<unsigned char>(data[segmentTable + index]);
+  }
+  const std::size_t total =
+      27 + static_cast<std::size_t>(segments) + dataLength;
+  if (position + total > data.size()) {
+    return false;
+  }
+  granule = ReadU64LE(data, position + 6);
+  pageLength = total;
+  return true;
+}
+
+void ProcessOggPacket(std::string_view packet, OggCommentInfo& info) {
+  if (packet.size() >= 30 && packet[0] == '\x01' &&
+      packet.compare(1, 6, "vorbis") == 0) {
+    info.codec = "vorbis";
+    info.sampleRate = static_cast<int>(ReadU32LE(packet, 12));
+    info.preSkip = 0;
+  } else if (packet.size() >= 7 && packet[0] == '\x03' &&
+             packet.compare(1, 6, "vorbis") == 0) {
+    ParseVorbisCommentBlock(packet.substr(7), info.comments);
+  } else if (packet.size() >= 19 && packet.compare(0, 8, "OpusHead") == 0) {
+    info.codec = "opus";
+    info.sampleRate = 48000;
+    info.preSkip = static_cast<int>(ReadU16LE(packet, 10));
+  } else if (packet.size() >= 8 && packet.compare(0, 8, "OpusTags") == 0) {
+    ParseVorbisCommentBlock(packet.substr(8), info.comments);
+  }
+}
+
+void ReadOggMetadata(const FsPath& path, MetadataInfo& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  input.seekg(0, std::ios::end);
+  const std::streamoff sizeOff = input.tellg();
+  if (sizeOff < 27) {
+    return;
+  }
+  const std::uint64_t fileSize = static_cast<std::uint64_t>(sizeOff);
+  const std::uint64_t headSize =
+      std::min<std::uint64_t>(fileSize, 256u * 1024u);
+  std::string head;
+  if (!ReadFileAt(path, 0, headSize, head) || head.size() < 27 ||
+      head.compare(0, 4, "OggS") != 0) {
+    return;
+  }
+  OggCommentInfo info;
+  std::string packet;
+  std::size_t position = 0;
+  int guard = 0;
+  while (position + 27 <= head.size() && guard++ < 128) {
+    if (head.compare(position, 4, "OggS") != 0 ||
+        static_cast<unsigned char>(head[position + 4]) != 0) {
+      break;
+    }
+    const unsigned char headerType =
+        static_cast<unsigned char>(head[position + 5]);
+    const std::uint64_t granule = ReadU64LE(head, position + 6);
+    const unsigned char segments =
+        static_cast<unsigned char>(head[position + 26]);
+    const std::size_t segmentTable = position + 27;
+    if (segmentTable + segments > head.size()) {
+      break;
+    }
+    std::size_t dataLength = 0;
+    for (std::size_t index = 0; index < segments; ++index) {
+      dataLength +=
+          static_cast<unsigned char>(head[segmentTable + index]);
+    }
+    const std::size_t dataStart = segmentTable + segments;
+    if (dataStart + dataLength > head.size()) {
+      break;
+    }
+    if ((headerType & 0x01) == 0) {
+      packet.clear();
+    }
+    std::size_t cursor = dataStart;
+    for (std::size_t index = 0; index < segments; ++index) {
+      const std::size_t segmentLength =
+          static_cast<unsigned char>(head[segmentTable + index]);
+      if (packet.size() + segmentLength > 8u * 1024u * 1024u) {
+        packet.clear();
+        break;
+      }
+      packet.append(head, cursor, segmentLength);
+      cursor += segmentLength;
+      if (segmentLength < 255) {
+        ProcessOggPacket(packet, info);
+        packet.clear();
+      }
+    }
+    if (granule != 0xFFFFFFFFFFFFFFFFULL) {
+      info.lastGranule = granule;
+      info.hasLastGranule = true;
+    }
+    position = dataStart + dataLength;
+  }
+  // Read the tail to find the final page granule position (total samples).
+  const std::uint64_t tailSize =
+      std::min<std::uint64_t>(fileSize, 64u * 1024u);
+  std::string tail;
+  if (ReadFileAt(path, fileSize - tailSize, tailSize, tail)) {
+    std::size_t scan = tail.size();
+    while (scan >= 27) {
+      const std::size_t found = tail.rfind("OggS", scan - 1);
+      if (found == std::string::npos) {
+        break;
+      }
+      std::uint64_t granule = 0;
+      std::size_t pageLength = 0;
+      if (ParseOggPageHeader(tail, found, granule, pageLength)) {
+        if (granule != 0xFFFFFFFFFFFFFFFFULL) {
+          info.lastGranule = granule;
+          info.hasLastGranule = true;
+          break;
+        }
+      }
+      if (found == 0) {
+        break;
+      }
+      scan = found;
+    }
+  }
+  ApplyVorbisComments(info.comments, out);
+  if (!info.codec.empty()) {
+    out.codec = info.codec;
+  }
+  if (info.hasLastGranule && info.sampleRate > 0 && info.lastGranule > 0) {
+    double seconds = 0.0;
+    if (info.codec == "opus") {
+      if (info.lastGranule > static_cast<std::uint64_t>(info.preSkip)) {
+        seconds = static_cast<double>(info.lastGranule - info.preSkip) /
+                  48000.0;
+      }
+    } else {
+      seconds = static_cast<double>(info.lastGranule) /
+                static_cast<double>(info.sampleRate);
+    }
+    if (seconds > 0.0 && seconds < 1e9) {
+      out.duration = seconds;
+    }
+  }
+}
+
+struct Mp3FrameInfo {
+  int bitrateKbps = 0;
+  int sampleRate = 0;
+  int samplesPerFrame = 0;
+  int frameSize = 0;
+  int channels = 2;
+  int version = 1;  // 1 = MPEG-1, 2 = MPEG-2, 25 = MPEG-2.5
+  int layer = 3;
+};
+
+bool ParseMp3FrameHeader(std::uint32_t header, Mp3FrameInfo& info) {
+  if ((header & 0xFFE00000u) != 0xFFE00000u) {
+    return false;
+  }
+  const int versionBits = static_cast<int>((header >> 19) & 0x3u);
+  const int layerBits = static_cast<int>((header >> 17) & 0x3u);
+  const int bitrateIndex = static_cast<int>((header >> 12) & 0xFu);
+  const int sampleRateIndex = static_cast<int>((header >> 10) & 0x3u);
+  const int padding = static_cast<int>((header >> 9) & 0x1u);
+  const int channelMode = static_cast<int>((header >> 6) & 0x3u);
+  if (versionBits == 1 || layerBits == 0 || bitrateIndex == 0 ||
+      bitrateIndex == 15 || sampleRateIndex == 3) {
+    return false;
+  }
+  const int version = versionBits == 3 ? 1 : (versionBits == 2 ? 2 : 25);
+  const int layer = 4 - layerBits;
+  static const int kBitrateV1L1[16] = {0,  32,  64,  96, 128, 160, 192, 224,
+                                       256, 288, 320, 352, 384, 416, 448, 0};
+  static const int kBitrateV1L2[16] = {0,  32,  48,  56,  64,  80,  96,  112,
+                                       128, 160, 192, 224, 256, 320, 384, 0};
+  static const int kBitrateV1L3[16] = {0,  32,  40,  48,  56,  64,  80,  96,
+                                       112, 128, 160, 192, 224, 256, 320, 0};
+  static const int kBitrateV2L1[16] = {0,  32,  48,  56,  64,  80,  96,  112,
+                                       128, 144, 160, 176, 192, 224, 256, 0};
+  static const int kBitrateV2L2L3[16] = {0,  8,  16,  24,  32,  40,  48,  56,
+                                         64, 80, 96, 112, 128, 144, 160, 0};
+  int bitrate = 0;
+  if (version == 1) {
+    if (layer == 1) {
+      bitrate = kBitrateV1L1[bitrateIndex];
+    } else if (layer == 2) {
+      bitrate = kBitrateV1L2[bitrateIndex];
+    } else {
+      bitrate = kBitrateV1L3[bitrateIndex];
+    }
+  } else {
+    if (layer == 1) {
+      bitrate = kBitrateV2L1[bitrateIndex];
+    } else {
+      bitrate = kBitrateV2L2L3[bitrateIndex];
+    }
+  }
+  static const int kSampleRates[3][4] = {
+      {44100, 48000, 32000, 0},
+      {22050, 24000, 16000, 0},
+      {11025, 12000, 8000, 0},
+  };
+  const int sampleRate =
+      kSampleRates[version == 1 ? 0 : (version == 2 ? 1 : 2)]
+                  [sampleRateIndex];
+  if (bitrate <= 0 || sampleRate <= 0) {
+    return false;
+  }
+  int samplesPerFrame = 0;
+  int frameSize = 0;
+  if (layer == 1) {
+    samplesPerFrame = 384;
+    frameSize = (12 * bitrate * 1000 / sampleRate + padding) * 4;
+  } else if (layer == 2) {
+    samplesPerFrame = 1152;
+    frameSize = 144 * bitrate * 1000 / sampleRate + padding;
+  } else {
+    samplesPerFrame = version == 1 ? 1152 : 576;
+    frameSize = (version == 1 ? 144 : 72) * bitrate * 1000 / sampleRate +
+                padding;
+  }
+  if (frameSize < 24 || frameSize > 65536 || samplesPerFrame <= 0) {
+    return false;
+  }
+  info.bitrateKbps = bitrate;
+  info.sampleRate = sampleRate;
+  info.samplesPerFrame = samplesPerFrame;
+  info.frameSize = frameSize;
+  info.channels = channelMode == 3 ? 1 : 2;
+  info.version = version;
+  info.layer = layer;
+  return true;
+}
+
+void ReadMp3DurationMetadata(const FsPath& path, MetadataInfo& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  input.seekg(0, std::ios::end);
+  const std::streamoff sizeOff = input.tellg();
+  if (sizeOff < 4) {
+    return;
+  }
+  const std::uint64_t fileSize = static_cast<std::uint64_t>(sizeOff);
+  const std::uint64_t audioStart = Id3v2EndOffset(path, fileSize);
+  if (audioStart >= fileSize) {
+    return;
+  }
+  std::uint64_t audioEnd = fileSize;
+  if (fileSize >= audioStart + 128) {
+    std::string tail;
+    if (ReadFileAt(path, fileSize - 128, 128, tail) && tail.size() == 128 &&
+        tail.compare(0, 3, "TAG") == 0) {
+      audioEnd = fileSize - 128;
+    }
+  }
+  if (audioStart >= audioEnd) {
+    return;
+  }
+  const std::uint64_t probeSize =
+      std::min<std::uint64_t>(audioEnd - audioStart, 256u * 1024u);
+  std::string head;
+  if (!ReadFileAt(path, audioStart, probeSize, head) || head.size() < 4) {
+    return;
+  }
+  const std::size_t searchLimit =
+      std::min<std::size_t>(head.size() - 3, 64u * 1024u);
+  for (std::size_t index = 0; index < searchLimit; ++index) {
+    Mp3FrameInfo frame;
+    if (!ParseMp3FrameHeader(ReadU32BE(head, index), frame)) {
+      continue;
+    }
+    if (index + static_cast<std::size_t>(frame.frameSize) > head.size()) {
+      continue;  // Truncated first frame.
+    }
+    if (index + static_cast<std::size_t>(frame.frameSize) + 4 <=
+        head.size()) {
+      Mp3FrameInfo next;
+      if (!ParseMp3FrameHeader(
+              ReadU32BE(head, index + static_cast<std::size_t>(frame.frameSize)),
+              next) ||
+          next.version != frame.version || next.layer != frame.layer ||
+          next.sampleRate != frame.sampleRate) {
+        continue;
+      }
+    }
+    double duration = 0.0;
+    bool hasVbrFrames = false;
+    std::uint32_t vbrFrames = 0;
+    const std::size_t sideInfo =
+        frame.version == 1 ? (frame.channels == 1 ? 17u : 32u)
+                           : (frame.channels == 1 ? 9u : 17u);
+    const std::size_t xingOffset = index + 4 + sideInfo;
+    if (xingOffset + 8 <= head.size() &&
+        (head.compare(xingOffset, 4, "Xing") == 0 ||
+         head.compare(xingOffset, 4, "Info") == 0)) {
+      const std::uint32_t flags = ReadU32BE(head, xingOffset + 4);
+      if ((flags & 0x01u) != 0 && xingOffset + 12 <= head.size()) {
+        vbrFrames = ReadU32BE(head, xingOffset + 8);
+        hasVbrFrames = vbrFrames > 0;
+      }
+    }
+    if (!hasVbrFrames && index + 36 + 18 <= head.size() &&
+        head.compare(index + 36, 4, "VBRI") == 0) {
+      vbrFrames = ReadU32BE(head, index + 36 + 14);
+      hasVbrFrames = vbrFrames > 0;
+    }
+    if (hasVbrFrames) {
+      duration = static_cast<double>(vbrFrames) *
+                 static_cast<double>(frame.samplesPerFrame) /
+                 static_cast<double>(frame.sampleRate);
+    } else {
+      const std::uint64_t frameOffset = audioStart + index;
+      if (audioEnd > frameOffset) {
+        duration = static_cast<double>(audioEnd - frameOffset) * 8.0 /
+                   (static_cast<double>(frame.bitrateKbps) * 1000.0);
+      }
+    }
+    if (duration > 0.0 && duration < 1e9) {
+      out.duration = duration;
+      out.codec = "mp3";
+    }
+    return;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Video: ISO Base Media (MP4/M4V/MOV/M4A)
 // ---------------------------------------------------------------------------
 
@@ -1544,23 +2265,62 @@ void ParseMp4Trak(std::string_view trak, Mp4TrackInfo& track) {
   });
 }
 
-void ParseMp4Mvhd(std::string_view payload, double& durationSeconds) {
+std::string CompactUtcFromUnixSeconds(std::int64_t seconds) {
+  if (seconds < 0 || seconds > 253402300799LL) {
+    return {};
+  }
+  const std::time_t value = static_cast<std::time_t>(seconds);
+  std::tm time{};
+#ifdef _WIN32
+  if (gmtime_s(&time, &value) != 0) {
+    return {};
+  }
+#else
+  if (gmtime_r(&value, &time) == nullptr) {
+    return {};
+  }
+#endif
+  char buffer[24];
+  std::snprintf(buffer, sizeof(buffer), "%04d%02d%02d%02d%02d%02d",
+                time.tm_year + 1900, time.tm_mon + 1, time.tm_mday,
+                time.tm_hour, time.tm_min, time.tm_sec);
+  return buffer;
+}
+
+// MP4/MOV movie times are seconds since 1904-01-01T00:00:00Z.
+std::string CompactUtcFromMp4Time(std::uint64_t value) {
+  constexpr std::int64_t kMp4EpochToUnix = 2082844800LL;
+  if (value == 0 || value < static_cast<std::uint64_t>(kMp4EpochToUnix)) {
+    return {};
+  }
+  return CompactUtcFromUnixSeconds(
+      static_cast<std::int64_t>(value - kMp4EpochToUnix));
+}
+
+void ParseMp4Mvhd(std::string_view payload, double& durationSeconds,
+                  std::string& created, std::string& modified) {
   if (payload.size() < 4) {
     return;
   }
   const unsigned char version = static_cast<unsigned char>(payload[0]);
   std::uint32_t timescale = 0;
   std::uint64_t duration = 0;
+  std::uint64_t creation = 0;
+  std::uint64_t modification = 0;
   if (version == 1) {
     if (payload.size() < 32) {
       return;
     }
+    creation = ReadU64BE(payload, 4);
+    modification = ReadU64BE(payload, 12);
     timescale = ReadU32BE(payload, 20);
     duration = ReadU64BE(payload, 24);
   } else {
     if (payload.size() < 20) {
       return;
     }
+    creation = ReadU32BE(payload, 4);
+    modification = ReadU32BE(payload, 8);
     timescale = ReadU32BE(payload, 12);
     duration = ReadU32BE(payload, 16);
   }
@@ -1571,6 +2331,194 @@ void ParseMp4Mvhd(std::string_view payload, double& durationSeconds) {
       durationSeconds = seconds;
     }
   }
+  created = CompactUtcFromMp4Time(creation);
+  modified = CompactUtcFromMp4Time(modification);
+}
+
+struct Mp4MetadataTags {
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string track;
+  std::string year;
+  std::string description;
+  std::string copyright;
+};
+
+bool Mp4BoxTypeIs(std::string_view type, const char* name) {
+  return type.size() == 4 && std::memcmp(type.data(), name, 4) == 0;
+}
+
+std::string DecodeMp4DataValue(std::string_view payload) {
+  if (payload.size() < 8) {
+    return {};
+  }
+  const std::uint32_t dataType = ReadU32BE(payload, 0);
+  const std::string_view value = payload.substr(8);
+  if (value.empty()) {
+    return {};
+  }
+  if (dataType == 2) {
+    return Utf16ToUtf8(value, true);
+  }
+  return DecodeTextBytes(value);
+}
+
+// Decodes an iTunes 'ilst' item payload (which contains a 'data' box) or a
+// QuickTime user-data text atom (2-byte length, 2-byte language, text).
+std::string DecodeMp4TextPayload(std::string_view payload) {
+  if (payload.empty()) {
+    return {};
+  }
+  std::string result;
+  ForEachMp4Box(payload, [&](std::string_view type, std::string_view child) {
+  if (result.empty() && type == "data") {
+      result = DecodeMp4DataValue(child);
+    }
+  });
+  if (!result.empty()) {
+    TrimAsciiWhitespace(result);
+    return result;
+  }
+  if (payload.size() >= 4) {
+    const std::size_t length = ReadU16BE(payload, 0);
+    if (length > 0 && 4 + length <= payload.size()) {
+      std::string decoded = DecodeTextBytes(payload.substr(4, length));
+      TrimAsciiWhitespace(decoded);
+      return decoded;
+    }
+  }
+  std::string decoded = DecodeTextBytes(payload);
+  TrimAsciiWhitespace(decoded);
+  return decoded;
+}
+
+void ApplyMp4Item(std::string_view type, const std::string& value,
+                  Mp4MetadataTags& tags) {
+  if (value.empty()) {
+    return;
+  }
+  if (Mp4BoxTypeIs(type, "\xA9" "nam") || Mp4BoxTypeIs(type, "titl") ||
+      Mp4BoxTypeIs(type, "name")) {
+    if (tags.title.empty()) {
+      tags.title = value;
+    }
+  } else if (Mp4BoxTypeIs(type, "\xA9" "ART") ||
+             Mp4BoxTypeIs(type, "auth") || Mp4BoxTypeIs(type, "perf")) {
+    if (tags.artist.empty()) {
+      tags.artist = value;
+    }
+  } else if (Mp4BoxTypeIs(type, "\xA9" "alb") ||
+             Mp4BoxTypeIs(type, "alb")) {
+    if (tags.album.empty()) {
+      tags.album = value;
+    }
+  } else if (Mp4BoxTypeIs(type, "\xA9" "day") ||
+             Mp4BoxTypeIs(type, "day")) {
+    if (tags.year.empty()) {
+      tags.year = FirstFourDigits(value);
+    }
+  } else if (Mp4BoxTypeIs(type, "\xA9" "cmt") ||
+             Mp4BoxTypeIs(type, "cmt") || Mp4BoxTypeIs(type, "desc") ||
+             Mp4BoxTypeIs(type, "ldes")) {
+    if (tags.description.empty()) {
+      tags.description = value;
+    }
+  } else if (Mp4BoxTypeIs(type, "cprt")) {
+    if (tags.copyright.empty()) {
+      tags.copyright = value;
+    }
+  }
+}
+
+void ParseMp4Ilst(std::string_view ilst, Mp4MetadataTags& tags) {
+  ForEachMp4Box(ilst, [&](std::string_view type, std::string_view payload) {
+    if (Mp4BoxTypeIs(type, "trkn")) {
+      std::string raw;
+      ForEachMp4Box(
+          payload, [&](std::string_view childType, std::string_view child) {
+            if (childType == "data" && raw.empty()) {
+              raw.assign(child);
+            }
+          });
+      if (raw.size() >= 14 && tags.track.empty()) {
+        const std::uint16_t number = ReadU16BE(raw, 10);
+        const std::uint16_t total = ReadU16BE(raw, 12);
+        if (number > 0) {
+          tags.track = std::to_string(number);
+          if (total > 0) {
+            tags.track += "/" + std::to_string(total);
+          }
+        }
+      }
+      return;
+    }
+    const std::string value = DecodeMp4TextPayload(payload);
+    ApplyMp4Item(type, value, tags);
+  });
+}
+
+void ParseMp4Meta(std::string_view meta, Mp4MetadataTags& tags) {
+  const auto tryParse = [&](std::size_t skip) {
+    if (meta.size() <= skip) {
+      return false;
+    }
+    bool found = false;
+    ForEachMp4Box(meta.substr(skip),
+                  [&](std::string_view type, std::string_view payload) {
+                    if (type == "ilst") {
+                      ParseMp4Ilst(payload, tags);
+                      found = true;
+                    }
+                  });
+    return found;
+  };
+  // ISO 'meta' is a FullBox (4 bytes version/flags); some QuickTime writers
+  // omit that prefix, so fall back to offset 0.
+  if (tryParse(4)) {
+    return;
+  }
+  tryParse(0);
+}
+
+void ParseMp4Udta(std::string_view udta, Mp4MetadataTags& tags) {
+  ForEachMp4Box(udta, [&](std::string_view type, std::string_view payload) {
+    if (type == "meta") {
+      ParseMp4Meta(payload, tags);
+    } else if (type == "ilst") {
+      ParseMp4Ilst(payload, tags);
+    } else {
+      const std::string value = DecodeMp4TextPayload(payload);
+      ApplyMp4Item(type, value, tags);
+    }
+  });
+}
+
+void ApplyMp4Tags(const Mp4MetadataTags& tags, MetadataInfo& out) {
+  if (out.title.empty()) {
+    out.title = tags.title;
+  }
+  if (out.artist.empty()) {
+    out.artist = tags.artist;
+  }
+  if (out.author.empty() && !tags.artist.empty()) {
+    out.author = tags.artist;
+  }
+  if (out.album.empty()) {
+    out.album = tags.album;
+  }
+  if (out.track.empty()) {
+    out.track = tags.track;
+  }
+  if (out.year.empty()) {
+    out.year = tags.year;
+  }
+  if (out.description.empty()) {
+    out.description = tags.description;
+  }
+  if (out.copyright.empty()) {
+    out.copyright = tags.copyright;
+  }
 }
 
 void ReadMp4Metadata(const FsPath& path, MetadataInfo& out) {
@@ -1579,16 +2527,30 @@ void ReadMp4Metadata(const FsPath& path, MetadataInfo& out) {
     return;
   }
   double movieDuration = 0.0;
+  std::string created;
+  std::string modified;
   std::vector<Mp4TrackInfo> tracks;
+  Mp4MetadataTags tags;
   ForEachMp4Box(moov, [&](std::string_view type, std::string_view payload) {
     if (type == "mvhd") {
-      ParseMp4Mvhd(payload, movieDuration);
+      ParseMp4Mvhd(payload, movieDuration, created, modified);
     } else if (type == "trak") {
       Mp4TrackInfo track;
       ParseMp4Trak(payload, track);
       tracks.push_back(std::move(track));
+    } else if (type == "udta") {
+      ParseMp4Udta(payload, tags);
+    } else if (type == "meta") {
+      ParseMp4Meta(payload, tags);
     }
   });
+  ApplyMp4Tags(tags, out);
+  if (out.created.empty() && !created.empty()) {
+    out.created = created;
+  }
+  if (out.modified.empty() && !modified.empty()) {
+    out.modified = modified;
+  }
   const Mp4TrackInfo* video = nullptr;
   const Mp4TrackInfo* audio = nullptr;
   for (const Mp4TrackInfo& track : tracks) {
@@ -1776,7 +2738,31 @@ std::uint64_t ReadEbmlUInt(std::string_view payload) {
   return value;
 }
 
-void ParseMatroskaInfo(std::string_view data, double& durationSeconds) {
+std::int64_t ReadEbmlInt(std::string_view payload) {
+  if (payload.empty() || payload.size() > 8) {
+    return 0;
+  }
+  const bool negative =
+      (static_cast<unsigned char>(payload[0]) & 0x80) != 0;
+  std::uint64_t value = 0;
+  for (std::size_t index = 0; index < payload.size(); ++index) {
+    value = (value << 8) | static_cast<unsigned char>(payload[index]);
+  }
+  if (negative && payload.size() < 8) {
+    value |= (~0ULL) << (payload.size() * 8);
+  }
+  std::int64_t result = 0;
+  std::memcpy(&result, &value, sizeof(result));
+  return result;
+}
+
+struct MatroskaInfoFields {
+  double duration = 0.0;
+  std::string title;
+  std::string dateUtc;
+};
+
+void ParseMatroskaInfo(std::string_view data, MatroskaInfoFields& out) {
   std::size_t position = 0;
   std::uint64_t timestampScale = 1000000;
   bool hasDuration = false;
@@ -1812,13 +2798,30 @@ void ParseMatroskaInfo(std::string_view data, double& durationSeconds) {
         duration = value;
         hasDuration = true;
       }
+    } else if (id == 0x7BA9u) {
+      std::string title = DecodeTextBytes(payload);
+      TrimAsciiWhitespace(title);
+      if (!title.empty()) {
+        out.title = title;
+      }
+    } else if (id == 0x4461u) {
+      // DateUTC: signed nanoseconds since 2001-01-01T00:00:00Z.
+      if (!payload.empty() && payload.size() <= 8) {
+        const std::int64_t nanoseconds = ReadEbmlInt(payload);
+        if (nanoseconds > 0) {
+          constexpr std::int64_t kMatroskaEpochUnix = 978307200LL;
+          const std::int64_t unixSeconds =
+              kMatroskaEpochUnix + nanoseconds / 1000000000LL;
+          out.dateUtc = CompactUtcFromUnixSeconds(unixSeconds);
+        }
+      }
     }
   }
   if (hasDuration && duration > 0.0 && timestampScale > 0) {
     const double seconds =
         duration * static_cast<double>(timestampScale) / 1e9;
     if (seconds > 0.0 && seconds < 1e9) {
-      durationSeconds = seconds;
+      out.duration = seconds;
     }
   }
 }
@@ -1902,6 +2905,125 @@ std::string NormalizeMatroskaCodec(const std::string& codecId) {
   return codecId;
 }
 
+struct MatroskaTagFields {
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string track;
+  std::string year;
+  std::string copyright;
+  std::string description;
+};
+
+void ParseMatroskaSimpleTag(std::string_view payload,
+                            MatroskaTagFields& tags, int depth) {
+  if (depth > 2) {
+    return;
+  }
+  std::string name;
+  std::string value;
+  std::size_t position = 0;
+  int guard = 0;
+  while (position < payload.size() && guard++ < 256) {
+    std::uint32_t id = 0;
+    std::uint64_t size = 0;
+    bool unknown = false;
+    if (!ReadEbmlIdView(payload, position, id) ||
+        !ReadEbmlSizeView(payload, position, size, unknown) || unknown ||
+        size > payload.size() - position) {
+      break;
+    }
+    const std::string_view child = payload.substr(position, size);
+    position += size;
+    if (id == 0x45A3u) {
+      name = DecodeTextBytes(child);
+    } else if (id == 0x4487u) {
+      value = DecodeTextBytes(child);
+    } else if (id == 0x67C8u) {
+      ParseMatroskaSimpleTag(child, tags, depth + 1);
+    }
+  }
+  TrimAsciiWhitespace(name);
+  TrimAsciiWhitespace(value);
+  if (name.empty() || value.empty()) {
+    return;
+  }
+  const std::string key = UpperAscii(name);
+  if (key == "TITLE") {
+    if (tags.title.empty()) {
+      tags.title = value;
+    }
+  } else if (key == "ARTIST") {
+    if (!tags.artist.empty()) {
+      tags.artist.push_back('/');
+    }
+    tags.artist += value;
+  } else if (key == "ALBUM") {
+    if (tags.album.empty()) {
+      tags.album = value;
+    }
+  } else if (key == "TRACKNUMBER" || key == "TRACK" ||
+             key == "PART_NUMBER") {
+    if (tags.track.empty()) {
+      tags.track = value;
+    }
+  } else if (key == "DATE_RELEASED" || key == "DATE_RECORDED" ||
+             key == "DATE" || key == "DATE_RELEASE") {
+    if (tags.year.empty()) {
+      tags.year = FirstFourDigits(value);
+    }
+  } else if (key == "COPYRIGHT") {
+    if (tags.copyright.empty()) {
+      tags.copyright = value;
+    }
+  } else if (key == "COMMENT" || key == "DESCRIPTION" ||
+             key == "SUMMARY") {
+    if (tags.description.empty()) {
+      tags.description = value;
+    }
+  }
+}
+
+void ParseMatroskaTag(std::string_view payload, MatroskaTagFields& tags) {
+  std::size_t position = 0;
+  int guard = 0;
+  while (position < payload.size() && guard++ < 256) {
+    std::uint32_t id = 0;
+    std::uint64_t size = 0;
+    bool unknown = false;
+    if (!ReadEbmlIdView(payload, position, id) ||
+        !ReadEbmlSizeView(payload, position, size, unknown) || unknown ||
+        size > payload.size() - position) {
+      break;
+    }
+    const std::string_view child = payload.substr(position, size);
+    position += size;
+    if (id == 0x67C8u) {
+      ParseMatroskaSimpleTag(child, tags, 0);
+    }
+  }
+}
+
+void ParseMatroskaTags(std::string_view data, MatroskaTagFields& tags) {
+  std::size_t position = 0;
+  int guard = 0;
+  while (position < data.size() && guard++ < 256) {
+    std::uint32_t id = 0;
+    std::uint64_t size = 0;
+    bool unknown = false;
+    if (!ReadEbmlIdView(data, position, id) ||
+        !ReadEbmlSizeView(data, position, size, unknown) || unknown ||
+        size > data.size() - position) {
+      break;
+    }
+    const std::string_view child = data.substr(position, size);
+    position += size;
+    if (id == 0x7373u) {
+      ParseMatroskaTag(child, tags);
+    }
+  }
+}
+
 void ReadMatroskaMetadata(const FsPath& path, MetadataInfo& out) {
   std::ifstream input(path, std::ios::binary);
   if (!input) {
@@ -1937,8 +3059,10 @@ void ReadMatroskaMetadata(const FsPath& path, MetadataInfo& out) {
                     static_cast<std::uint64_t>(segmentStart) + size);
   std::string infoData;
   std::string tracksData;
+  std::string tagsData;
   bool hasInfo = false;
   bool hasTracks = false;
+  bool hasTags = false;
   int guard = 0;
   while (guard++ < 4096) {
     const std::streamoff position = input.tellg();
@@ -1976,6 +3100,15 @@ void ReadMatroskaMetadata(const FsPath& path, MetadataInfo& out) {
         break;
       }
       hasTracks = true;
+    } else if (childId == 0x1254C367u && !hasTags) {
+      if (childUnknown || childSize == 0 || childSize > 8u * 1024u * 1024u) {
+        break;
+      }
+      tagsData.resize(static_cast<std::size_t>(childSize));
+      if (!ReadStreamExact(input, tagsData.data(), tagsData.size())) {
+        break;
+      }
+      hasTags = true;
     } else {
       if (childUnknown ||
           static_cast<std::uint64_t>(payloadPosition) + childSize >
@@ -1987,13 +3120,19 @@ void ReadMatroskaMetadata(const FsPath& path, MetadataInfo& out) {
         break;
       }
     }
-    if (hasInfo && hasTracks) {
+    if (hasInfo && hasTracks && hasTags) {
       break;
     }
   }
-  double duration = 0.0;
+  MatroskaInfoFields infoFields;
   if (hasInfo) {
-    ParseMatroskaInfo(infoData, duration);
+    ParseMatroskaInfo(infoData, infoFields);
+  }
+  if (!infoFields.title.empty()) {
+    out.title = infoFields.title;
+  }
+  if (!infoFields.dateUtc.empty()) {
+    out.created = infoFields.dateUtc;
   }
   std::vector<MatroskaTrack> tracks;
   if (hasTracks) {
@@ -2044,8 +3183,36 @@ void ReadMatroskaMetadata(const FsPath& path, MetadataInfo& out) {
   if (chosen != nullptr && !chosen->codec.empty()) {
     out.codec = NormalizeMatroskaCodec(chosen->codec);
   }
-  if (duration > 0.0) {
-    out.duration = duration;
+  if (infoFields.duration > 0.0) {
+    out.duration = infoFields.duration;
+  }
+  MatroskaTagFields tagFields;
+  if (hasTags) {
+    ParseMatroskaTags(tagsData, tagFields);
+  }
+  if (out.title.empty()) {
+    out.title = tagFields.title;
+  }
+  if (out.artist.empty()) {
+    out.artist = tagFields.artist;
+  }
+  if (out.author.empty() && !tagFields.artist.empty()) {
+    out.author = tagFields.artist;
+  }
+  if (out.album.empty()) {
+    out.album = tagFields.album;
+  }
+  if (out.track.empty()) {
+    out.track = tagFields.track;
+  }
+  if (out.year.empty()) {
+    out.year = tagFields.year;
+  }
+  if (out.copyright.empty()) {
+    out.copyright = tagFields.copyright;
+  }
+  if (out.description.empty()) {
+    out.description = tagFields.description;
   }
 }
 
@@ -2265,6 +3432,998 @@ void ReadFontMetadata(const FsPath& path, MetadataInfo& out) {
 }
 
 // ---------------------------------------------------------------------------
+// Images: XMP (lightweight XML proxy), IPTC-IIM, PNG iTXt/tEXt and WebP XMP
+// ---------------------------------------------------------------------------
+
+bool IsXmlSpace(char character) {
+  return character == ' ' || character == '\t' || character == '\r' ||
+         character == '\n';
+}
+
+std::string XmpLocalName(std::string_view name) {
+  const std::size_t colon = name.rfind(':');
+  return std::string(colon == std::string_view::npos ? name
+                                                     : name.substr(colon + 1));
+}
+
+bool ParseSimpleDouble(std::string_view text, double& out) {
+  if (text.empty()) {
+    return false;
+  }
+  std::size_t index = 0;
+  bool negative = false;
+  if (text[index] == '+' || text[index] == '-') {
+    negative = text[index] == '-';
+    ++index;
+  }
+  double value = 0.0;
+  bool hasDigits = false;
+  while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+    value = value * 10.0 + static_cast<double>(text[index] - '0');
+    ++index;
+    hasDigits = true;
+  }
+  if (index < text.size() && text[index] == '.') {
+    ++index;
+    double scale = 0.1;
+    while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+      value += static_cast<double>(text[index] - '0') * scale;
+      scale *= 0.1;
+      ++index;
+      hasDigits = true;
+    }
+  }
+  if (!hasDigits || index != text.size()) {
+    return false;
+  }
+  out = negative ? -value : value;
+  return true;
+}
+
+void AppendXmpKeywords(std::string_view raw, std::vector<std::string>& out) {
+  std::size_t start = 0;
+  while (start <= raw.size()) {
+    std::size_t end = raw.find_first_of(";,", start);
+    if (end == std::string_view::npos) {
+      end = raw.size();
+    }
+    std::string piece(raw.substr(start, end - start));
+    TrimAsciiWhitespace(piece);
+    if (!piece.empty()) {
+      out.push_back(std::move(piece));
+    }
+    if (end >= raw.size()) {
+      break;
+    }
+    start = end + 1;
+  }
+}
+
+struct LangValue {
+  std::string value;
+  std::string lang;
+};
+
+struct XmpFields {
+  std::vector<LangValue> title;
+  std::vector<LangValue> description;
+  std::vector<LangValue> rights;
+  std::vector<std::string> creators;
+  std::vector<std::string> subjects;
+  std::string created;
+  std::string modified;
+  std::string taken;
+  std::string make;
+  std::string model;
+  std::string headline;
+  std::string latitude;
+  std::string longitude;
+  std::string latitudeRef;
+  std::string longitudeRef;
+};
+
+void ApplyXmpScalar(const std::string& local, const std::string& value,
+                    const std::string& lang, XmpFields& xmp) {
+  if (value.empty()) {
+    return;
+  }
+  if (local == "title") {
+    xmp.title.push_back({value, lang});
+  } else if (local == "creator") {
+    xmp.creators.push_back(value);
+  } else if (local == "description") {
+    xmp.description.push_back({value, lang});
+  } else if (local == "subject") {
+    AppendXmpKeywords(value, xmp.subjects);
+  } else if (local == "rights" || local == "Copyright") {
+    xmp.rights.push_back({value, lang});
+  } else if (local == "CreateDate") {
+    if (xmp.created.empty()) {
+      xmp.created = value;
+    }
+  } else if (local == "ModifyDate") {
+    if (xmp.modified.empty()) {
+      xmp.modified = value;
+    }
+  } else if (local == "DateCreated" || local == "DateTimeOriginal") {
+    if (xmp.taken.empty()) {
+      xmp.taken = value;
+    }
+  } else if (local == "GPSLatitude") {
+    if (xmp.latitude.empty()) {
+      xmp.latitude = value;
+    }
+  } else if (local == "GPSLongitude") {
+    if (xmp.longitude.empty()) {
+      xmp.longitude = value;
+    }
+  } else if (local == "GPSLatitudeRef") {
+    xmp.latitudeRef = value;
+  } else if (local == "GPSLongitudeRef") {
+    xmp.longitudeRef = value;
+  } else if (local == "Make") {
+    if (xmp.make.empty()) {
+      xmp.make = value;
+    }
+  } else if (local == "Model") {
+    if (xmp.model.empty()) {
+      xmp.model = value;
+    }
+  } else if (local == "Headline") {
+    if (xmp.headline.empty()) {
+      xmp.headline = value;
+    }
+  }
+}
+
+void ParseXmpFields(std::string_view xml, XmpFields& xmp) {
+  struct XmpElement {
+    std::string local;
+    std::string lang;
+  };
+  std::vector<XmpElement> stack;
+  stack.reserve(32);
+  std::string text;
+  std::size_t position = 0;
+  int guard = 0;
+  while (position < xml.size() && guard++ < 200000) {
+    const std::size_t open = xml.find('<', position);
+    if (open == std::string_view::npos) {
+      break;
+    }
+    if (open > position && !stack.empty() && text.size() < 1024u * 1024u) {
+      text.append(xml.substr(position, open - position));
+    }
+    position = open;
+    if (xml.compare(position, 4, "<!--") == 0) {
+      const std::size_t end = xml.find("-->", position + 4);
+      if (end == std::string_view::npos) {
+        break;
+      }
+      position = end + 3;
+      continue;
+    }
+    if (xml.compare(position, 2, "<?") == 0) {
+      const std::size_t end = xml.find("?>", position + 2);
+      if (end == std::string_view::npos) {
+        break;
+      }
+      position = end + 2;
+      continue;
+    }
+    if (xml.compare(position, 9, "<![CDATA[") == 0) {
+      const std::size_t end = xml.find("]]>", position + 9);
+      if (end == std::string_view::npos) {
+        break;
+      }
+      if (!stack.empty() && text.size() < 1024u * 1024u) {
+        text.append(xml.substr(position + 9, end - position - 9));
+      }
+      position = end + 3;
+      continue;
+    }
+    if (xml.compare(position, 2, "<!") == 0) {
+      const std::size_t end = xml.find('>', position + 2);
+      if (end == std::string_view::npos) {
+        break;
+      }
+      position = end + 1;
+      continue;
+    }
+    if (position + 1 < xml.size() && xml[position + 1] == '/') {
+      const std::size_t end = xml.find('>', position + 2);
+      if (end == std::string_view::npos) {
+        break;
+      }
+      std::string_view nameView =
+          xml.substr(position + 2, end - position - 2);
+      while (!nameView.empty() && IsXmlSpace(nameView.front())) {
+        nameView.remove_prefix(1);
+      }
+      while (!nameView.empty() && IsXmlSpace(nameView.back())) {
+        nameView.remove_suffix(1);
+      }
+      const std::string local = XmpLocalName(nameView);
+      if (!stack.empty()) {
+        const XmpElement element = stack.back();
+        stack.pop_back();
+        std::string value = std::move(text);
+        text.clear();
+        TrimAsciiWhitespace(value);
+        value = XmlUnescape(value);
+        if (local == "li") {
+          for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+            if (it->local == "title") {
+              if (!value.empty()) {
+                xmp.title.push_back({value, element.lang});
+              }
+              break;
+            }
+            if (it->local == "creator") {
+              if (!value.empty()) {
+                xmp.creators.push_back(value);
+              }
+              break;
+            }
+            if (it->local == "description") {
+              if (!value.empty()) {
+                xmp.description.push_back({value, element.lang});
+              }
+              break;
+            }
+            if (it->local == "subject") {
+              if (!value.empty()) {
+                xmp.subjects.push_back(value);
+              }
+              break;
+            }
+            if (it->local == "rights") {
+              if (!value.empty()) {
+                xmp.rights.push_back({value, element.lang});
+              }
+              break;
+            }
+          }
+        } else {
+          ApplyXmpScalar(local, value, element.lang, xmp);
+        }
+      }
+      position = end + 1;
+      continue;
+    }
+    // Opening tag: find the closing '>' while respecting quoted attributes.
+    std::size_t cursor = position + 1;
+    char quote = 0;
+    while (cursor < xml.size()) {
+      const char character = xml[cursor];
+      if (quote != 0) {
+        if (character == quote) {
+          quote = 0;
+        }
+      } else if (character == '"' || character == '\'') {
+        quote = character;
+      } else if (character == '>') {
+        break;
+      }
+      ++cursor;
+    }
+    if (cursor >= xml.size()) {
+      break;  // Truncated tag.
+    }
+    const std::string_view tag =
+        xml.substr(position + 1, cursor - position - 1);
+    position = cursor + 1;
+    std::size_t index = 0;
+    while (index < tag.size() && !IsXmlSpace(tag[index]) &&
+           tag[index] != '/') {
+      ++index;
+    }
+    const std::string_view nameView = tag.substr(0, index);
+    if (nameView.empty()) {
+      continue;
+    }
+    const std::string local = XmpLocalName(nameView);
+    std::string lang;
+    bool selfClosing = false;
+    while (index < tag.size()) {
+      while (index < tag.size() && IsXmlSpace(tag[index])) {
+        ++index;
+      }
+      if (index >= tag.size()) {
+        break;
+      }
+      if (tag[index] == '/') {
+        selfClosing = true;
+        ++index;
+        continue;
+      }
+      const std::size_t nameStart = index;
+      while (index < tag.size() && !IsXmlSpace(tag[index]) &&
+             tag[index] != '=' && tag[index] != '/') {
+        ++index;
+      }
+      const std::string_view attributeName =
+          tag.substr(nameStart, index - nameStart);
+      while (index < tag.size() && IsXmlSpace(tag[index])) {
+        ++index;
+      }
+      if (index >= tag.size() || tag[index] != '=') {
+        while (index < tag.size() && !IsXmlSpace(tag[index])) {
+          ++index;
+        }
+        continue;
+      }
+      ++index;
+      while (index < tag.size() && IsXmlSpace(tag[index])) {
+        ++index;
+      }
+      if (index >= tag.size()) {
+        break;
+      }
+      std::string_view attributeValue;
+      const char attributeQuote = tag[index];
+      if (attributeQuote == '"' || attributeQuote == '\'') {
+        ++index;
+        const std::size_t valueStart = index;
+        while (index < tag.size() && tag[index] != attributeQuote) {
+          ++index;
+        }
+        attributeValue = tag.substr(valueStart, index - valueStart);
+        if (index < tag.size()) {
+          ++index;
+        }
+      } else {
+        const std::size_t valueStart = index;
+        while (index < tag.size() && !IsXmlSpace(tag[index])) {
+          ++index;
+        }
+        attributeValue = tag.substr(valueStart, index - valueStart);
+      }
+      const std::string attributeLocal = XmpLocalName(attributeName);
+      if (attributeLocal == "lang") {
+        lang = std::string(attributeValue);
+        continue;
+      }
+      if (attributeLocal == "about" || attributeLocal == "parseType" ||
+          attributeLocal == "resource" || attributeLocal == "nodeID" ||
+          attributeLocal == "ID" || attributeLocal == "xmlns") {
+        continue;
+      }
+      ApplyXmpScalar(attributeLocal,
+                     XmlUnescape(std::string(attributeValue)), lang, xmp);
+    }
+    if (!selfClosing) {
+      stack.push_back({local, lang});
+      text.clear();
+      if (stack.size() > 64) {
+        break;
+      }
+    }
+  }
+}
+
+std::string ChooseLangValue(const std::vector<LangValue>& values) {
+  for (const LangValue& value : values) {
+    if (value.lang == "x-default" && !value.value.empty()) {
+      return value.value;
+    }
+  }
+  for (const LangValue& value : values) {
+    if (!value.value.empty()) {
+      return value.value;
+    }
+  }
+  return {};
+}
+
+std::string JoinStrings(const std::vector<std::string>& values,
+                        const char* separator) {
+  std::string output;
+  for (const std::string& value : values) {
+    if (value.empty()) {
+      continue;
+    }
+    if (!output.empty()) {
+      output += separator;
+    }
+    output += value;
+  }
+  return output;
+}
+
+bool ParseXmpGps(std::string text, char positiveRef, char negativeRef,
+                 const std::string& ref, double& out) {
+  TrimAsciiWhitespace(text);
+  std::string refText = ref;
+  TrimAsciiWhitespace(refText);
+  if (!text.empty()) {
+    const char last =
+        static_cast<char>(std::toupper(static_cast<unsigned char>(text.back())));
+    if (last >= 'A' && last <= 'Z') {
+      if (last == positiveRef || last == negativeRef) {
+        refText.assign(1, last);
+      }
+      text.pop_back();
+      TrimAsciiWhitespace(text);
+    }
+  }
+  if (text.empty()) {
+    return false;
+  }
+  double parts[3] = {0.0, 0.0, 0.0};
+  int count = 0;
+  std::size_t start = 0;
+  while (start <= text.size() && count < 3) {
+    std::size_t end = text.find(',', start);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    std::string piece = text.substr(start, end - start);
+    TrimAsciiWhitespace(piece);
+    if (!ParseSimpleDouble(piece, parts[count])) {
+      return false;
+    }
+    ++count;
+    if (end >= text.size()) {
+      break;
+    }
+    start = end + 1;
+  }
+  if (count == 0) {
+    return false;
+  }
+  double magnitude = std::fabs(parts[0]);
+  if (count >= 2) {
+    magnitude += parts[1] / 60.0;
+  }
+  if (count == 3) {
+    magnitude += parts[2] / 3600.0;
+  }
+  bool negative = parts[0] < 0.0;
+  if (!refText.empty()) {
+    const char refCharacter = static_cast<char>(
+        std::toupper(static_cast<unsigned char>(refText[0])));
+    if (refCharacter == negativeRef) {
+      negative = true;
+    } else if (refCharacter == positiveRef) {
+      negative = false;
+    }
+  }
+  out = negative ? -magnitude : magnitude;
+  return true;
+}
+
+void ApplyXmpFields(const XmpFields& xmp, MetadataInfo& out) {
+  if (out.title.empty()) {
+    const std::string title = ChooseLangValue(xmp.title);
+    if (!title.empty()) {
+      out.title = title;
+    } else if (!xmp.headline.empty()) {
+      out.title = xmp.headline;
+    }
+  }
+  if (out.author.empty()) {
+    out.author = JoinStrings(xmp.creators, "/");
+  }
+  if (out.description.empty()) {
+    out.description = ChooseLangValue(xmp.description);
+  }
+  if (out.keywords.empty()) {
+    out.keywords = JoinStrings(xmp.subjects, "; ");
+  }
+  if (out.copyright.empty()) {
+    out.copyright = ChooseLangValue(xmp.rights);
+  }
+  if (out.created.empty()) {
+    out.created = NormalizeDateDigits(xmp.created);
+  }
+  if (out.modified.empty()) {
+    out.modified = NormalizeDateDigits(xmp.modified);
+  }
+  if (out.taken.empty()) {
+    out.taken = NormalizeDateDigits(xmp.taken);
+  }
+  if (out.make.empty()) {
+    out.make = xmp.make;
+  }
+  if (out.model.empty()) {
+    out.model = xmp.model;
+  }
+  if (!out.has_gps && !xmp.latitude.empty() && !xmp.longitude.empty()) {
+    double latitude = 0.0;
+    double longitude = 0.0;
+    if (ParseXmpGps(xmp.latitude, 'N', 'S', xmp.latitudeRef, latitude) &&
+        ParseXmpGps(xmp.longitude, 'E', 'W', xmp.longitudeRef, longitude)) {
+      SetGps(out, latitude, longitude);
+    }
+  }
+}
+
+void ApplyXmpPacket(std::string_view packet, MetadataInfo& out) {
+  if (packet.empty() || packet.size() > 8u * 1024u * 1024u) {
+    return;
+  }
+  XmpFields xmp;
+  ParseXmpFields(packet, xmp);
+  ApplyXmpFields(xmp, out);
+}
+
+// --- IPTC-IIM --------------------------------------------------------------
+
+struct IptcFields {
+  std::string title;
+  std::string headline;
+  std::string author;
+  std::string description;
+  std::vector<std::string> keywords;
+  std::string copyright;
+  std::string created;
+};
+
+std::string IptcDecode(std::string_view raw) {
+  if (raw.empty()) {
+    return {};
+  }
+  if (IsValidUtf8(raw)) {
+    return std::string(raw);
+  }
+  return Latin1ToUtf8(raw);
+}
+
+void ParseIptcIim(std::string_view data, IptcFields& fields) {
+  std::string date;
+  std::string time;
+  std::string digitalDate;
+  std::string digitalTime;
+  std::size_t position = 0;
+  int guard = 0;
+  while (position + 5 <= data.size() && guard++ < 4096) {
+    if (static_cast<unsigned char>(data[position]) != 0x1C) {
+      ++position;
+      continue;
+    }
+    const unsigned record = static_cast<unsigned char>(data[position + 1]);
+    const unsigned dataset = static_cast<unsigned char>(data[position + 2]);
+    std::uint32_t length = ReadU16BE(data, position + 3);
+    std::size_t header = 5;
+    if ((length & 0x8000u) != 0) {
+      const unsigned lengthBytes = length & 0x7FFFu;
+      if (lengthBytes == 0 || lengthBytes > 4 ||
+          position + 5 + lengthBytes > data.size()) {
+        break;
+      }
+      std::uint64_t extended = 0;
+      for (unsigned index = 0; index < lengthBytes; ++index) {
+        extended = (extended << 8) |
+                   static_cast<unsigned char>(data[position + 5 + index]);
+      }
+      if (extended > data.size()) {
+        break;
+      }
+      length = static_cast<std::uint32_t>(extended);
+      header = 5 + lengthBytes;
+    }
+    if (position + header + length > data.size()) {
+      break;
+    }
+    const std::string_view raw =
+        data.substr(position + header, length);
+    position += header + length;
+    if (record == 1 && dataset == 90) {
+      continue;  // Coded character set (decoded per value below).
+    }
+    const std::string value = IptcDecode(raw);
+    if (value.empty() || record != 2) {
+      continue;
+    }
+    if (dataset == 5) {
+      if (fields.title.empty()) {
+        fields.title = value;
+      }
+    } else if (dataset == 105) {
+      if (fields.headline.empty()) {
+        fields.headline = value;
+      }
+    } else if (dataset == 25) {
+      fields.keywords.push_back(value);
+    } else if (dataset == 80) {
+      if (!fields.author.empty()) {
+        fields.author.push_back('/');
+      }
+      fields.author += value;
+    } else if (dataset == 120) {
+      if (fields.description.empty()) {
+        fields.description = value;
+      }
+    } else if (dataset == 116) {
+      if (fields.copyright.empty()) {
+        fields.copyright = value;
+      }
+    } else if (dataset == 55) {
+      date = value;
+    } else if (dataset == 60) {
+      time = value;
+    } else if (dataset == 62) {
+      if (digitalDate.empty()) {
+        digitalDate = value;
+      }
+    } else if (dataset == 63) {
+      if (digitalTime.empty()) {
+        digitalTime = value;
+      }
+    }
+  }
+  if (!date.empty()) {
+    fields.created = NormalizeDateDigits(date + time);
+  } else if (!digitalDate.empty()) {
+    fields.created = NormalizeDateDigits(digitalDate + digitalTime);
+  }
+}
+
+void ApplyIptcFields(const IptcFields& iptc, MetadataInfo& out) {
+  if (out.title.empty()) {
+    if (!iptc.title.empty()) {
+      out.title = iptc.title;
+    } else if (!iptc.headline.empty()) {
+      out.title = iptc.headline;
+    }
+  }
+  if (out.author.empty()) {
+    out.author = iptc.author;
+  }
+  if (out.description.empty()) {
+    out.description = iptc.description;
+  }
+  if (out.keywords.empty()) {
+    out.keywords = JoinStrings(iptc.keywords, "; ");
+  }
+  if (out.copyright.empty()) {
+    out.copyright = iptc.copyright;
+  }
+  if (out.created.empty()) {
+    out.created = iptc.created;
+  }
+}
+
+void ApplyIptcData(std::string_view data, MetadataInfo& out) {
+  if (data.empty() || data.size() > 8u * 1024u * 1024u) {
+    return;
+  }
+  IptcFields fields;
+  ParseIptcIim(data, fields);
+  ApplyIptcFields(fields, out);
+}
+
+bool ExtractIptcFromPhotoshopIrb(std::string_view payload,
+                                 std::string& iptc) {
+  std::size_t position = 0;
+  int guard = 0;
+  while (position + 12 <= payload.size() && guard++ < 1024) {
+    if (payload.compare(position, 4, "8BIM") != 0) {
+      break;
+    }
+    const std::uint16_t resourceId = ReadU16BE(payload, position + 4);
+    position += 6;
+    if (position >= payload.size()) {
+      break;
+    }
+    const std::size_t nameLength =
+        static_cast<unsigned char>(payload[position]);
+    std::size_t nameTotal = 1 + nameLength;
+    if ((nameTotal & 1u) != 0) {
+      ++nameTotal;
+    }
+    if (position + nameTotal > payload.size()) {
+      break;
+    }
+    position += nameTotal;
+    if (position + 4 > payload.size()) {
+      break;
+    }
+    const std::uint32_t dataSize = ReadU32BE(payload, position);
+    position += 4;
+    if (dataSize > payload.size() - position) {
+      break;
+    }
+    if (resourceId == 0x0404) {
+      iptc.assign(payload.substr(position, dataSize));
+      return true;
+    }
+    position += dataSize;
+    if ((dataSize & 1u) != 0 && position < payload.size()) {
+      ++position;
+    }
+  }
+  return false;
+}
+
+void ReadJpegXmpIptc(const FsPath& path, MetadataInfo& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  input.seekg(0, std::ios::end);
+  const std::streamoff sizeOff = input.tellg();
+  if (sizeOff < 4) {
+    return;
+  }
+  const std::uint64_t fileSize = static_cast<std::uint64_t>(sizeOff);
+  input.seekg(0, std::ios::beg);
+  unsigned char soi[2] = {0};
+  if (!ReadStreamExact(input, soi, sizeof(soi)) || soi[0] != 0xFF ||
+      soi[1] != 0xD8) {
+    return;
+  }
+  std::string xmp;
+  std::string iptc;
+  int guard = 0;
+  while (guard++ < 1024) {
+    const std::streamoff markerStart = input.tellg();
+    if (markerStart < 0 ||
+        static_cast<std::uint64_t>(markerStart) + 2 > fileSize) {
+      break;
+    }
+    if (input.get() != 0xFF) {
+      break;
+    }
+    int marker = input.get();
+    while (marker == 0xFF) {
+      marker = input.get();
+      if (marker == EOF) {
+        break;
+      }
+    }
+    if (marker == EOF) {
+      break;
+    }
+    if (marker == 0xD8 || marker == 0x01 ||
+        (marker >= 0xD0 && marker <= 0xD7)) {
+      continue;
+    }
+    if (marker == 0xD9 || marker == 0xDA) {
+      break;
+    }
+    unsigned char lengthBytes[2] = {0};
+    if (!ReadStreamExact(input, lengthBytes, sizeof(lengthBytes))) {
+      break;
+    }
+    const std::uint16_t segmentLength = static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(lengthBytes[0]) << 8) | lengthBytes[1]);
+    if (segmentLength < 2) {
+      break;
+    }
+    const std::uint32_t payloadLength =
+        static_cast<std::uint32_t>(segmentLength) - 2;
+    const std::streamoff payloadStart = input.tellg();
+    if (payloadStart < 0 ||
+        static_cast<std::uint64_t>(payloadStart) + payloadLength > fileSize) {
+      break;
+    }
+    if ((marker == 0xE1 || marker == 0xED) && payloadLength > 0 &&
+        payloadLength <= 65533) {
+      std::string payload(payloadLength, '\0');
+      if (!ReadStreamExact(input, payload.data(), payload.size())) {
+        break;
+      }
+      if (marker == 0xE1 && xmp.empty()) {
+        static const char kXmpHeader[] = "http://ns.adobe.com/xap/1.0/";
+        const std::size_t headerLength = sizeof(kXmpHeader);
+        if (payload.size() > headerLength &&
+            payload.compare(0, headerLength, kXmpHeader, headerLength) == 0) {
+          xmp = payload.substr(headerLength);
+        }
+      } else if (marker == 0xED && iptc.empty()) {
+        static const char kPhotoshopHeader[] = "Photoshop 3.0";
+        const std::size_t headerLength = sizeof(kPhotoshopHeader);
+        if (payload.size() > headerLength &&
+            payload.compare(0, headerLength, kPhotoshopHeader,
+                            headerLength) == 0) {
+          ExtractIptcFromPhotoshopIrb(
+              std::string_view(payload).substr(headerLength), iptc);
+        }
+      }
+      input.clear();
+      input.seekg(payloadStart + payloadLength, std::ios::beg);
+      if (!input) {
+        break;
+      }
+    } else {
+      input.clear();
+      input.seekg(payloadStart + payloadLength, std::ios::beg);
+      if (!input) {
+        break;
+      }
+    }
+    if (!xmp.empty() && !iptc.empty()) {
+      break;
+    }
+  }
+  if (!xmp.empty()) {
+    ApplyXmpPacket(xmp, out);
+  }
+  if (!iptc.empty()) {
+    ApplyIptcData(iptc, out);
+  }
+}
+
+void ApplyPngTextItem(const std::string& keyword, const std::string& value,
+                      MetadataInfo& out) {
+  const std::string key = UpperAscii(keyword);
+  if (key == "XML:COM.ADOBE.XMP") {
+    ApplyXmpPacket(value, out);
+    return;
+  }
+  if (value.empty()) {
+    return;
+  }
+  if (key == "TITLE") {
+    if (out.title.empty()) {
+      out.title = value;
+    }
+  } else if (key == "AUTHOR" || key == "ARTIST") {
+    if (out.author.empty()) {
+      out.author = value;
+    }
+  } else if (key == "DESCRIPTION" || key == "COMMENT") {
+    if (out.description.empty()) {
+      out.description = value;
+    }
+  } else if (key == "COPYRIGHT") {
+    if (out.copyright.empty()) {
+      out.copyright = value;
+    }
+  } else if (key == "KEYWORDS") {
+    if (out.keywords.empty()) {
+      std::vector<std::string> parts;
+      AppendXmpKeywords(value, parts);
+      out.keywords = JoinStrings(parts, "; ");
+    }
+  } else if (key == "CREATION TIME") {
+    if (out.created.empty()) {
+      out.created = NormalizeDateDigits(value);
+    }
+  }
+}
+
+void ReadPngTextMetadata(const FsPath& path, MetadataInfo& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  unsigned char signature[8] = {0};
+  if (!ReadStreamExact(input, signature, sizeof(signature))) {
+    return;
+  }
+  static const unsigned char kPngSignature[8] = {0x89, 'P',  'N',  'G',
+                                                 0x0D, 0x0A, 0x1A, 0x0A};
+  if (std::memcmp(signature, kPngSignature, sizeof(signature)) != 0) {
+    return;
+  }
+  int guard = 0;
+  while (guard++ < 4096) {
+    unsigned char header[8] = {0};
+    if (!ReadStreamExact(input, header, sizeof(header))) {
+      break;
+    }
+    const std::string_view headerView(
+        reinterpret_cast<const char*>(header), sizeof(header));
+    const std::uint32_t length = ReadU32BE(headerView, 0);
+    const std::string type(headerView.substr(4, 4));
+    if (type == "IEND") {
+      break;
+    }
+    if (type != "iTXt" && type != "tEXt") {
+      input.seekg(static_cast<std::streamoff>(length) + 4, std::ios::cur);
+      if (!input) {
+        break;
+      }
+      continue;
+    }
+    if (length == 0 || length > 8u * 1024u * 1024u) {
+      break;
+    }
+    std::string payload(length, '\0');
+    if (!ReadStreamExact(input, payload.data(), payload.size())) {
+      break;
+    }
+    input.seekg(4, std::ios::cur);  // CRC (not validated).
+    if (!input) {
+      break;
+    }
+    std::string keyword;
+    std::string text;
+    const std::size_t keywordEnd = payload.find('\0');
+    if (keywordEnd == std::string::npos) {
+      continue;
+    }
+    keyword = payload.substr(0, keywordEnd);
+    if (type == "iTXt") {
+      std::size_t position = keywordEnd + 1;
+      if (position + 2 > payload.size()) {
+        continue;
+      }
+      const unsigned char compressionFlag =
+          static_cast<unsigned char>(payload[position]);
+      position += 2;  // compression flag + compression method
+      const std::size_t languageEnd = payload.find('\0', position);
+      if (languageEnd == std::string::npos) {
+        continue;
+      }
+      position = languageEnd + 1;
+      const std::size_t translatedEnd = payload.find('\0', position);
+      if (translatedEnd == std::string::npos) {
+        continue;
+      }
+      position = translatedEnd + 1;
+      if (compressionFlag != 0) {
+        continue;  // zlib-compressed iTXt is not supported.
+      }
+      text = DecodeTextBytes(std::string_view(payload).substr(position));
+    } else {
+      text = DecodeTextBytes(
+          std::string_view(payload).substr(keywordEnd + 1));
+    }
+    ApplyPngTextItem(keyword, text, out);
+  }
+}
+
+void ReadWebpXmpMetadata(const FsPath& path, MetadataInfo& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  char header[12] = {0};
+  if (!ReadStreamExact(input, header, sizeof(header)) ||
+      std::memcmp(header, "RIFF", 4) != 0 ||
+      std::memcmp(header + 8, "WEBP", 4) != 0) {
+    return;
+  }
+  int guard = 0;
+  while (guard++ < 4096) {
+    char chunkHeader[8] = {0};
+    if (!ReadStreamExact(input, chunkHeader, sizeof(chunkHeader))) {
+      break;
+    }
+    const std::string_view chunkView(chunkHeader, sizeof(chunkHeader));
+    const std::uint32_t length = ReadU32LE(chunkView, 4);
+    const std::string fourcc(chunkHeader, 4);
+    if (fourcc == "XMP ") {
+      if (length == 0 || length > 8u * 1024u * 1024u) {
+        break;
+      }
+      std::string payload(length, '\0');
+      if (!ReadStreamExact(input, payload.data(), payload.size())) {
+        break;
+      }
+      ApplyXmpPacket(payload, out);
+      if ((length & 1u) != 0) {
+        input.seekg(1, std::ios::cur);
+        if (!input) {
+          break;
+        }
+      }
+    } else {
+      input.seekg(static_cast<std::streamoff>(length) + (length & 1u),
+                  std::ios::cur);
+      if (!input) {
+        break;
+      }
+    }
+  }
+}
+
+void ReadImageTextMetadata(const FsPath& path, const std::string& extension,
+                           MetadataInfo& out) {
+  if (extension == ".jpg" || extension == ".jpeg") {
+    ReadJpegXmpIptc(path, out);
+  } else if (extension == ".png") {
+    ReadPngTextMetadata(path, out);
+  } else if (extension == ".webp") {
+    ReadWebpXmpMetadata(path, out);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Images: EXIF GPS and fallback camera/date/dimension tags
 // ---------------------------------------------------------------------------
 
@@ -2448,6 +4607,12 @@ struct ExifInfo {
   std::string make;
   std::string model;
   std::string taken;
+  std::string artist;
+  std::string copyright;
+  std::string description;
+  std::string documentName;
+  std::string xmp;
+  std::string iptc;
   int width = 0;
   int height = 0;
 };
@@ -2480,6 +4645,32 @@ bool ParseExifTiff(std::string_view tiffData, ExifInfo& out) {
   }
   if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x0132)) {
     out.taken = NormalizeDateDigits(TiffAscii(tiff, *entry));
+  }
+  if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x010E)) {
+    out.description = TiffAscii(tiff, *entry);
+  }
+  if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x010D)) {
+    out.documentName = TiffAscii(tiff, *entry);
+  }
+  if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x013B)) {
+    out.artist = TiffAscii(tiff, *entry);
+  }
+  if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x8298)) {
+    out.copyright = TiffAscii(tiff, *entry);
+  }
+  if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x02BC)) {
+    std::size_t length = 0;
+    const std::string_view raw = TiffEntryData(tiff, *entry, length);
+    if (!raw.empty() && raw.size() <= 8u * 1024u * 1024u) {
+      out.xmp.assign(raw);
+    }
+  }
+  if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x83BB)) {
+    std::size_t length = 0;
+    const std::string_view raw = TiffEntryData(tiff, *entry, length);
+    if (!raw.empty() && raw.size() <= 8u * 1024u * 1024u) {
+      out.iptc.assign(raw);
+    }
   }
   if (const TiffEntry* entry = FindTiffEntry(ifd0, 0x0100)) {
     out.width = static_cast<int>(TiffUInt(tiff, *entry));
@@ -2567,6 +4758,18 @@ void ApplyExifInfo(const ExifInfo& exif, MetadataInfo& out) {
   if (out.taken.empty()) {
     out.taken = exif.taken;
   }
+  if (out.description.empty() && !exif.description.empty()) {
+    out.description = exif.description;
+  }
+  if (out.title.empty() && !exif.documentName.empty()) {
+    out.title = exif.documentName;
+  }
+  if (out.author.empty() && !exif.artist.empty()) {
+    out.author = exif.artist;
+  }
+  if (out.copyright.empty() && !exif.copyright.empty()) {
+    out.copyright = exif.copyright;
+  }
   if (out.width <= 0 && exif.width > 0) {
     out.width = exif.width;
   }
@@ -2575,6 +4778,12 @@ void ApplyExifInfo(const ExifInfo& exif, MetadataInfo& out) {
   }
   if (exif.hasGps) {
     SetGps(out, exif.latitude, exif.longitude);
+  }
+  if (!exif.xmp.empty()) {
+    ApplyXmpPacket(exif.xmp, out);
+  }
+  if (!exif.iptc.empty()) {
+    ApplyIptcData(exif.iptc, out);
   }
 }
 
@@ -2793,6 +5002,345 @@ void ReadImageExifMetadata(const FsPath& path, const std::string& extension,
   ApplyExifInfo(exif, out);
 }
 
+// ---------------------------------------------------------------------------
+// Offline GPS reverse lookup (META-006 optional): small curated city table.
+// ---------------------------------------------------------------------------
+
+struct GpsPlace {
+  const char* city;
+  const char* region;
+  const char* country;
+  double latitude;
+  double longitude;
+};
+
+// A deliberately small, offline subset of major cities. It is not a
+// gazetteer: the nearest entry within kGpsMatchRadiusKm wins, otherwise all
+// lookup fields stay empty. Names are English and no network access is used.
+constexpr GpsPlace kGpsPlaces[] = {
+    // China
+    {"Beijing", "Beijing", "China", 39.9042, 116.4074},
+    {"Shanghai", "Shanghai", "China", 31.2304, 121.4737},
+    {"Tianjin", "Tianjin", "China", 39.3434, 117.3616},
+    {"Chongqing", "Chongqing", "China", 29.4316, 106.9123},
+    {"Guangzhou", "Guangdong", "China", 23.1291, 113.2644},
+    {"Shenzhen", "Guangdong", "China", 22.5431, 114.0579},
+    {"Hangzhou", "Zhejiang", "China", 30.2741, 120.1551},
+    {"Nanjing", "Jiangsu", "China", 32.0603, 118.7969},
+    {"Wuhan", "Hubei", "China", 30.5928, 114.3055},
+    {"Chengdu", "Sichuan", "China", 30.5728, 104.0668},
+    {"Xi'an", "Shaanxi", "China", 34.3416, 108.9398},
+    {"Suzhou", "Jiangsu", "China", 31.2989, 120.5853},
+    {"Zhengzhou", "Henan", "China", 34.7466, 113.6254},
+    {"Changsha", "Hunan", "China", 28.2282, 112.9388},
+    {"Shenyang", "Liaoning", "China", 41.8057, 123.4315},
+    {"Qingdao", "Shandong", "China", 36.0671, 120.3826},
+    {"Dalian", "Liaoning", "China", 38.9140, 121.6147},
+    {"Xiamen", "Fujian", "China", 24.4798, 118.0894},
+    {"Fuzhou", "Fujian", "China", 26.0745, 119.2965},
+    {"Jinan", "Shandong", "China", 36.6512, 117.1201},
+    {"Harbin", "Heilongjiang", "China", 45.8038, 126.5349},
+    {"Changchun", "Jilin", "China", 43.8171, 125.3235},
+    {"Kunming", "Yunnan", "China", 24.8801, 102.8329},
+    {"Guiyang", "Guizhou", "China", 26.6470, 106.6302},
+    {"Nanning", "Guangxi", "China", 22.8170, 108.3665},
+    {"Haikou", "Hainan", "China", 20.0440, 110.1999},
+    {"Sanya", "Hainan", "China", 18.2528, 109.5119},
+    {"Lanzhou", "Gansu", "China", 36.0611, 103.8343},
+    {"Xining", "Qinghai", "China", 36.6171, 101.7782},
+    {"Yinchuan", "Ningxia", "China", 38.4872, 106.2309},
+    {"Urumqi", "Xinjiang", "China", 43.8256, 87.6168},
+    {"Lhasa", "Tibet", "China", 29.6520, 91.1721},
+    {"Hohhot", "Inner Mongolia", "China", 40.8424, 111.7490},
+    {"Shijiazhuang", "Hebei", "China", 38.0428, 114.5149},
+    {"Taiyuan", "Shanxi", "China", 37.8706, 112.5489},
+    {"Hefei", "Anhui", "China", 31.8206, 117.2272},
+    {"Nanchang", "Jiangxi", "China", 28.6820, 115.8579},
+    {"Ningbo", "Zhejiang", "China", 29.8683, 121.5440},
+    {"Wenzhou", "Zhejiang", "China", 27.9938, 120.6994},
+    {"Wuxi", "Jiangsu", "China", 31.4912, 120.3119},
+    {"Changzhou", "Jiangsu", "China", 31.8107, 119.9741},
+    {"Dongguan", "Guangdong", "China", 23.0207, 113.7518},
+    {"Foshan", "Guangdong", "China", 23.0215, 113.1214},
+    {"Zhuhai", "Guangdong", "China", 22.2707, 113.5767},
+    {"Hong Kong", "Hong Kong", "China", 22.3193, 114.1694},
+    {"Macau", "Macau", "China", 22.1987, 113.5439},
+    {"Taipei", "Taiwan", "China", 25.0330, 121.5654},
+    {"Kaohsiung", "Taiwan", "China", 22.6273, 120.3014},
+    {"Taichung", "Taiwan", "China", 24.1477, 120.6736},
+    // Asia
+    {"Tokyo", "Tokyo", "Japan", 35.6762, 139.6503},
+    {"Osaka", "Osaka", "Japan", 34.6937, 135.5023},
+    {"Kyoto", "Kyoto", "Japan", 35.0116, 135.7681},
+    {"Sapporo", "Hokkaido", "Japan", 43.0618, 141.3545},
+    {"Fukuoka", "Fukuoka", "Japan", 33.5904, 130.4017},
+    {"Seoul", "Seoul", "South Korea", 37.5665, 126.9780},
+    {"Busan", "Busan", "South Korea", 35.1796, 129.0756},
+    {"Pyongyang", "Pyongyang", "North Korea", 39.0392, 125.7625},
+    {"Ulaanbaatar", "Ulaanbaatar", "Mongolia", 47.8864, 106.9057},
+    {"Singapore", "Singapore", "Singapore", 1.3521, 103.8198},
+    {"Kuala Lumpur", "Kuala Lumpur", "Malaysia", 3.1390, 101.6869},
+    {"Bangkok", "Bangkok", "Thailand", 13.7563, 100.5018},
+    {"Chiang Mai", "Chiang Mai", "Thailand", 18.7883, 98.9853},
+    {"Phnom Penh", "Phnom Penh", "Cambodia", 11.5564, 104.9282},
+    {"Vientiane", "Vientiane", "Laos", 17.9757, 102.6331},
+    {"Hanoi", "Hanoi", "Vietnam", 21.0278, 105.8342},
+    {"Ho Chi Minh City", "Ho Chi Minh City", "Vietnam", 10.8231, 106.6297},
+    {"Da Nang", "Da Nang", "Vietnam", 16.0544, 108.2022},
+    {"Manila", "Metro Manila", "Philippines", 14.5995, 120.9842},
+    {"Cebu", "Cebu", "Philippines", 10.3157, 123.8854},
+    {"Jakarta", "Jakarta", "Indonesia", -6.2088, 106.8456},
+    {"Surabaya", "East Java", "Indonesia", -7.2575, 112.7521},
+    {"Bandung", "West Java", "Indonesia", -6.9175, 107.6191},
+    {"Denpasar", "Bali", "Indonesia", -8.6705, 115.2126},
+    {"Yangon", "Yangon", "Myanmar", 16.8409, 96.1735},
+    {"Dhaka", "Dhaka", "Bangladesh", 23.8103, 90.4125},
+    {"Kolkata", "West Bengal", "India", 22.5726, 88.3639},
+    {"New Delhi", "Delhi", "India", 28.6139, 77.2090},
+    {"Mumbai", "Maharashtra", "India", 19.0760, 72.8777},
+    {"Bengaluru", "Karnataka", "India", 12.9716, 77.5946},
+    {"Chennai", "Tamil Nadu", "India", 13.0827, 80.2707},
+    {"Hyderabad", "Telangana", "India", 17.3850, 78.4867},
+    {"Karachi", "Sindh", "Pakistan", 24.8607, 67.0011},
+    {"Lahore", "Punjab", "Pakistan", 31.5204, 74.3587},
+    {"Islamabad", "Islamabad", "Pakistan", 33.6844, 73.0479},
+    {"Colombo", "Western", "Sri Lanka", 6.9271, 79.8612},
+    {"Kathmandu", "Bagmati", "Nepal", 27.7172, 85.3240},
+    {"Dubai", "Dubai", "United Arab Emirates", 25.2048, 55.2708},
+    {"Abu Dhabi", "Abu Dhabi", "United Arab Emirates", 24.4539, 54.3773},
+    {"Doha", "Doha", "Qatar", 25.2854, 51.5310},
+    {"Riyadh", "Riyadh", "Saudi Arabia", 24.7136, 46.6753},
+    {"Jeddah", "Makkah", "Saudi Arabia", 21.4858, 39.1925},
+    {"Tehran", "Tehran", "Iran", 35.6892, 51.3890},
+    {"Baghdad", "Baghdad", "Iraq", 33.3152, 44.3661},
+    {"Tel Aviv", "Tel Aviv", "Israel", 32.0853, 34.7818},
+    {"Jerusalem", "Jerusalem", "Israel", 31.7683, 35.2137},
+    {"Istanbul", "Istanbul", "Turkey", 41.0082, 28.9784},
+    {"Ankara", "Ankara", "Turkey", 39.9334, 32.8597},
+    {"Almaty", "Almaty", "Kazakhstan", 43.2220, 76.8512},
+    {"Tashkent", "Tashkent", "Uzbekistan", 41.2995, 69.2401},
+    {"Baku", "Baku", "Azerbaijan", 40.4093, 49.8671},
+    {"Tbilisi", "Tbilisi", "Georgia", 41.7151, 44.8271},
+    {"Yerevan", "Yerevan", "Armenia", 40.1792, 44.4991},
+    // Europe
+    {"London", "England", "United Kingdom", 51.5074, -0.1278},
+    {"Manchester", "England", "United Kingdom", 53.4808, -2.2426},
+    {"Birmingham", "England", "United Kingdom", 52.4862, -1.8904},
+    {"Edinburgh", "Scotland", "United Kingdom", 55.9533, -3.1883},
+    {"Dublin", "Leinster", "Ireland", 53.3498, -6.2603},
+    {"Paris", "Ile-de-France", "France", 48.8566, 2.3522},
+    {"Lyon", "Auvergne-Rhone-Alpes", "France", 45.7640, 4.8357},
+    {"Marseille", "Provence-Alpes-Cote d'Azur", "France", 43.2965, 5.3698},
+    {"Madrid", "Community of Madrid", "Spain", 40.4168, -3.7038},
+    {"Barcelona", "Catalonia", "Spain", 41.3874, 2.1686},
+    {"Lisbon", "Lisbon", "Portugal", 38.7223, -9.1393},
+    {"Porto", "Porto", "Portugal", 41.1579, -8.6291},
+    {"Rome", "Lazio", "Italy", 41.9028, 12.4964},
+    {"Milan", "Lombardy", "Italy", 45.4642, 9.1900},
+    {"Naples", "Campania", "Italy", 40.8518, 14.2681},
+    {"Berlin", "Berlin", "Germany", 52.5200, 13.4050},
+    {"Munich", "Bavaria", "Germany", 48.1351, 11.5820},
+    {"Hamburg", "Hamburg", "Germany", 53.5511, 9.9937},
+    {"Frankfurt", "Hesse", "Germany", 50.1109, 8.6821},
+    {"Cologne", "North Rhine-Westphalia", "Germany", 50.9375, 6.9603},
+    {"Amsterdam", "North Holland", "Netherlands", 52.3676, 4.9041},
+    {"Rotterdam", "South Holland", "Netherlands", 51.9244, 4.4777},
+    {"Brussels", "Brussels", "Belgium", 50.8503, 4.3517},
+    {"Zurich", "Zurich", "Switzerland", 47.3769, 8.5417},
+    {"Geneva", "Geneva", "Switzerland", 46.2044, 6.1432},
+    {"Vienna", "Vienna", "Austria", 48.2082, 16.3738},
+    {"Prague", "Prague", "Czechia", 50.0755, 14.4378},
+    {"Warsaw", "Masovia", "Poland", 52.2297, 21.0122},
+    {"Krakow", "Lesser Poland", "Poland", 50.0647, 19.9450},
+    {"Budapest", "Budapest", "Hungary", 47.4979, 19.0402},
+    {"Bucharest", "Bucharest", "Romania", 44.4268, 26.1025},
+    {"Sofia", "Sofia", "Bulgaria", 42.6977, 23.3219},
+    {"Athens", "Attica", "Greece", 37.9838, 23.7275},
+    {"Thessaloniki", "Central Macedonia", "Greece", 40.6401, 22.9444},
+    {"Stockholm", "Stockholm", "Sweden", 59.3293, 18.0686},
+    {"Oslo", "Oslo", "Norway", 59.9139, 10.7522},
+    {"Copenhagen", "Capital Region", "Denmark", 55.6761, 12.5683},
+    {"Helsinki", "Uusimaa", "Finland", 60.1699, 24.9384},
+    {"Reykjavik", "Capital Region", "Iceland", 64.1466, -21.9426},
+    {"Moscow", "Moscow", "Russia", 55.7558, 37.6173},
+    {"Saint Petersburg", "Saint Petersburg", "Russia", 59.9311, 30.3609},
+    {"Kyiv", "Kyiv", "Ukraine", 50.4501, 30.5234},
+    {"Minsk", "Minsk", "Belarus", 53.9006, 27.5590},
+    {"Riga", "Riga", "Latvia", 56.9496, 24.1052},
+    {"Vilnius", "Vilnius", "Lithuania", 54.6872, 25.2797},
+    {"Tallinn", "Harju", "Estonia", 59.4370, 24.7536},
+    {"Belgrade", "Belgrade", "Serbia", 44.7866, 20.4489},
+    {"Zagreb", "Zagreb", "Croatia", 45.8150, 15.9819},
+    {"Ljubljana", "Ljubljana", "Slovenia", 46.0569, 14.5058},
+    {"Sarajevo", "Sarajevo", "Bosnia and Herzegovina", 43.8563, 18.4131},
+    {"Skopje", "Skopje", "North Macedonia", 41.9981, 21.4254},
+    {"Tirana", "Tirana", "Albania", 41.3275, 19.8187},
+    // North America
+    {"New York", "New York", "United States", 40.7128, -74.0060},
+    {"Los Angeles", "California", "United States", 34.0522, -118.2437},
+    {"Chicago", "Illinois", "United States", 41.8781, -87.6298},
+    {"Houston", "Texas", "United States", 29.7604, -95.3698},
+    {"Phoenix", "Arizona", "United States", 33.4484, -112.0740},
+    {"Philadelphia", "Pennsylvania", "United States", 39.9526, -75.1652},
+    {"San Antonio", "Texas", "United States", 29.4241, -98.4936},
+    {"San Diego", "California", "United States", 32.7157, -117.1611},
+    {"Dallas", "Texas", "United States", 32.7767, -96.7970},
+    {"San Jose", "California", "United States", 37.3382, -121.8863},
+    {"Austin", "Texas", "United States", 30.2672, -97.7431},
+    {"San Francisco", "California", "United States", 37.7749, -122.4194},
+    {"Seattle", "Washington", "United States", 47.6062, -122.3321},
+    {"Denver", "Colorado", "United States", 39.7392, -104.9903},
+    {"Boston", "Massachusetts", "United States", 42.3601, -71.0589},
+    {"Washington", "District of Columbia", "United States", 38.9072, -77.0369},
+    {"Miami", "Florida", "United States", 25.7617, -80.1918},
+    {"Atlanta", "Georgia", "United States", 33.7490, -84.3880},
+    {"Detroit", "Michigan", "United States", 42.3314, -83.0458},
+    {"Minneapolis", "Minnesota", "United States", 44.9778, -93.2650},
+    {"Portland", "Oregon", "United States", 45.5152, -122.6784},
+    {"Las Vegas", "Nevada", "United States", 36.1699, -115.1398},
+    {"Salt Lake City", "Utah", "United States", 40.7608, -111.8910},
+    {"Honolulu", "Hawaii", "United States", 21.3069, -157.8583},
+    {"Anchorage", "Alaska", "United States", 61.2181, -149.9003},
+    {"Toronto", "Ontario", "Canada", 43.6532, -79.3832},
+    {"Montreal", "Quebec", "Canada", 45.5017, -73.5673},
+    {"Vancouver", "British Columbia", "Canada", 49.2827, -123.1207},
+    {"Calgary", "Alberta", "Canada", 51.0447, -114.0719},
+    {"Ottawa", "Ontario", "Canada", 45.4215, -75.6972},
+    {"Edmonton", "Alberta", "Canada", 53.5461, -113.4938},
+    {"Winnipeg", "Manitoba", "Canada", 49.8951, -97.1384},
+    {"Quebec City", "Quebec", "Canada", 46.8139, -71.2080},
+    {"Mexico City", "Mexico City", "Mexico", 19.4326, -99.1332},
+    {"Guadalajara", "Jalisco", "Mexico", 20.6597, -103.3496},
+    {"Monterrey", "Nuevo Leon", "Mexico", 25.6866, -100.3161},
+    {"Tijuana", "Baja California", "Mexico", 32.5149, -117.0382},
+    {"Havana", "Havana", "Cuba", 23.1136, -82.3666},
+    {"Santo Domingo", "Distrito Nacional", "Dominican Republic", 18.4861,
+     -69.9312},
+    {"San Juan", "Puerto Rico", "United States", 18.4655, -66.1057},
+    {"Guatemala City", "Guatemala", "Guatemala", 14.6349, -90.5069},
+    {"Panama City", "Panama", "Panama", 8.9824, -79.5199},
+    {"San Jose", "San Jose", "Costa Rica", 9.9281, -84.0907},
+    // South America
+    {"Sao Paulo", "Sao Paulo", "Brazil", -23.5505, -46.6333},
+    {"Rio de Janeiro", "Rio de Janeiro", "Brazil", -22.9068, -43.1729},
+    {"Brasilia", "Federal District", "Brazil", -15.7939, -47.8828},
+    {"Belo Horizonte", "Minas Gerais", "Brazil", -19.9167, -43.9345},
+    {"Porto Alegre", "Rio Grande do Sul", "Brazil", -30.0346, -51.2177},
+    {"Salvador", "Bahia", "Brazil", -12.9777, -38.5016},
+    {"Recife", "Pernambuco", "Brazil", -8.0476, -34.8770},
+    {"Fortaleza", "Ceara", "Brazil", -3.7319, -38.5267},
+    {"Manaus", "Amazonas", "Brazil", -3.1190, -60.0217},
+    {"Buenos Aires", "Buenos Aires", "Argentina", -34.6037, -58.3816},
+    {"Cordoba", "Cordoba", "Argentina", -31.4201, -64.1888},
+    {"Rosario", "Santa Fe", "Argentina", -32.9442, -60.6505},
+    {"Santiago", "Santiago Metropolitan", "Chile", -33.4489, -70.6693},
+    {"Valparaiso", "Valparaiso", "Chile", -33.0472, -71.6127},
+    {"Lima", "Lima", "Peru", -12.0464, -77.0428},
+    {"Quito", "Pichincha", "Ecuador", -0.1807, -78.4678},
+    {"Guayaquil", "Guayas", "Ecuador", -2.1709, -79.9224},
+    {"Bogota", "Bogota", "Colombia", 4.7110, -74.0721},
+    {"Medellin", "Antioquia", "Colombia", 6.2442, -75.5812},
+    {"Cali", "Valle del Cauca", "Colombia", 3.4516, -76.5320},
+    {"Caracas", "Caracas", "Venezuela", 10.4806, -66.9036},
+    {"Montevideo", "Montevideo", "Uruguay", -34.9011, -56.1645},
+    {"Asuncion", "Asuncion", "Paraguay", -25.2637, -57.5759},
+    {"La Paz", "La Paz", "Bolivia", -16.4897, -68.1193},
+    {"Santa Cruz", "Santa Cruz", "Bolivia", -17.7833, -63.1821},
+    // Africa
+    {"Cairo", "Cairo", "Egypt", 30.0444, 31.2357},
+    {"Alexandria", "Alexandria", "Egypt", 31.2001, 29.9187},
+    {"Casablanca", "Casablanca-Settat", "Morocco", 33.5731, -7.5898},
+    {"Rabat", "Rabat-Sale-Kenitra", "Morocco", 34.0209, -6.8416},
+    {"Marrakesh", "Marrakesh-Safi", "Morocco", 31.6295, -7.9811},
+    {"Algiers", "Algiers", "Algeria", 36.7538, 3.0588},
+    {"Tunis", "Tunis", "Tunisia", 36.8065, 10.1815},
+    {"Tripoli", "Tripoli", "Libya", 32.8872, 13.1913},
+    {"Lagos", "Lagos", "Nigeria", 6.5244, 3.3792},
+    {"Abuja", "Federal Capital Territory", "Nigeria", 9.0765, 7.3986},
+    {"Accra", "Greater Accra", "Ghana", 5.6037, -0.1870},
+    {"Abidjan", "Abidjan", "Cote d'Ivoire", 5.3600, -4.0083},
+    {"Dakar", "Dakar", "Senegal", 14.7167, -17.4677},
+    {"Nairobi", "Nairobi", "Kenya", -1.2921, 36.8219},
+    {"Mombasa", "Mombasa", "Kenya", -4.0435, 39.6682},
+    {"Addis Ababa", "Addis Ababa", "Ethiopia", 8.9806, 38.7578},
+    {"Kampala", "Central", "Uganda", 0.3476, 32.5825},
+    {"Kigali", "Kigali", "Rwanda", -1.9441, 30.0619},
+    {"Dar es Salaam", "Dar es Salaam", "Tanzania", -6.7924, 39.2083},
+    {"Kinshasa", "Kinshasa", "Democratic Republic of the Congo", -4.4419,
+     15.2663},
+    {"Luanda", "Luanda", "Angola", -8.8390, 13.2894},
+    {"Johannesburg", "Gauteng", "South Africa", -26.2041, 28.0473},
+    {"Cape Town", "Western Cape", "South Africa", -33.9249, 18.4241},
+    {"Durban", "KwaZulu-Natal", "South Africa", -29.8587, 31.0218},
+    {"Pretoria", "Gauteng", "South Africa", -25.7479, 28.2293},
+    {"Harare", "Harare", "Zimbabwe", -17.8252, 31.0335},
+    {"Lusaka", "Lusaka", "Zambia", -15.3875, 28.3228},
+    {"Maputo", "Maputo", "Mozambique", -25.9692, 32.5732},
+    {"Antananarivo", "Analamanga", "Madagascar", -18.8792, 47.5079},
+    {"Khartoum", "Khartoum", "Sudan", 15.5007, 32.5599},
+    {"Port Louis", "Port Louis", "Mauritius", -20.1609, 57.5012},
+    // Oceania
+    {"Sydney", "New South Wales", "Australia", -33.8688, 151.2093},
+    {"Melbourne", "Victoria", "Australia", -37.8136, 144.9631},
+    {"Brisbane", "Queensland", "Australia", -27.4698, 153.0251},
+    {"Perth", "Western Australia", "Australia", -31.9505, 115.8605},
+    {"Adelaide", "South Australia", "Australia", -34.9285, 138.6007},
+    {"Canberra", "Australian Capital Territory", "Australia", -35.2809,
+     149.1300},
+    {"Hobart", "Tasmania", "Australia", -42.8821, 147.3272},
+    {"Darwin", "Northern Territory", "Australia", -12.4634, 130.8456},
+    {"Gold Coast", "Queensland", "Australia", -28.0167, 153.4000},
+    {"Auckland", "Auckland", "New Zealand", -36.8485, 174.7633},
+    {"Wellington", "Wellington", "New Zealand", -41.2865, 174.7762},
+    {"Christchurch", "Canterbury", "New Zealand", -43.5321, 172.6362},
+    {"Suva", "Central", "Fiji", -18.1416, 178.4419},
+    {"Port Moresby", "National Capital District", "Papua New Guinea", -9.4438,
+     147.1803},
+};
+
+constexpr double kGpsMatchRadiusKm = 250.0;
+
+double DegreesToRadians(double degrees) {
+  return degrees * 3.14159265358979323846 / 180.0;
+}
+
+double HaversineKm(double latitude1, double longitude1, double latitude2,
+                   double longitude2) {
+  const double deltaLatitude = DegreesToRadians(latitude2 - latitude1);
+  const double deltaLongitude = DegreesToRadians(longitude2 - longitude1);
+  const double a =
+      std::sin(deltaLatitude / 2.0) * std::sin(deltaLatitude / 2.0) +
+      std::cos(DegreesToRadians(latitude1)) *
+          std::cos(DegreesToRadians(latitude2)) *
+          std::sin(deltaLongitude / 2.0) * std::sin(deltaLongitude / 2.0);
+  const double c = 2.0 * std::atan2(std::sqrt(a),
+                                    std::sqrt(std::max(0.0, 1.0 - a)));
+  return 6371.0 * c;
+}
+
+void ReverseGeocodeGps(MetadataInfo& out) {
+  if (!out.has_gps ||
+      !ValidGpsCoordinate(out.gps_latitude, out.gps_longitude)) {
+    return;
+  }
+  const GpsPlace* bestPlace = nullptr;
+  double bestDistance = 1e18;
+  for (const GpsPlace& place : kGpsPlaces) {
+    const double distance =
+        HaversineKm(out.gps_latitude, out.gps_longitude, place.latitude,
+                    place.longitude);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestPlace = &place;
+    }
+  }
+  if (bestPlace != nullptr && bestDistance <= kGpsMatchRadiusKm) {
+    out.gps_city = bestPlace->city;
+    out.gps_region = bestPlace->region;
+    out.gps_country = bestPlace->country;
+  }
+}
+
 }  // namespace
 
 bool ReadMetadata(const FsPath& source, MetadataInfo& out) {
@@ -2817,8 +5365,20 @@ bool ReadMetadata(const FsPath& source, MetadataInfo& out) {
       ReadImageMetadata(source, out);
 #endif
       ReadImageExifMetadata(source, extension, out);
+      ReadImageTextMetadata(source, extension, out);
+      if (out.subject.empty() && !out.description.empty()) {
+        out.subject = out.description;
+      } else if (out.description.empty() && !out.subject.empty()) {
+        out.description = out.subject;
+      }
     } else if (extension == ".mp3") {
       ReadId3Metadata(source, out);
+      ReadMp3DurationMetadata(source, out);
+    } else if (extension == ".flac") {
+      ReadFlacMetadata(source, out);
+    } else if (extension == ".ogg" || extension == ".oga" ||
+               extension == ".opus") {
+      ReadOggMetadata(source, out);
     } else if (extension == ".mp4" || extension == ".m4v" ||
                extension == ".mov" || extension == ".m4a") {
       ReadMp4Metadata(source, out);
@@ -2829,6 +5389,9 @@ bool ReadMetadata(const FsPath& source, MetadataInfo& out) {
       ReadFontMetadata(source, out);
     }
     FillFileTimes(source, out);
+    if (out.has_gps) {
+      ReverseGeocodeGps(out);
+    }
     return true;
   } catch (...) {
     out = MetadataInfo{};

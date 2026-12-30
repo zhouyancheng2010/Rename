@@ -1,5 +1,21 @@
 name: __RH_PROJECT_NAME__
 
+# RenameHub Docker/Web bundle for Synology Container Manager and docker compose v2.
+#
+# Hardening applied here (see packaging/docker/HARDENING-NOTES.md):
+#   * api: non-root (uid 10001), read-only root filesystem, all capabilities
+#     dropped, no-new-privileges, /tmp tmpfs, backups on a named volume;
+#   * api: health check, restart policy, log rotation and resource limits;
+#   * db: health check, restart policy, log rotation, resource limits and
+#     no-new-privileges; PostgreSQL still needs its own entrypoint privileges;
+#   * self-registration is explicitly OFF by default (RH_ALLOW_SELF_REGISTRATION);
+#   * API port bind address is explicit (0.0.0.0 in the bundle; use 127.0.0.1
+#     for a local-only smoke test).
+#
+# The generated passwords are injected by scripts/build-docker-bundle.ps1.
+# A rendered docker-compose.yml contains secrets and must not be committed or
+# uploaded to evidence.
+
 services:
   db:
     image: renamehub-postgres:16-alpine
@@ -13,7 +29,18 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 15s
     restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - renamehub_pgdata:/var/lib/postgresql/data
 
@@ -23,16 +50,46 @@ services:
       RH_HTTP_ADDR: 0.0.0.0:8080
       RH_DATABASE_URL: "postgres://renamehub:__RH_DB_PASSWORD__@db:5432/renamehub?sslmode=disable"
       RH_WEB_ROOT: /app/web
+      RH_BACKUP_DIR: /app/backups
       RH_BOOTSTRAP_ADMIN_NAME: "admin"
       RH_BOOTSTRAP_ADMIN_DISPLAY: "Administrator"
       RH_BOOTSTRAP_ADMIN_PASSWORD: "__RH_BOOTSTRAP_ADMIN_PASSWORD__"
       RH_SESSION_TTL_HOURS: "168"
+      # Explicit security defaults: self-registration OFF, login lockout on.
+      RH_ALLOW_SELF_REGISTRATION: "__RH_ALLOW_SELF_REGISTRATION__"
+      RH_LOGIN_MAX_FAILURES: "5"
+      RH_LOGIN_LOCK_MINUTES: "15"
+      RH_AGENT_REGISTRATION_TTL_HOURS: "24"
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "__RH_API_PORT__:8080"
+      - "__RH_API_BIND__:__RH_API_PORT__:8080"
     restart: unless-stopped
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "/app/rh-server", "-healthcheck", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 10s
+      timeout: 3s
+      start_period: 40s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - renamehub_backups:/app/backups
 
 volumes:
   renamehub_pgdata:
+  renamehub_backups:

@@ -74,6 +74,12 @@ const CODE_TEXT: Record<string, string> = {
   parent_missing: "父目录不存在",
   scan_failed: "扫描目录失败",
   picker_failed: "无法打开系统选择框",
+  regex_timeout: "正则表达式执行超时，请简化规则或缩短文件名",
+  regex_too_complex: "正则表达式过于复杂，请简化后重试",
+  regex_input_too_long: "文件名过长，无法执行正则匹配",
+  path_too_long: "路径超过系统长度限制",
+  reparse_point_unsupported: "不支持重解析点（符号链接/联接）目标",
+  case_only_rename: "仅修改大小写",
 };
 
 export function describeCode(code: string, fallback?: string): string {

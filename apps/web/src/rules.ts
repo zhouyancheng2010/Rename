@@ -105,7 +105,7 @@ export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
       {
         value: "case",
         label: "英文大小写",
-        hint: "把英文统一成小写、大写、标题式或首字母大写。",
+        hint: "把英文及常见扩展拉丁字母（如 é/É、ü/Ü、ñ/Ñ、ß）统一成小写、大写、标题式或首字母大写。",
         example: "report.PDF → Report.pdf",
       },
     ],

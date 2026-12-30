@@ -19,15 +19,31 @@ const { pathToFileURL } = require("node:url");
 const APP_NAME = "RenameHub";
 const APP_ID = "com.renamehub.desktop";
 const DEFAULT_HUB_PORT = 18420;
+const DEFAULT_HUB_HOST = "127.0.0.1";
+const LAN_CONFIG_FILE = "lan-access.json";
+const LAN_STATE_FILE = "lan-access-state.json";
+const LAN_ENV_TRUTHY = new Set(["1", "true", "on", "yes"]);
+const LAN_ENV_FALSY = new Set(["0", "false", "off", "no"]);
 const isE2E = process.env.RENAMEHUB_E2E === "1";
 const explicitUrl = (process.env.RENAMEHUB_URL || "").trim().replace(/\/+$/, "");
 const hubPort = parsePort(process.env.RENAMEHUB_HUB_PORT, DEFAULT_HUB_PORT);
-const hubUrl = explicitUrl || `http://127.0.0.1:${hubPort}`;
+let hubUrl = explicitUrl || `http://${DEFAULT_HUB_HOST}:${hubPort}`;
 
 let mainWindow = null;
 let tray = null;
 let ownedHub = null;
 let isQuitting = false;
+let lastHubSpawnError = null;
+let lanAccessState = {
+  requested: false,
+  confirmed: false,
+  source: "default",
+  bindAddress: "",
+  effectiveHost: DEFAULT_HUB_HOST,
+  fallback: false,
+  reason: "default-loopback",
+  attached: false,
+};
 
 app.setName(APP_NAME);
 app.setAppUserModelId(APP_ID);
@@ -41,6 +57,173 @@ function parsePort(value, fallback) {
     return parsed;
   }
   return fallback;
+}
+
+function normalizeHost(value) {
+  return String(value || "").trim();
+}
+
+function isLoopbackHost(host) {
+  const value = normalizeHost(host).toLowerCase();
+  if (value === "localhost" || value === "::1") {
+    return true;
+  }
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
+}
+
+function isValidLanBindAddress(host) {
+  const value = normalizeHost(host);
+  if (!value || isLoopbackHost(value)) {
+    return false;
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+    return false;
+  }
+  return value.split(".").every((part) => {
+    const parsed = Number.parseInt(part, 10);
+    return Number.isInteger(parsed) && parsed >= 0 && parsed <= 255;
+  });
+}
+
+// LAN access is an explicit, default-off opt-in. The desktop app only passes a
+// non-loopback --host to the Local Hub when the per-user config (or the
+// RENAMEHUB_LAN_* environment pair) explicitly enables and confirms it. The
+// Hub itself currently accepts loopback hosts only; see packaging/windows/LAN-ACCESS.md.
+function resolveLanAccess() {
+  const configPath = path.join(app.getPath("userData"), LAN_CONFIG_FILE);
+  const envAccess = String(process.env.RENAMEHUB_LAN_ACCESS || "").trim().toLowerCase();
+  const envConfirm = String(process.env.RENAMEHUB_LAN_CONFIRM || "").trim().toLowerCase();
+  const envBind = normalizeHost(process.env.RENAMEHUB_LAN_BIND);
+  let configPresent = false;
+  let configData = null;
+  let configError = "";
+  if (fs.existsSync(configPath)) {
+    configPresent = true;
+    try {
+      configData = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    } catch (error) {
+      configError = error.message;
+    }
+  }
+  let requested = false;
+  let confirmed = false;
+  let bindAddress = "";
+  let requireAuthentication = false;
+  let source = "default";
+  if (LAN_ENV_FALSY.has(envAccess)) {
+    source = "env-disabled";
+  } else if (LAN_ENV_TRUTHY.has(envAccess)) {
+    requested = true;
+    confirmed = LAN_ENV_TRUTHY.has(envConfirm);
+    bindAddress = envBind;
+    requireAuthentication = true;
+    source = "env";
+  } else if (configPresent && configData && typeof configData === "object") {
+    requested = configData.enabled === true;
+    confirmed = configData.confirmed === true;
+    bindAddress = normalizeHost(configData.bindAddress);
+    requireAuthentication = configData.requireAuthentication === true;
+    source = "config";
+    if (configData.requireAuthentication !== true) {
+      configError = configError || "config requireAuthentication must be true";
+      confirmed = false;
+    }
+  } else if (configPresent && configError) {
+    source = "config-invalid";
+  }
+  const resolved = {
+    requested,
+    confirmed,
+    bindAddress,
+    requireAuthentication,
+    source,
+    configPath,
+    configPresent,
+    configError,
+    host: DEFAULT_HUB_HOST,
+    connectHost: DEFAULT_HUB_HOST,
+    reason: "default-loopback",
+  };
+  if (!requested) {
+    return resolved;
+  }
+  if (!confirmed) {
+    resolved.reason = "unconfirmed";
+    return resolved;
+  }
+  if (!isValidLanBindAddress(bindAddress)) {
+    resolved.reason = "invalid-bind-address";
+    return resolved;
+  }
+  resolved.host = bindAddress;
+  // Binding 0.0.0.0 still accepts loopback connections; a specific LAN address
+  // requires the desktop app to connect through that address.
+  resolved.connectHost = bindAddress === "0.0.0.0" ? DEFAULT_HUB_HOST : bindAddress;
+  resolved.reason = "enabled";
+  return resolved;
+}
+
+function writeLanAccessState() {
+  try {
+    const statePath = path.join(app.getPath("userData"), LAN_STATE_FILE);
+    const payload = { ...lanAccessState, updatedAt: new Date().toISOString() };
+    fs.writeFileSync(statePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  } catch (error) {
+    log(`could not write LAN access state: ${error.message}`);
+  }
+}
+
+function applyLanAccess(resolved, attached) {
+  lanAccessState = {
+    requested: resolved.requested,
+    confirmed: resolved.confirmed,
+    source: resolved.source,
+    bindAddress: resolved.bindAddress,
+    effectiveHost: attached ? DEFAULT_HUB_HOST : resolved.host,
+    fallback: false,
+    reason: attached ? "attached-existing-hub" : resolved.reason,
+    attached: Boolean(attached),
+    configPath: resolved.configPath,
+    configPresent: resolved.configPresent,
+    configError: resolved.configError || "",
+  };
+  if (attached) {
+    if (resolved.requested) {
+      log(
+        "LAN access requested, but an existing Local Hub was attached; the desktop app does not control its bind address",
+      );
+    } else {
+      log("LAN access: disabled (loopback only)");
+    }
+  } else if (!resolved.requested) {
+    log("LAN access: disabled (loopback only)");
+  } else if (resolved.reason !== "enabled") {
+    log(
+      `LAN access requested via ${resolved.source} but refused (${resolved.reason}); staying on ${DEFAULT_HUB_HOST}`,
+    );
+  } else {
+    log(
+      `LAN access ENABLED via ${resolved.source}: requesting bind ${resolved.host}. WARNING: Local Hub has no HTTPS and its session token is embedded in the page HTML; use only on a trusted network behind a firewall/TLS proxy.`,
+    );
+  }
+  writeLanAccessState();
+  refreshTrayMenu();
+}
+
+function getLanStatusLabel() {
+  if (lanAccessState.attached) {
+    return "局域网访问：由已运行的 Hub 决定";
+  }
+  if (lanAccessState.fallback) {
+    return `局域网访问：已请求但回退到 ${DEFAULT_HUB_HOST}`;
+  }
+  if (lanAccessState.requested && lanAccessState.effectiveHost !== DEFAULT_HUB_HOST) {
+    return `局域网访问：已开启（绑定 ${lanAccessState.effectiveHost}）`;
+  }
+  if (lanAccessState.requested) {
+    return "局域网访问：请求被拒绝（保持 127.0.0.1）";
+  }
+  return "局域网访问：已关闭（默认，仅 127.0.0.1）";
 }
 
 function delay(milliseconds) {
@@ -277,13 +460,107 @@ async function openWithSelection(paths) {
   log(`workbench loaded after Explorer selection: ${paths.length} path(s)`);
 }
 
+function launchHubProcess(host, launchInfo) {
+  const logDir = getLogDir();
+  const stdoutPath = path.join(logDir, "local-hub.stdout.log");
+  const stderrPath = path.join(logDir, "local-hub.stderr.log");
+  let stderrOffset = 0;
+  try {
+    stderrOffset = fs.statSync(stderrPath).size;
+  } catch {
+    stderrOffset = 0;
+  }
+  const stdout = fs.openSync(stdoutPath, "a");
+  const stderr = fs.openSync(stderrPath, "a");
+  let child;
+  try {
+    child = spawn(
+      launchInfo.exe,
+      [
+        "--host",
+        host,
+        "--port",
+        String(hubPort),
+        "--web-root",
+        launchInfo.webRoot,
+        "--data-dir",
+        launchInfo.dataDir,
+      ],
+      {
+        cwd: launchInfo.cwd,
+        windowsHide: true,
+        stdio: ["ignore", stdout, stderr],
+      },
+    );
+  } finally {
+    fs.closeSync(stdout);
+    fs.closeSync(stderr);
+  }
+  ownedHub = child;
+  lastHubSpawnError = null;
+  child.once("error", (error) => {
+    lastHubSpawnError = error;
+    log(`Local Hub spawn error: ${error.message}`);
+  });
+  child.once("exit", (code, signal) => {
+    log(`Local Hub exited code=${code} signal=${signal}`);
+    if (ownedHub === child) {
+      ownedHub = null;
+    }
+  });
+  log(`starting Local Hub pid=${child.pid} host=${host} port=${hubPort} data=${launchInfo.dataDir}`);
+  return { child, stderrPath, stderrOffset };
+}
+
+function readLogFrom(filePath, offset, maxChars = 800) {
+  try {
+    const buffer = fs.readFileSync(filePath);
+    const start = Math.max(0, Math.min(offset, buffer.length));
+    return buffer.subarray(start).toString("utf8").trim().slice(-maxChars);
+  } catch {
+    return "";
+  }
+}
+
+async function waitForHubReady(launch, timeoutMs = 25000) {
+  const { child, stderrPath, stderrOffset } = launch;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await checkHealth(hubUrl)) {
+      return;
+    }
+    if (lastHubSpawnError) {
+      throw lastHubSpawnError;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      const tail = readLogFrom(stderrPath, stderrOffset);
+      throw new Error(
+        `本机 Hub 启动失败，退出码 ${child.exitCode ?? "未知"}${tail ? `：${tail}` : ""}`,
+      );
+    }
+    await delay(350);
+  }
+  throw new Error("本机 Hub 启动超时，请查看日志目录。");
+}
+
 async function ensureHub() {
+  const resolved = resolveLanAccess();
+  if (explicitUrl) {
+    if (await checkHealth(hubUrl)) {
+      applyLanAccess(resolved, true);
+      log(`attached to existing Local Hub at ${hubUrl}`);
+      return;
+    }
+    throw new Error(`无法连接已配置的 RenameHub 服务：${hubUrl}`);
+  }
+
+  // Loopback stays the default. Binding 0.0.0.0 still accepts loopback
+  // connections; a specific LAN address requires connecting through it.
+  hubUrl = `http://${resolved.connectHost}:${hubPort}`;
   if (await checkHealth(hubUrl)) {
+    applyLanAccess(resolved, true);
     log(`attached to existing Local Hub at ${hubUrl}`);
     return;
-  }
-  if (explicitUrl) {
-    throw new Error(`无法连接已配置的 RenameHub 服务：${hubUrl}`);
   }
 
   const launchInfo = getHubLaunchInfo();
@@ -302,66 +579,38 @@ async function ensureHub() {
   }
 
   fs.mkdirSync(launchInfo.dataDir, { recursive: true });
-  const logDir = getLogDir();
-  const stdout = fs.openSync(path.join(logDir, "local-hub.stdout.log"), "a");
-  const stderr = fs.openSync(path.join(logDir, "local-hub.stderr.log"), "a");
-  let spawnError = null;
-  let child;
+  applyLanAccess(resolved, false);
+  let launch = launchHubProcess(resolved.host, launchInfo);
   try {
-    child = spawn(
-      launchInfo.exe,
-      [
-        "--host",
-        "127.0.0.1",
-        "--port",
-        String(hubPort),
-        "--web-root",
-        launchInfo.webRoot,
-        "--data-dir",
-        launchInfo.dataDir,
-      ],
-      {
-        cwd: launchInfo.cwd,
-        windowsHide: true,
-        stdio: ["ignore", stdout, stderr],
-      },
-    );
-  } finally {
-    fs.closeSync(stdout);
-    fs.closeSync(stderr);
-  }
-
-  ownedHub = child;
-  child.once("error", (error) => {
-    spawnError = error;
-    log(`Local Hub spawn error: ${error.message}`);
-  });
-  child.once("exit", (code, signal) => {
-    log(`Local Hub exited code=${code} signal=${signal}`);
-    if (ownedHub === child) {
-      ownedHub = null;
-    }
-  });
-  log(`starting Local Hub pid=${child.pid} port=${hubPort} data=${launchInfo.dataDir}`);
-
-  try {
-    const deadline = Date.now() + 25000;
-    while (Date.now() < deadline) {
-      if (await checkHealth(hubUrl)) {
-        return;
-      }
-      if (spawnError) {
-        throw spawnError;
-      }
-      if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`本机 Hub 启动失败，退出码 ${child.exitCode ?? "未知"}。`);
-      }
-      await delay(350);
-    }
-    throw new Error("本机 Hub 启动超时，请查看日志目录。");
+    await waitForHubReady(launch);
+    return;
   } catch (error) {
     stopOwnedHub();
-    throw error;
+    if (resolved.reason !== "enabled" || resolved.host === DEFAULT_HUB_HOST) {
+      throw error;
+    }
+    // The current Hub build only accepts loopback hosts. Do not leave the user
+    // without a workbench: fall back to loopback, record the fallback and warn.
+    log(
+      `LAN bind on ${resolved.host} failed: ${error.message}; falling back to ${DEFAULT_HUB_HOST}`,
+    );
+    lanAccessState = {
+      ...lanAccessState,
+      effectiveHost: DEFAULT_HUB_HOST,
+      fallback: true,
+      fallbackReason: error.message,
+    };
+    writeLanAccessState();
+    refreshTrayMenu();
+    hubUrl = `http://${DEFAULT_HUB_HOST}:${hubPort}`;
+    launch = launchHubProcess(DEFAULT_HUB_HOST, launchInfo);
+    try {
+      await waitForHubReady(launch);
+    } catch (fallbackError) {
+      stopOwnedHub();
+      throw fallbackError;
+    }
+    log(`Local Hub started on ${DEFAULT_HUB_HOST}:${hubPort} after LAN fallback`);
   }
 }
 
@@ -394,6 +643,60 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+function buildTrayMenu() {
+  return Menu.buildFromTemplate([
+    {
+      label: "打开重命名工作台",
+      click: showMainWindow,
+    },
+    {
+      label: "重新加载工作台",
+      click: () => {
+        showMainWindow();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.reload();
+        }
+      },
+    },
+    { type: "separator" },
+    {
+      label: getLanStatusLabel(),
+      enabled: false,
+    },
+    {
+      label: "打开本机数据目录",
+      click: () => {
+        void shell.openPath(getDataDir());
+      },
+    },
+    {
+      label: "打开日志目录",
+      click: () => {
+        void shell.openPath(getLogDir());
+      },
+    },
+    { type: "separator" },
+    {
+      label: "退出 RenameHub",
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+}
+
+function refreshTrayMenu() {
+  if (!tray) {
+    return;
+  }
+  try {
+    tray.setContextMenu(buildTrayMenu());
+  } catch (error) {
+    log(`failed to refresh tray menu: ${error.message}`);
+  }
+}
+
 function createTray() {
   const trayIconPath = getIconPath("ico");
   if (!fs.existsSync(trayIconPath)) {
@@ -402,44 +705,7 @@ function createTray() {
   }
   tray = new Tray(nativeImage.createFromPath(trayIconPath));
   tray.setToolTip(APP_NAME);
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: "打开重命名工作台",
-        click: showMainWindow,
-      },
-      {
-        label: "重新加载工作台",
-        click: () => {
-          showMainWindow();
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.reload();
-          }
-        },
-      },
-      { type: "separator" },
-      {
-        label: "打开本机数据目录",
-        click: () => {
-          void shell.openPath(getDataDir());
-        },
-      },
-      {
-        label: "打开日志目录",
-        click: () => {
-          void shell.openPath(getLogDir());
-        },
-      },
-      { type: "separator" },
-      {
-        label: "退出 RenameHub",
-        click: () => {
-          isQuitting = true;
-          app.quit();
-        },
-      },
-    ]),
-  );
+  tray.setContextMenu(buildTrayMenu());
   tray.on("click", showMainWindow);
   tray.on("double-click", showMainWindow);
 }

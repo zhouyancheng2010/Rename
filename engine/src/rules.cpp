@@ -4,12 +4,20 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <deque>
+#include <functional>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +49,20 @@ constexpr std::size_t kMaxDelimiterLength = 32;
 constexpr std::size_t kMaxRegexFilterPatterns = 64;
 constexpr std::size_t kMaxRegexFilterLength = 1024;
 constexpr int kMaxSplitFieldIndex = 999;
+
+// RULE-003 regex safety limits.
+constexpr std::size_t kMaxRegexPatternLength = 1024;
+constexpr std::size_t kMaxRegexInputLength = 4096;
+constexpr int kMaxRegexNesting = 8;
+constexpr int kMaxRegexGroups = 32;
+constexpr int kMaxRegexQuantifiers = 64;
+constexpr int kMaxRegexAlternations = 32;
+constexpr int kMaxRegexBackreferences = 8;
+constexpr long long kMaxRegexRepeat = 1000;
+constexpr int kDefaultRegexTimeoutMs = 250;
+constexpr int kMaxRegexTimeoutMs = 10000;
+
+std::atomic<int> g_regex_timeout_ms{kDefaultRegexTimeoutMs};
 
 std::atomic<std::uint64_t> g_rule_set_generation{0};
 
@@ -128,13 +150,948 @@ std::string ConvertPinyin(const std::string& input, const std::string& mode) {
   return output;
 }
 
-bool ValidateRegex(const std::string& pattern, std::string& message) {
+// ---------------------------------------------------------------------------
+// RULE-003: regex complexity analysis
+//
+// std::regex (ECMAScript) has no cancellation hook, so the primary defence
+// against catastrophic backtracking is a static analysis that rejects the
+// common exponential shapes before compilation. A wall-clock budget on a
+// dedicated worker is the second line of defence.
+// ---------------------------------------------------------------------------
+
+constexpr long long kRegexLenInf = 1000000;
+
+struct RegexBranchInfo {
+  std::string literal_prefix;
+  bool fully_literal = true;
+  std::string first_kind;
+  long long min_len = 0;
+  long long max_len = 0;
+  bool contains_ambiguous_alt = false;
+  bool contains_alt = false;
+  bool has_quantifier = false;
+};
+
+struct RegexSeqInfo {
+  std::string literal_prefix;
+  bool fully_literal = true;
+  std::string first_kind;
+  long long min_len = 0;
+  long long max_len = 0;
+  bool has_quantifier = false;
+  bool contains_alt = false;
+  bool contains_ambiguous_alt = false;
+  std::vector<RegexBranchInfo> branches;
+};
+
+RegexBranchInfo MakeBranch(const RegexSeqInfo& seq) {
+  RegexBranchInfo branch;
+  branch.literal_prefix = seq.literal_prefix;
+  branch.fully_literal = seq.fully_literal;
+  branch.first_kind = seq.first_kind;
+  branch.min_len = seq.min_len;
+  branch.max_len = seq.max_len;
+  branch.contains_ambiguous_alt = seq.contains_ambiguous_alt;
+  branch.contains_alt = seq.contains_alt;
+  branch.has_quantifier = seq.has_quantifier;
+  return branch;
+}
+
+bool IsAsciiDigitChar(char ch) { return ch >= '0' && ch <= '9'; }
+
+bool IsLiteralWordChar(const std::string& literal) {
+  if (literal.empty()) {
+    return false;
+  }
+  const unsigned char ch = static_cast<unsigned char>(literal[0]);
+  if (ch >= 0x80) {
+    return true;
+  }
+  return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+         (ch >= 'a' && ch <= 'z') || ch == '_';
+}
+
+bool IsLiteralDigitChar(const std::string& literal) {
+  return !literal.empty() && IsAsciiDigitChar(literal[0]);
+}
+
+bool IsLiteralSpaceChar(const std::string& literal) {
+  if (literal.empty()) {
+    return false;
+  }
+  const char ch = literal[0];
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' ||
+         ch == '\v';
+}
+
+// Conservative overlap test between a literal first character and a character
+// class kind: "D" = \d, "W" = \w, "S" = \s, "C" = custom [...], "N" = dot or
+// negated class (matches anything).
+bool LiteralOverlapsKind(const std::string& literal, const std::string& kind) {
+  if (kind == "N" || kind == "C") {
+    return true;
+  }
+  if (kind == "D") {
+    return IsLiteralDigitChar(literal);
+  }
+  if (kind == "W") {
+    return IsLiteralWordChar(literal);
+  }
+  if (kind == "S") {
+    return IsLiteralSpaceChar(literal);
+  }
+  return true;
+}
+
+bool FirstKindsOverlap(const std::string& left, const std::string& right) {
+  if (left.empty() || right.empty()) {
+    return true;
+  }
+  if (left == "G" || right == "G" || left == "B" || right == "B") {
+    return true;
+  }
+  if (left == "N" || right == "N" || left == "C" || right == "C") {
+    return true;
+  }
+  const bool leftLiteral = left.rfind("L:", 0) == 0;
+  const bool rightLiteral = right.rfind("L:", 0) == 0;
+  if (leftLiteral && rightLiteral) {
+    return left == right;
+  }
+  if (leftLiteral) {
+    return LiteralOverlapsKind(left.substr(2), right);
+  }
+  if (rightLiteral) {
+    return LiteralOverlapsKind(right.substr(2), left);
+  }
+  if (left == right) {
+    return true;
+  }
+  // \d overlaps \w (digits are word characters); \s is disjoint from both.
+  const bool leftWordish = left == "D" || left == "W";
+  const bool rightWordish = right == "D" || right == "W";
+  return leftWordish && rightWordish;
+}
+
+bool BranchesAmbiguous(const RegexBranchInfo& left,
+                       const RegexBranchInfo& right) {
+  if (left.min_len == 0 || right.min_len == 0) {
+    return true;
+  }
+  if (!left.literal_prefix.empty() && !right.literal_prefix.empty()) {
+    const std::size_t common = std::min(left.literal_prefix.size(),
+                                        right.literal_prefix.size());
+    std::size_t index = 0;
+    while (index < common &&
+           left.literal_prefix[index] == right.literal_prefix[index]) {
+      ++index;
+    }
+    if (index < common) {
+      // The branches diverge before either literal prefix ends.
+      return false;
+    }
+    // One literal prefix is a prefix of the other (or they are equal).
+    return true;
+  }
+  return FirstKindsOverlap(left.first_kind, right.first_kind);
+}
+
+bool AlternationIsAmbiguous(const std::vector<RegexBranchInfo>& branches) {
+  if (branches.size() <= 1) {
+    return false;
+  }
+  for (const RegexBranchInfo& branch : branches) {
+    if (branch.min_len == 0) {
+      return true;
+    }
+  }
+  for (std::size_t i = 0; i < branches.size(); ++i) {
+    for (std::size_t j = i + 1; j < branches.size(); ++j) {
+      if (BranchesAmbiguous(branches[i], branches[j])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+class RegexAnalyzer {
+ public:
+  explicit RegexAnalyzer(const std::string& pattern) : pattern_(pattern) {
+    capture_groups_.resize(1);
+  }
+
+  bool Analyze(std::string& reason) {
+    RegexSeqInfo root;
+    if (!ParseAlternation(root, 0)) {
+      reason = error_.empty() ? "regular expression is too complex" : error_;
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  const std::string& pattern_;
+  std::size_t pos_ = 0;
+  int capture_count_ = 0;
+  int quantifier_count_ = 0;
+  int alternation_count_ = 0;
+  int backreference_count_ = 0;
+  std::string error_;
+  std::vector<RegexSeqInfo> capture_groups_;
+
+  bool Fail(const std::string& reason) {
+    if (error_.empty()) {
+      error_ = reason;
+    }
+    return false;
+  }
+
+  bool TryParseBraceQuantifier(long long& minimum, long long& maximum,
+                               bool& unbounded, std::size_t& end) {
+    std::size_t index = pos_ + 1;
+    if (index >= pattern_.size() || !IsAsciiDigitChar(pattern_[index])) {
+      return false;
+    }
+    long long minValue = 0;
+    while (index < pattern_.size() && IsAsciiDigitChar(pattern_[index])) {
+      minValue = std::min(minValue * 10 + (pattern_[index] - '0'),
+                          static_cast<long long>(1000000000));
+      ++index;
+    }
+    if (index < pattern_.size() && pattern_[index] == '}') {
+      minimum = minValue;
+      maximum = minValue;
+      unbounded = false;
+      end = index + 1;
+      return true;
+    }
+    if (index >= pattern_.size() || pattern_[index] != ',') {
+      return false;
+    }
+    ++index;
+    if (index < pattern_.size() && pattern_[index] == '}') {
+      minimum = minValue;
+      maximum = 0;
+      unbounded = true;
+      end = index + 1;
+      return true;
+    }
+    if (index >= pattern_.size() || !IsAsciiDigitChar(pattern_[index])) {
+      return false;
+    }
+    long long maxValue = 0;
+    while (index < pattern_.size() && IsAsciiDigitChar(pattern_[index])) {
+      maxValue = std::min(maxValue * 10 + (pattern_[index] - '0'),
+                          static_cast<long long>(1000000000));
+      ++index;
+    }
+    if (index < pattern_.size() && pattern_[index] == '}') {
+      minimum = minValue;
+      maximum = maxValue;
+      unbounded = false;
+      end = index + 1;
+      return true;
+    }
+    return false;
+  }
+
+  bool ParseAlternation(RegexSeqInfo& out, int depth) {
+    out = RegexSeqInfo{};
+    std::vector<RegexSeqInfo> sequences;
+    for (;;) {
+      RegexSeqInfo sequence;
+      if (!ParseSequence(sequence, depth)) {
+        return false;
+      }
+      sequences.push_back(std::move(sequence));
+      if (pos_ < pattern_.size() && pattern_[pos_] == '|') {
+        ++pos_;
+        ++alternation_count_;
+        if (alternation_count_ > kMaxRegexAlternations) {
+          return Fail("regular expression has too many alternations (max 32)");
+        }
+        continue;
+      }
+      break;
+    }
+    if (sequences.size() == 1) {
+      out = std::move(sequences[0]);
+      out.branches.clear();
+      out.branches.push_back(MakeBranch(out));
+      return true;
+    }
+    out.branches.reserve(sequences.size());
+    out.min_len = kRegexLenInf;
+    out.max_len = 0;
+    out.fully_literal = false;
+    out.literal_prefix.clear();
+    out.first_kind = "G";
+    for (const RegexSeqInfo& sequence : sequences) {
+      out.branches.push_back(MakeBranch(sequence));
+      out.min_len = std::min(out.min_len, sequence.min_len);
+      out.max_len = std::max(out.max_len, sequence.max_len);
+      out.has_quantifier = out.has_quantifier || sequence.has_quantifier;
+      out.contains_ambiguous_alt =
+          out.contains_ambiguous_alt || sequence.contains_ambiguous_alt;
+      out.contains_alt = true;
+    }
+    if (AlternationIsAmbiguous(out.branches)) {
+      out.contains_ambiguous_alt = true;
+    }
+    return true;
+  }
+
+  bool ParseSequence(RegexSeqInfo& out, int depth) {
+    out = RegexSeqInfo{};
+    bool prefix_open = true;
+    bool first_set = false;
+    std::string previous_quantified_atom;
+    while (pos_ < pattern_.size()) {
+      const char ch = pattern_[pos_];
+      if (ch == ')' || ch == '|') {
+        break;
+      }
+      const std::size_t atom_start = pos_;
+      std::string atom_signature;
+      std::string atom_literal_prefix;
+      bool atom_fully_literal = false;
+      bool atom_has_quantifier = false;
+      bool atom_contains_ambiguous_alt = false;
+      bool atom_contains_alt = false;
+      std::string atom_first_kind;
+      bool atom_is_anchor = false;
+      bool atom_is_group = false;
+      bool atom_is_broad = false;
+      long long atom_min = 0;
+      long long atom_max = 0;
+
+      if (ch == '(') {
+        ++pos_;
+        ++depth;
+        if (depth > kMaxRegexNesting) {
+          return Fail("regular expression nesting is too deep (max 8 levels)");
+        }
+        bool capturing = true;
+        int capture_index = 0;
+        if (pos_ < pattern_.size() && pattern_[pos_] == '?') {
+          ++pos_;
+          if (pos_ < pattern_.size()) {
+            const char kind = pattern_[pos_];
+            if (kind == ':' || kind == '=' || kind == '!') {
+              capturing = false;
+              ++pos_;
+            } else if (kind == '<') {
+              capturing = false;
+              ++pos_;
+              if (pos_ < pattern_.size() &&
+                  (pattern_[pos_] == '=' || pattern_[pos_] == '!')) {
+                ++pos_;
+              }
+            } else {
+              capturing = false;
+            }
+          }
+        }
+        if (capturing) {
+          ++capture_count_;
+          if (capture_count_ > kMaxRegexGroups) {
+            return Fail("regular expression has too many groups (max 32)");
+          }
+          capture_index = capture_count_;
+          capture_groups_.resize(static_cast<std::size_t>(capture_count_) + 1);
+        }
+        RegexSeqInfo body;
+        if (!ParseAlternation(body, depth)) {
+          return false;
+        }
+        if (pos_ < pattern_.size() && pattern_[pos_] == ')') {
+          ++pos_;
+        }
+        --depth;
+        if (capturing) {
+          capture_groups_[static_cast<std::size_t>(capture_index)] = body;
+        }
+        atom_is_group = true;
+        atom_signature = pattern_.substr(atom_start, pos_ - atom_start);
+        atom_min = body.min_len;
+        atom_max = body.max_len;
+        atom_has_quantifier = body.has_quantifier;
+        atom_contains_ambiguous_alt = body.contains_ambiguous_alt;
+        atom_contains_alt = body.contains_alt;
+        if (body.branches.size() == 1 && !body.has_quantifier) {
+          atom_literal_prefix = body.literal_prefix;
+          atom_fully_literal = body.fully_literal;
+          atom_first_kind = body.first_kind;
+        } else {
+          atom_first_kind = "G";
+        }
+      } else if (ch == '[') {
+        ++pos_;
+        bool negated = false;
+        if (pos_ < pattern_.size() && pattern_[pos_] == '^') {
+          negated = true;
+          ++pos_;
+        }
+        while (pos_ < pattern_.size()) {
+          if (pattern_[pos_] == '\\' && pos_ + 1 < pattern_.size()) {
+            pos_ += 2;
+            continue;
+          }
+          if (pattern_[pos_] == ']') {
+            ++pos_;
+            break;
+          }
+          ++pos_;
+        }
+        atom_signature = pattern_.substr(atom_start, pos_ - atom_start);
+        if (negated) {
+          atom_first_kind = "N";
+        } else if (atom_signature == "[0-9]" ||
+                   atom_signature == "[\\d]") {
+          atom_first_kind = "D";
+        } else if (atom_signature == "[A-Za-z]" ||
+                   atom_signature == "[a-zA-Z]" ||
+                   atom_signature == "[A-Za-z0-9_]" ||
+                   atom_signature == "[a-zA-Z0-9_]") {
+          atom_first_kind = "W";
+        } else {
+          atom_first_kind = "C";
+        }
+        atom_is_broad = true;
+        atom_min = 1;
+        atom_max = 1;
+      } else if (ch == '\\') {
+        ++pos_;
+        if (pos_ >= pattern_.size()) {
+          atom_signature = "\\";
+          break;
+        }
+        const char escape = pattern_[pos_++];
+        atom_signature = pattern_.substr(atom_start, pos_ - atom_start);
+        atom_min = 1;
+        atom_max = 1;
+        if (escape == 'd') {
+          atom_first_kind = "D";
+          atom_is_broad = true;
+        } else if (escape == 'w') {
+          atom_first_kind = "W";
+          atom_is_broad = true;
+        } else if (escape == 's') {
+          atom_first_kind = "S";
+          atom_is_broad = true;
+        } else if (escape == 'D' || escape == 'W' || escape == 'S') {
+          atom_first_kind = "N";
+          atom_is_broad = true;
+        } else if (escape == 'b' || escape == 'B') {
+          atom_first_kind = "A";
+          atom_is_anchor = true;
+          atom_min = 0;
+          atom_max = 0;
+        } else if (escape >= '1' && escape <= '9') {
+          ++backreference_count_;
+          if (backreference_count_ > kMaxRegexBackreferences) {
+            return Fail("regular expression has too many backreferences (max 8)");
+          }
+          atom_first_kind = "B";
+          atom_is_broad = true;
+          const int index = escape - '0';
+          if (static_cast<std::size_t>(index) < capture_groups_.size()) {
+            const RegexSeqInfo& group =
+                capture_groups_[static_cast<std::size_t>(index)];
+            atom_min = group.min_len;
+            atom_max = group.max_len;
+            atom_has_quantifier = group.has_quantifier;
+          } else {
+            atom_min = 0;
+            atom_max = kRegexLenInf;
+            atom_has_quantifier = true;
+          }
+        } else {
+          std::string literal;
+          if ((escape == 'x' || escape == 'u') && pos_ < pattern_.size()) {
+            const std::size_t digits = escape == 'x' ? 2 : 4;
+            bool valid = pos_ + digits <= pattern_.size();
+            for (std::size_t i = 0; valid && i < digits; ++i) {
+              const char c = pattern_[pos_ + i];
+              const bool hex = (c >= '0' && c <= '9') ||
+                               (c >= 'a' && c <= 'f') ||
+                               (c >= 'A' && c <= 'F');
+              if (!hex) {
+                valid = false;
+              }
+            }
+            if (valid) {
+              pos_ += digits;
+              literal = pattern_.substr(atom_start, pos_ - atom_start);
+            } else {
+              literal = std::string(1, escape);
+            }
+          } else if (escape == 'c' && pos_ < pattern_.size()) {
+            ++pos_;
+            literal = pattern_.substr(atom_start, pos_ - atom_start);
+          } else if (escape == 'n') {
+            literal = "\n";
+          } else if (escape == 'r') {
+            literal = "\r";
+          } else if (escape == 't') {
+            literal = "\t";
+          } else if (escape == 'f') {
+            literal = "\f";
+          } else if (escape == 'v') {
+            literal = "\v";
+          } else if (escape == '0') {
+            literal = std::string(1, '\0');
+          } else {
+            literal = std::string(1, escape);
+          }
+          atom_literal_prefix = literal;
+          atom_fully_literal = true;
+          atom_first_kind = "L:" + literal;
+        }
+      } else if (ch == '.') {
+        ++pos_;
+        atom_signature = ".";
+        atom_first_kind = "N";
+        atom_is_broad = true;
+        atom_min = 1;
+        atom_max = 1;
+      } else if (ch == '^' || ch == '$') {
+        ++pos_;
+        atom_signature = std::string(1, ch);
+        atom_first_kind = "A";
+        atom_is_anchor = true;
+        atom_min = 0;
+        atom_max = 0;
+      } else {
+        std::size_t length = 1;
+        const unsigned char lead = static_cast<unsigned char>(pattern_[pos_]);
+        if ((lead & 0xE0) == 0xC0) {
+          length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+          length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+          length = 4;
+        }
+        if (pos_ + length > pattern_.size()) {
+          length = 1;
+        }
+        const std::string literal = pattern_.substr(pos_, length);
+        pos_ += length;
+        atom_signature = literal;
+        atom_literal_prefix = literal;
+        atom_fully_literal = true;
+        atom_first_kind = "L:" + literal;
+        atom_min = 1;
+        atom_max = 1;
+      }
+
+      bool quantified = false;
+      long long qmin = 1;
+      long long qmax = 1;
+      bool qunbounded = false;
+      if (pos_ < pattern_.size()) {
+        const char quantifier = pattern_[pos_];
+        if (quantifier == '*') {
+          quantified = true;
+          qmin = 0;
+          qmax = kRegexLenInf;
+          qunbounded = true;
+          ++pos_;
+        } else if (quantifier == '+') {
+          quantified = true;
+          qmin = 1;
+          qmax = kRegexLenInf;
+          qunbounded = true;
+          ++pos_;
+        } else if (quantifier == '?') {
+          quantified = true;
+          qmin = 0;
+          qmax = 1;
+          ++pos_;
+        } else if (quantifier == '{') {
+          long long boundMin = 0;
+          long long boundMax = 0;
+          bool boundUnbounded = false;
+          std::size_t end = pos_;
+          if (TryParseBraceQuantifier(boundMin, boundMax, boundUnbounded,
+                                      end)) {
+            quantified = true;
+            qmin = boundMin;
+            qmax = boundUnbounded ? kRegexLenInf : boundMax;
+            qunbounded = boundUnbounded;
+            pos_ = end;
+          }
+        }
+        if (quantified) {
+          if (pos_ < pattern_.size() && pattern_[pos_] == '?') {
+            ++pos_;  // lazy modifier
+          }
+          if (qmin > kMaxRegexRepeat ||
+              (!qunbounded && qmax > kMaxRegexRepeat)) {
+            return Fail(
+                "regular expression repetition count is too large (max 1000)");
+          }
+          ++quantifier_count_;
+          if (quantifier_count_ > kMaxRegexQuantifiers) {
+            return Fail(
+                "regular expression has too many quantifiers (max 64)");
+          }
+          const bool repeats = qunbounded || qmax > 1;
+          if (atom_is_group && repeats) {
+            if (atom_has_quantifier) {
+              return Fail(
+                  "regular expression has nested quantifiers that can cause "
+                  "catastrophic backtracking");
+            }
+            if (atom_contains_ambiguous_alt) {
+              return Fail(
+                  "regular expression repeats an ambiguous alternation that "
+                  "can cause catastrophic backtracking");
+            }
+            if (atom_min == 0) {
+              return Fail(
+                  "regular expression repeats a group that can match the "
+                  "empty string");
+            }
+          }
+          if (atom_first_kind == "B" && repeats) {
+            if (atom_min != atom_max || atom_has_quantifier) {
+              return Fail(
+                  "regular expression quantifies a variable-length "
+                  "backreference");
+            }
+          }
+          if (qunbounded && !previous_quantified_atom.empty() &&
+              previous_quantified_atom == atom_signature &&
+              (atom_is_group || atom_is_broad)) {
+            return Fail(
+                "regular expression has adjacent unbounded quantifiers on the "
+                "same atom");
+          }
+        }
+      }
+
+      long long item_min = atom_min;
+      long long item_max = atom_max;
+      if (quantified) {
+        item_min = std::min(kRegexLenInf, atom_min * qmin);
+        item_max = qunbounded
+                       ? (atom_max == 0 ? 0 : kRegexLenInf)
+                       : std::min(kRegexLenInf, atom_max * qmax);
+      }
+      out.min_len = std::min(kRegexLenInf, out.min_len + item_min);
+      out.max_len = std::min(kRegexLenInf, out.max_len + item_max);
+      out.has_quantifier =
+          out.has_quantifier || atom_has_quantifier || quantified;
+      out.contains_alt = out.contains_alt || atom_contains_alt;
+      out.contains_ambiguous_alt =
+          out.contains_ambiguous_alt || atom_contains_ambiguous_alt;
+      if (!first_set && !atom_is_anchor) {
+        out.first_kind = atom_first_kind;
+        first_set = true;
+      }
+      if (prefix_open) {
+        if (atom_is_anchor) {
+          // Anchors do not break a literal prefix (^abc / abc$).
+        } else if (atom_fully_literal && !quantified) {
+          out.literal_prefix += atom_literal_prefix;
+        } else {
+          prefix_open = false;
+          out.fully_literal = false;
+        }
+      }
+      if (!atom_is_anchor && !(atom_fully_literal && !quantified)) {
+        out.fully_literal = false;
+      }
+      if (quantified && qunbounded) {
+        previous_quantified_atom = atom_signature;
+      } else {
+        previous_quantified_atom.clear();
+      }
+    }
+    return true;
+  }
+};
+
+bool AnalyzeRegexComplexity(const std::string& pattern, std::string& reason) {
+  reason.clear();
+  if (pattern.size() > kMaxRegexPatternLength) {
+    reason = "regular expression is too long (max 1024 bytes)";
+    return false;
+  }
+  RegexAnalyzer analyzer(pattern);
+  return analyzer.Analyze(reason);
+}
+
+// ---------------------------------------------------------------------------
+// RULE-003: bounded regex execution
+//
+// A persistent worker thread runs regex jobs so the common case costs no
+// thread creation. If a job exceeds the wall-clock budget the caller returns
+// regex_timeout immediately; the stuck worker is abandoned (std::regex cannot
+// be cancelled) and a fresh worker is started for subsequent jobs.
+// ---------------------------------------------------------------------------
+
+struct RegexTask {
+  std::function<void()> work;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+  bool abandoned = false;
+};
+
+class RegexExecutor {
+ public:
+  static RegexExecutor& Instance() {
+    static RegexExecutor* instance = new RegexExecutor();
+    return *instance;
+  }
+
+  bool Run(const std::shared_ptr<RegexTask>& task, int timeout_ms) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queue_.push_back(task);
+      EnsureWorkerLocked();
+    }
+    cv_.notify_one();
+    std::unique_lock<std::mutex> lock(task->mutex);
+    if (task->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                          [&] { return task->done; })) {
+      return true;
+    }
+    if (task->done) {
+      return true;
+    }
+    task->abandoned = true;
+    lock.unlock();
+    {
+      std::lock_guard<std::mutex> manager(mutex_);
+      // The current worker is still stuck in the regex. Let it exit after it
+      // eventually finishes and make sure queued jobs get a fresh worker.
+      worker_running_ = false;
+      EnsureWorkerLocked();
+    }
+    cv_.notify_one();
+    return false;
+  }
+
+ private:
+  void EnsureWorkerLocked() {
+    if (!worker_running_ && !queue_.empty()) {
+      worker_running_ = true;
+      std::thread(&RegexExecutor::WorkerLoop, this).detach();
+    }
+  }
+
+  void WorkerLoop() {
+    for (;;) {
+      std::shared_ptr<RegexTask> task;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !queue_.empty(); });
+        task = queue_.front();
+        queue_.pop_front();
+      }
+      task->work();
+      bool abandoned = false;
+      {
+        std::lock_guard<std::mutex> lock(task->mutex);
+        task->done = true;
+        abandoned = task->abandoned;
+        task->cv.notify_all();
+      }
+      if (abandoned) {
+        return;
+      }
+      std::unique_lock<std::mutex> lock(mutex_);
+      if (queue_.empty()) {
+        worker_running_ = false;
+        return;
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<RegexTask>> queue_;
+  bool worker_running_ = false;
+};
+
+struct RegexRunResult {
+  bool failed = false;
+  bool matched = false;
+  std::size_t position = 0;
+  std::size_t length = 0;
+  std::string output;
+  std::string error;
+};
+
+enum class RegexExecStatus {
+  Ok,
+  CompileError,
+  Timeout,
+  TooComplex,
+  InputTooLong,
+};
+
+struct RegexExecOutcome {
+  RegexExecStatus status = RegexExecStatus::Ok;
+  bool matched = false;
+  std::size_t position = 0;
+  std::size_t length = 0;
+  std::string output;
+  std::string message;
+};
+
+const char* RegexFailureCode(RegexExecStatus status) {
+  switch (status) {
+    case RegexExecStatus::CompileError:
+      return "invalid_rule";
+    case RegexExecStatus::Timeout:
+      return "regex_timeout";
+    case RegexExecStatus::TooComplex:
+      return "regex_too_complex";
+    case RegexExecStatus::InputTooLong:
+      return "regex_input_too_long";
+    case RegexExecStatus::Ok:
+      break;
+  }
+  return "invalid_rule";
+}
+
+bool RunRegexJob(const std::shared_ptr<RegexTask>& task, int timeout_ms) {
+  return RegexExecutor::Instance().Run(task, timeout_ms);
+}
+
+RegexExecOutcome CheckRegexPreconditions(const std::string& pattern,
+                                         const std::string& input) {
+  RegexExecOutcome outcome;
+  std::string reason;
+  if (!AnalyzeRegexComplexity(pattern, reason)) {
+    outcome.status = RegexExecStatus::TooComplex;
+    outcome.message = "regex_too_complex: " + reason;
+    return outcome;
+  }
+  if (input.size() > kMaxRegexInputLength) {
+    outcome.status = RegexExecStatus::InputTooLong;
+    outcome.message = "regex_input_too_long: regex input is too long (max " +
+                      std::to_string(kMaxRegexInputLength) + " bytes)";
+    return outcome;
+  }
+  return outcome;
+}
+
+RegexExecOutcome ExecuteRegexSearch(const std::string& pattern,
+                                    const std::string& input,
+                                    bool continuous) {
+  RegexExecOutcome outcome = CheckRegexPreconditions(pattern, input);
+  if (outcome.status != RegexExecStatus::Ok) {
+    return outcome;
+  }
+  const int timeout_ms = g_regex_timeout_ms.load();
+  auto result = std::make_shared<RegexRunResult>();
+  auto task = std::make_shared<RegexTask>();
+  task->work = [pattern, input, continuous, result] {
+    try {
+      const std::regex expression(pattern, std::regex::ECMAScript);
+      std::smatch match;
+      const bool found =
+          continuous
+              ? std::regex_search(input, match, expression,
+                                  std::regex_constants::match_continuous)
+              : std::regex_search(input, match, expression);
+      if (found) {
+        result->matched = true;
+        result->position = static_cast<std::size_t>(match.position());
+        result->length = static_cast<std::size_t>(match.length());
+      }
+    } catch (const std::regex_error& error) {
+      result->failed = true;
+      result->error = error.what();
+    }
+  };
+  if (!RunRegexJob(task, timeout_ms)) {
+    outcome.status = RegexExecStatus::Timeout;
+    outcome.message = "regex_timeout: regular expression exceeded the " +
+                      std::to_string(timeout_ms) + " ms execution budget";
+    return outcome;
+  }
+  if (result->failed) {
+    outcome.status = RegexExecStatus::CompileError;
+    outcome.message = "invalid regular expression: " + result->error;
+    return outcome;
+  }
+  outcome.matched = result->matched;
+  outcome.position = result->position;
+  outcome.length = result->length;
+  return outcome;
+}
+
+RegexExecOutcome ExecuteRegexReplace(const std::string& pattern,
+                                     const std::string& input,
+                                     const std::string& replacement) {
+  RegexExecOutcome outcome = CheckRegexPreconditions(pattern, input);
+  if (outcome.status != RegexExecStatus::Ok) {
+    return outcome;
+  }
+  const int timeout_ms = g_regex_timeout_ms.load();
+  auto result = std::make_shared<RegexRunResult>();
+  auto task = std::make_shared<RegexTask>();
+  task->work = [pattern, input, replacement, result] {
+    try {
+      const std::regex expression(pattern, std::regex::ECMAScript);
+      result->output = std::regex_replace(input, expression, replacement);
+    } catch (const std::regex_error& error) {
+      result->failed = true;
+      result->error = error.what();
+    }
+  };
+  if (!RunRegexJob(task, timeout_ms)) {
+    outcome.status = RegexExecStatus::Timeout;
+    outcome.message = "regex_timeout: regular expression exceeded the " +
+                      std::to_string(timeout_ms) + " ms execution budget";
+    return outcome;
+  }
+  if (result->failed) {
+    outcome.status = RegexExecStatus::CompileError;
+    outcome.message = "invalid regular expression: " + result->error;
+    return outcome;
+  }
+  outcome.output = result->output;
+  return outcome;
+}
+
+bool ValidateRegex(const std::string& pattern, std::string& message,
+                   std::string* code = nullptr) {
+  if (code != nullptr) {
+    code->clear();
+  }
+  if (pattern.size() > kMaxRegexPatternLength) {
+    message = "regex_too_complex: regular expression is too long (max 1024 "
+              "bytes)";
+    if (code != nullptr) {
+      *code = "regex_too_complex";
+    }
+    return false;
+  }
+  std::string reason;
+  if (!AnalyzeRegexComplexity(pattern, reason)) {
+    message = "regex_too_complex: " + reason;
+    if (code != nullptr) {
+      *code = "regex_too_complex";
+    }
+    return false;
+  }
   try {
     const std::regex compiled(pattern, std::regex::ECMAScript);
     (void)compiled;
     return true;
   } catch (const std::regex_error& error) {
     message = std::string("invalid regular expression: ") + error.what();
+    if (code != nullptr) {
+      *code = "invalid_rule";
+    }
     return false;
   }
 }
@@ -258,19 +1215,261 @@ char UpperAscii(char value) {
   return value;
 }
 
-bool IsAsciiAlpha(char value) {
-  return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
-}
-
 bool IsAsciiDigit(char value) { return value >= '0' && value <= '9'; }
-
-bool IsAsciiAlnum(char value) {
-  return IsAsciiAlpha(value) || IsAsciiDigit(value);
-}
 
 std::string LowerAsciiString(const std::string& input) {
   std::string result = input;
   std::transform(result.begin(), result.end(), result.begin(), LowerAscii);
+  return result;
+}
+
+std::string EncodeUtf8CodePoint(std::uint32_t code) {
+  std::string output;
+  if (code <= 0x7F) {
+    output.push_back(static_cast<char>(code));
+  } else if (code <= 0x7FF) {
+    output.push_back(static_cast<char>(0xC0 | (code >> 6)));
+    output.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+  } else if (code <= 0xFFFF) {
+    output.push_back(static_cast<char>(0xE0 | (code >> 12)));
+    output.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+    output.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+  } else {
+    output.push_back(static_cast<char>(0xF0 | (code >> 18)));
+    output.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+    output.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+    output.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+  }
+  return output;
+}
+
+// Latin-1 simple case mapping used as a portable fallback and as a fast path.
+std::uint32_t Latin1Upper(std::uint32_t code) {
+  if (code >= 'a' && code <= 'z') {
+    return code - 'a' + 'A';
+  }
+  if (code >= 0xE0 && code <= 0xFE && code != 0xF7) {
+    return code - 0x20;
+  }
+  return code;
+}
+
+std::uint32_t Latin1Lower(std::uint32_t code) {
+  if (code >= 'A' && code <= 'Z') {
+    return code - 'A' + 'a';
+  }
+  if (code >= 0xC0 && code <= 0xDE && code != 0xD7) {
+    return code + 0x20;
+  }
+  return code;
+}
+
+std::wstring WideFromCodePoint(std::uint32_t code) {
+  std::wstring wide;
+  if (code <= 0xFFFF) {
+    wide.push_back(static_cast<wchar_t>(code));
+  } else {
+    const std::uint32_t value = code - 0x10000;
+    wide.push_back(static_cast<wchar_t>(0xD800 + (value >> 10)));
+    wide.push_back(static_cast<wchar_t>(0xDC00 + (value & 0x3FF)));
+  }
+  return wide;
+}
+
+std::string WideToUtf8Local(const std::wstring& value) {
+  if (value.empty()) {
+    return {};
+  }
+  const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                       value.data(),
+                                       static_cast<int>(value.size()), nullptr,
+                                       0, nullptr, nullptr);
+  if (size <= 0) {
+    return {};
+  }
+  std::string result(static_cast<std::size_t>(size), '\0');
+  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+                      static_cast<int>(value.size()), result.data(), size,
+                      nullptr, nullptr);
+  return result;
+}
+
+enum class CaseMapMode {
+  Lower,
+  Upper,
+  Title,
+};
+
+std::string MapCodePointCase(std::uint32_t code, CaseMapMode mode) {
+  if (code < 0x80) {
+    if (mode == CaseMapMode::Lower) {
+      return std::string(1, LowerAscii(static_cast<char>(code)));
+    }
+    if (code >= 'a' && code <= 'z') {
+      return std::string(1, UpperAscii(static_cast<char>(code)));
+    }
+    return std::string(1, static_cast<char>(code));
+  }
+  // German sharp s has no single uppercase form in the simple mapping; expand
+  // it like JavaScript/Python do so "straße" -> "STRASSE" and "ßeta" ->
+  // "Sseta" (title) / "SSeta" (capitalize).
+  if (code == 0x00DF) {
+    if (mode == CaseMapMode::Lower) {
+      return "\xC3\x9F";  // ß
+    }
+    if (mode == CaseMapMode::Title) {
+      return "Ss";
+    }
+    return "SS";
+  }
+#ifdef _WIN32
+  const std::wstring wide = WideFromCodePoint(code);
+  wchar_t buffer[16] = {};
+  DWORD flags = LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING;
+  if (mode == CaseMapMode::Upper) {
+    flags = LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING;
+  } else if (mode == CaseMapMode::Title) {
+    flags = LCMAP_TITLECASE | LCMAP_LINGUISTIC_CASING;
+  }
+  const int written = LCMapStringEx(LOCALE_NAME_INVARIANT, flags, wide.data(),
+                                    static_cast<int>(wide.size()), buffer,
+                                    static_cast<int>(std::size(buffer)),
+                                    nullptr, nullptr, 0);
+  if (written > 0) {
+    const std::string mapped = WideToUtf8Local(
+        std::wstring(buffer, static_cast<std::size_t>(written)));
+    if (!mapped.empty()) {
+      return mapped;
+    }
+  }
+#endif
+  // Portable fallback: Latin-1 simple mapping; other scripts stay unchanged.
+  if (mode == CaseMapMode::Lower) {
+    return EncodeUtf8CodePoint(Latin1Lower(code));
+  }
+  return EncodeUtf8CodePoint(Latin1Upper(code));
+}
+
+bool CodePointHasType(std::uint32_t code, WORD mask) {
+  if (code < 0x80) {
+    const bool letter = (code >= 'A' && code <= 'Z') ||
+                        (code >= 'a' && code <= 'z');
+    const bool digit = code >= '0' && code <= '9';
+    if ((mask & C1_ALPHA) != 0 && letter) {
+      return true;
+    }
+    if ((mask & C1_DIGIT) != 0 && digit) {
+      return true;
+    }
+    return false;
+  }
+#ifdef _WIN32
+  const std::wstring wide = WideFromCodePoint(code);
+  // cchSrc can be 2 for a surrogate pair, so the output buffer must hold two
+  // WORDs; passing a single WORD here would corrupt the stack for emoji.
+  WORD types[2] = {};
+  if (GetStringTypeW(CT_CTYPE1, wide.data(), static_cast<int>(wide.size()),
+                     types)) {
+    for (std::size_t index = 0; index < wide.size(); ++index) {
+      if ((types[index] & mask) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
+  // Portable fallback: treat Latin-1 letters and non-Latin scripts as letters.
+  if ((mask & C1_ALPHA) != 0) {
+    if (code >= 0xC0 && code <= 0xFF && code != 0xD7 && code != 0xF7) {
+      return true;
+    }
+    return code >= 0x100;
+  }
+  return false;
+}
+
+bool IsLetterCodePoint(std::uint32_t code) {
+  return CodePointHasType(code, C1_ALPHA);
+}
+
+bool IsDigitCodePoint(std::uint32_t code) {
+  return CodePointHasType(code, C1_DIGIT);
+}
+
+bool IsWordCodePoint(std::uint32_t code) {
+  return IsLetterCodePoint(code) || IsDigitCodePoint(code);
+}
+
+// Maps a whole UTF-8 string with LCMapStringEx. Whole-string mapping matters
+// for characters whose lowercase/uppercase form depends on context or is not
+// handled by the single-character API (e.g. U+1E9E -> U+00DF, U+0130 -> i).
+std::string MapStringCase(const std::string& input, CaseMapMode mode) {
+  if (input.empty()) {
+    return input;
+  }
+#ifdef _WIN32
+  const int wideSize = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, input.data(),
+      static_cast<int>(input.size()), nullptr, 0);
+  if (wideSize > 0) {
+    std::wstring wide(static_cast<std::size_t>(wideSize), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(),
+                        static_cast<int>(input.size()), wide.data(), wideSize);
+    const DWORD flags =
+        (mode == CaseMapMode::Upper ? LCMAP_UPPERCASE : LCMAP_LOWERCASE) |
+        LCMAP_LINGUISTIC_CASING;
+    const int needed = LCMapStringEx(LOCALE_NAME_INVARIANT, flags, wide.data(),
+                                     static_cast<int>(wide.size()), nullptr, 0,
+                                     nullptr, nullptr, 0);
+    if (needed > 0) {
+      std::wstring mapped(static_cast<std::size_t>(needed), L'\0');
+      const int written = LCMapStringEx(
+          LOCALE_NAME_INVARIANT, flags, wide.data(),
+          static_cast<int>(wide.size()), mapped.data(), needed, nullptr,
+          nullptr, 0);
+      if (written > 0) {
+        mapped.resize(static_cast<std::size_t>(written));
+        std::string result = WideToUtf8Local(mapped);
+        if (!result.empty()) {
+          if (mode == CaseMapMode::Upper) {
+            // Windows keeps U+00DF unchanged in simple uppercase mapping;
+            // expand it to "SS" like JavaScript/Python do.
+            const std::string sharpS = "\xC3\x9F";
+            std::string expanded;
+            expanded.reserve(result.size());
+            std::size_t position = 0;
+            while (position < result.size()) {
+              const std::size_t found = result.find(sharpS, position);
+              if (found == std::string::npos) {
+                expanded.append(result, position, std::string::npos);
+                break;
+              }
+              expanded.append(result, position, found - position);
+              expanded += "SS";
+              position = found + sharpS.size();
+            }
+            return expanded;
+          }
+          return result;
+        }
+      }
+    }
+  }
+#endif
+  // Portable fallback: map code point by code point.
+  std::vector<std::string> raw;
+  const std::vector<std::uint32_t> codes = DecodeUtf8Codes(input, raw);
+  std::string result;
+  result.reserve(input.size());
+  for (std::size_t index = 0; index < codes.size(); ++index) {
+    if (codes[index] < 0x80) {
+      const char value = static_cast<char>(codes[index]);
+      result.push_back(mode == CaseMapMode::Upper ? UpperAscii(value)
+                                                  : LowerAscii(value));
+    } else {
+      result += MapCodePointCase(codes[index], mode);
+    }
+  }
   return result;
 }
 
@@ -305,37 +1504,61 @@ std::string ReplaceText(const std::string& input, const std::string& search,
 }
 
 std::string ConvertCase(const std::string& input, const std::string& mode) {
-  if (mode == "lower") {
-    return LowerAsciiString(input);
+  std::vector<std::string> raw;
+  const std::vector<std::uint32_t> codes = DecodeUtf8Codes(input, raw);
+  if (mode == "lower" || mode == "upper") {
+    return MapStringCase(input, mode == "lower" ? CaseMapMode::Lower
+                                                : CaseMapMode::Upper);
   }
-  if (mode == "upper") {
-    std::string result = input;
-    std::transform(result.begin(), result.end(), result.begin(), UpperAscii);
-    return result;
+  std::vector<std::size_t> offsets(codes.size() + 1, 0);
+  for (std::size_t index = 0; index < codes.size(); ++index) {
+    offsets[index + 1] = offsets[index] + raw[index].size();
   }
   if (mode == "capitalize") {
-    std::string result = input;
-    for (char& value : result) {
-      if (IsAsciiAlpha(value)) {
-        value = UpperAscii(value);
-        break;
+    // Uppercase the first letter; a leading digit stops capitalisation (keeps
+    // the original ASCII behaviour), and the rest of the name is untouched.
+    std::string result;
+    result.reserve(input.size());
+    for (std::size_t index = 0; index < codes.size(); ++index) {
+      if (IsLetterCodePoint(codes[index])) {
+        result += MapCodePointCase(codes[index], CaseMapMode::Upper);
+        result.append(input, offsets[index + 1], std::string::npos);
+        return result;
       }
-      if (IsAsciiAlnum(value)) {
-        break;
+      if (IsDigitCodePoint(codes[index])) {
+        result.append(input, offsets[index], std::string::npos);
+        return result;
       }
+      result += raw[index];
     }
     return result;
   }
-  // title: uppercase the first alphanumeric of every word, lowercase the rest.
-  std::string result = input;
-  bool new_word = true;
-  for (char& value : result) {
-    if (IsAsciiAlnum(value)) {
-      value = new_word ? UpperAscii(value) : LowerAscii(value);
-      new_word = false;
-    } else {
-      new_word = true;
+  // title: titlecase the first letter of every word, lowercase the rest.
+  // Word boundaries follow Unicode letters/digits, so "élan" -> "Élan" and
+  // "中文 report" -> "中文 Report" while Chinese characters stay unchanged.
+  std::string result;
+  result.reserve(input.size());
+  std::size_t index = 0;
+  while (index < codes.size()) {
+    if (!IsWordCodePoint(codes[index])) {
+      result += raw[index];
+      ++index;
+      continue;
     }
+    std::size_t end = index + 1;
+    while (end < codes.size() && IsWordCodePoint(codes[end])) {
+      ++end;
+    }
+    const std::uint32_t first = codes[index];
+    result += IsLetterCodePoint(first)
+                  ? MapCodePointCase(first, CaseMapMode::Title)
+                  : MapCodePointCase(first, CaseMapMode::Lower);
+    if (end > index + 1) {
+      const std::string rest =
+          input.substr(offsets[index + 1], offsets[end] - offsets[index + 1]);
+      result += MapStringCase(rest, CaseMapMode::Lower);
+    }
+    index = end;
   }
   return result;
 }
@@ -468,6 +1691,14 @@ std::string ResolveMetaField(const MetadataInfo& info, const std::string& field,
   if (field == "title") return info.title;
   if (field == "author") return info.author;
   if (field == "subject") return info.subject;
+  if (field == "description") {
+    return info.description.empty() ? info.subject : info.description;
+  }
+  if (field == "keywords") return info.keywords;
+  if (field == "copyright") return info.copyright;
+  if (field == "gps_city") return info.gps_city;
+  if (field == "gps_region") return info.gps_region;
+  if (field == "gps_country") return info.gps_country;
   if (field == "make") return info.make;
   if (field == "model") return info.model;
   if (field == "artist") return info.artist;
@@ -909,7 +2140,9 @@ bool ParseTemplate(const std::string& text,
             "taken", "make",   "model",   "width",   "height",
             "artist", "album", "track",   "year",    "duration",
             "codec",  "frame_rate", "font_family", "font_subfamily",
-            "font_full_name", "gps", "gps_latitude", "gps_longitude"};
+            "font_full_name", "gps", "gps_latitude", "gps_longitude",
+            "description", "keywords", "copyright",
+            "gps_city", "gps_region", "gps_country"};
         bool known = false;
         for (const char* candidate : kMetaFields) {
           if (field == candidate) {
@@ -1258,6 +2491,7 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
     RuleOp op;
     op.type = item["type"].get<std::string>();
     std::string field_message;
+    std::string field_code;
     bool ok = true;
     if (op.type == "strip_prefix") {
       op.pattern = kDefaultStripPattern;
@@ -1267,7 +2501,11 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
         op.pattern = kDefaultStripPattern;
       }
       if (ok) {
-        ok = ValidateRegex(op.pattern, field_message);
+        std::string regexCode;
+        ok = ValidateRegex(op.pattern, field_message, &regexCode);
+        if (!ok && regexCode == "regex_too_complex") {
+          field_code = "regex_too_complex";
+        }
       }
     } else if (op.type == "strip_suffix") {
       op.pattern = kDefaultStripSuffixPattern;
@@ -1277,7 +2515,11 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
         op.pattern = kDefaultStripSuffixPattern;
       }
       if (ok) {
-        ok = ValidateRegex(op.pattern, field_message);
+        std::string regexCode;
+        ok = ValidateRegex(op.pattern, field_message, &regexCode);
+        if (!ok && regexCode == "regex_too_complex") {
+          field_code = "regex_too_complex";
+        }
       }
     } else if (op.type == "parent_name") {
       // No parameters.
@@ -1300,7 +2542,11 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       ok = ReadStringField(item, "pattern", op.pattern, true, kMaxPatternLength,
                            field_message);
       if (ok) {
-        ok = ValidateRegex(op.pattern, field_message);
+        std::string regexCode;
+        ok = ValidateRegex(op.pattern, field_message, &regexCode);
+        if (!ok && regexCode == "regex_too_complex") {
+          field_code = "regex_too_complex";
+        }
       }
       if (ok) {
         ok = ReadStringField(item, "replacement", op.replacement, false,
@@ -1518,7 +2764,7 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       field_message = "unsupported rule type: " + op.type;
     }
     if (!ok) {
-      code = "invalid_rules";
+      code = field_code.empty() ? "invalid_rules" : field_code;
       message = "rule at index " + std::to_string(index) + ": " + field_message;
       return false;
     }
@@ -1554,34 +2800,27 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
     if (op.type == "strip_prefix") {
       const std::string pattern =
           op.pattern.empty() ? std::string(kDefaultStripPattern) : op.pattern;
-      try {
-        const std::regex expression(pattern, std::regex::ECMAScript);
-        std::smatch match;
-        if (std::regex_search(stem, match, expression,
-                              std::regex_constants::match_continuous)) {
-          stem.erase(0, match.length());
-        }
-      } catch (const std::regex_error& error) {
-        outcome.code = "invalid_rule";
-        outcome.message = error.what();
+      const RegexExecOutcome exec = ExecuteRegexSearch(pattern, stem, true);
+      if (exec.status != RegexExecStatus::Ok) {
+        outcome.code = RegexFailureCode(exec.status);
+        outcome.message = exec.message;
         return outcome;
+      }
+      if (exec.matched) {
+        stem.erase(0, std::min(exec.length, stem.size()));
       }
     } else if (op.type == "strip_suffix") {
       const std::string pattern = op.pattern.empty()
                                       ? std::string(kDefaultStripSuffixPattern)
                                       : op.pattern;
-      try {
-        const std::regex expression(pattern, std::regex::ECMAScript);
-        std::smatch match;
-        if (std::regex_search(stem, match, expression) &&
-            static_cast<std::size_t>(match.position() + match.length()) ==
-                stem.size()) {
-          stem.erase(match.position());
-        }
-      } catch (const std::regex_error& error) {
-        outcome.code = "invalid_rule";
-        outcome.message = error.what();
+      const RegexExecOutcome exec = ExecuteRegexSearch(pattern, stem, false);
+      if (exec.status != RegexExecStatus::Ok) {
+        outcome.code = RegexFailureCode(exec.status);
+        outcome.message = exec.message;
         return outcome;
+      }
+      if (exec.matched && exec.position + exec.length == stem.size()) {
+        stem.erase(exec.position);
       }
     } else if (op.type == "parent_name") {
       const std::filesystem::path parent = source.parent_path().filename();
@@ -1595,14 +2834,14 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       stem = ReplaceText(stem, op.search, op.replace, op.match != "first",
                          op.case_sensitive);
     } else if (op.type == "regex_replace") {
-      try {
-        const std::regex expression(op.pattern, std::regex::ECMAScript);
-        stem = std::regex_replace(stem, expression, op.replacement);
-      } catch (const std::regex_error& error) {
-        outcome.code = "invalid_rule";
-        outcome.message = error.what();
+      const RegexExecOutcome exec =
+          ExecuteRegexReplace(op.pattern, stem, op.replacement);
+      if (exec.status != RegexExecStatus::Ok) {
+        outcome.code = RegexFailureCode(exec.status);
+        outcome.message = exec.message;
         return outcome;
       }
+      stem = exec.output;
     } else if (op.type == "case") {
       stem = ConvertCase(stem, op.mode.empty() ? "lower" : op.mode);
     } else if (op.type == "add_prefix") {
@@ -2017,6 +3256,20 @@ bool ValidateRegexPattern(const std::string& pattern, std::string& message) {
   return ValidateRegex(pattern, message);
 }
 
+void SetRegexTimeoutMilliseconds(int milliseconds) {
+  if (milliseconds < 1) {
+    milliseconds = 1;
+  }
+  if (milliseconds > kMaxRegexTimeoutMs) {
+    milliseconds = kMaxRegexTimeoutMs;
+  }
+  g_regex_timeout_ms.store(milliseconds);
+}
+
+int RegexTimeoutMilliseconds() {
+  return g_regex_timeout_ms.load();
+}
+
 bool ParseRegexFilters(const nlohmann::json& filters,
                        std::vector<std::string>& include_regex,
                        std::vector<std::string>& exclude_regex,
@@ -2080,35 +3333,54 @@ bool ParseRegexFilters(const nlohmann::json& filters,
 bool MatchesRegexFilters(const std::string& file_name,
                          const std::vector<std::string>& include_regex,
                          const std::vector<std::string>& exclude_regex,
-                         bool& included, std::string& message) {
+                         bool& included, std::string& message,
+                         std::string* code) {
   included = true;
   message.clear();
-  try {
-    if (!include_regex.empty()) {
-      bool matched = false;
-      for (const std::string& pattern : include_regex) {
-        const std::regex expression(pattern, std::regex::ECMAScript);
-        if (std::regex_search(file_name, expression)) {
-          matched = true;
-          break;
-        }
+  if (code != nullptr) {
+    code->clear();
+  }
+  const auto runPattern = [&](const std::string& pattern, bool& matched) {
+    const RegexExecOutcome exec = ExecuteRegexSearch(pattern, file_name, false);
+    if (exec.status != RegexExecStatus::Ok) {
+      included = false;
+      message = exec.message;
+      if (code != nullptr) {
+        *code = exec.status == RegexExecStatus::CompileError
+                    ? "invalid_filters"
+                    : RegexFailureCode(exec.status);
       }
-      if (!matched) {
-        included = false;
-        return true;
+      return false;
+    }
+    matched = exec.matched;
+    return true;
+  };
+  if (!include_regex.empty()) {
+    bool matched = false;
+    for (const std::string& pattern : include_regex) {
+      bool patternMatched = false;
+      if (!runPattern(pattern, patternMatched)) {
+        return false;
+      }
+      if (patternMatched) {
+        matched = true;
+        break;
       }
     }
-    for (const std::string& pattern : exclude_regex) {
-      const std::regex expression(pattern, std::regex::ECMAScript);
-      if (std::regex_search(file_name, expression)) {
-        included = false;
-        return true;
-      }
+    if (!matched) {
+      included = false;
+      return true;
     }
-  } catch (const std::regex_error& error) {
-    included = false;
-    message = std::string("invalid regular expression: ") + error.what();
-    return false;
+  }
+  for (const std::string& pattern : exclude_regex) {
+    bool patternMatched = false;
+    if (!runPattern(pattern, patternMatched)) {
+      return false;
+    }
+    if (patternMatched) {
+      included = false;
+      return true;
+    }
   }
   return true;
 }

@@ -4,6 +4,10 @@
 
 export const PREVIEW_ROW_SELECTOR = ".live-table .preview-row:not(.is-head)";
 export const PRIMARY_BUTTON_SELECTOR = ".center-actions .el-button--primary";
+export const LIVE_TABLE_SELECTOR = ".live-table";
+// Mirrors VIRTUAL_ROW_HEIGHT in ToolWorkbench.vue; the live table renders a
+// fixed-height windowed list, so scrolling can target a logical row number.
+export const VIRTUAL_ROW_HEIGHT = 64;
 
 export function normalizeText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
@@ -61,8 +65,10 @@ export async function readPreviewRows(page) {
       const status = statusNode?.textContent?.trim() ?? "";
       const statusClass = typeof statusNode?.className === "string" ? statusNode.className : "";
       const reason = row.querySelector(".col-status .status-reason")?.textContent?.trim() ?? "";
+      const rowNumber = Number(row.getAttribute("data-row-number") || index + 1);
       return {
         index,
+        rowNumber,
         oldName,
         oldPath,
         newName,
@@ -75,6 +81,77 @@ export async function readPreviewRows(page) {
       };
     }),
   );
+}
+
+// Reads the virtualized live-table window: how many row nodes are mounted,
+// which logical rows they represent and the scroll geometry. Works for both
+// the small-list case (every row is mounted) and 10k-row lists (only a window).
+export async function readVirtualStats(page) {
+  return page.evaluate(() => {
+    const table = document.querySelector(".live-table");
+    if (!table) return null;
+    const rows = Array.from(table.querySelectorAll(".preview-row:not(.is-head)"));
+    const numbers = rows
+      .map((row) => Number(row.getAttribute("data-row-number") || 0))
+      .filter((value) => value > 0);
+    const header = table.querySelector(".is-head.live-row");
+    const spacer = table.querySelector(".virtual-spacer");
+    return {
+      rendered: rows.length,
+      firstRowNumber: numbers[0] ?? null,
+      lastRowNumber: numbers[numbers.length - 1] ?? null,
+      scrollTop: table.scrollTop,
+      scrollHeight: table.scrollHeight,
+      clientHeight: table.clientHeight,
+      headerHeight: header ? header.offsetHeight : null,
+      spacerHeight: spacer ? Math.round(spacer.getBoundingClientRect().height) : 0,
+      windowTransform: table.querySelector(".virtual-window")?.style.transform ?? "",
+    };
+  });
+}
+
+// Scrolls the windowed live table so a logical 1-based row number is in view
+// and waits for its DOM node to be mounted/visible.
+export async function scrollLiveTableToRow(page, rowNumber, { settle = 140 } = {}) {
+  await page.evaluate(
+    ({ rowNumber: target, rowHeight }) => {
+      const table = document.querySelector(".live-table");
+      if (!table) throw new Error("live table not found");
+      table.scrollTop = Math.max(0, (target - 1) * rowHeight);
+    },
+    { rowNumber, rowHeight: VIRTUAL_ROW_HEIGHT },
+  );
+  await page.waitForTimeout(settle);
+  await page
+    .locator(`.live-table .preview-row[data-row-number="${rowNumber}"]`)
+    .first()
+    .waitFor({ state: "visible", timeout: 15000 });
+}
+
+// Fills the inline new-name input for a logical row number (virtual-list safe).
+export async function fillInlineNameAtRow(page, rowNumber, value) {
+  const input = page
+    .locator(`.live-table .preview-row[data-row-number="${rowNumber}"] .preview-name-input input`)
+    .first();
+  await input.waitFor({ state: "visible", timeout: 15000 });
+  await input.fill(value);
+  await input.press("Tab");
+}
+
+// Polls the live summary until `predicate(state)` holds and the preview has
+// settled. Useful for large lists where checking every row node is impractical.
+export async function waitForLiveSummary(page, predicate, { timeout = 30000, label = "实时预览摘要" } = {}) {
+  const started = Date.now();
+  let last = "";
+  while (Date.now() - started < timeout) {
+    const state = await readLiveState(page);
+    last = state.summary;
+    if (state.visible && !state.loading && predicate(state)) {
+      return state;
+    }
+    await page.waitForTimeout(120);
+  }
+  throw new Error(`等待${label}超时(${timeout}ms): summary=${JSON.stringify(last)}`);
 }
 
 export async function readLiveState(page) {
