@@ -7,6 +7,7 @@ add_library(rh_core STATIC
   src/metadata.cpp
   src/collector.cpp
   src/automation.cpp
+  src/automation_runtime.cpp
 )
 
 target_compile_features(rh_core PUBLIC cxx_std_20)
@@ -57,6 +58,20 @@ if(BUILD_TESTING)
     target_link_libraries(${test_target} PRIVATE rh_core)
     target_include_directories(${test_target} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
     add_test(NAME ${test_target} COMMAND ${test_target})
+  endforeach()
+
+  foreach(extra_test IN ITEMS
+      rh_automation_runtime_tests
+      rh_safety_tests)
+    if(extra_test STREQUAL "rh_automation_runtime_tests")
+      set(extra_source tests/test_automation_runtime.cpp)
+    else()
+      set(extra_source tests/test_safety.cpp)
+    endif()
+    add_executable(${extra_test} ${extra_source})
+    target_link_libraries(${extra_test} PRIVATE rh_core)
+    target_include_directories(${extra_test} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    add_test(NAME ${extra_test} COMMAND ${extra_test})
   endforeach()
 endif()
 

@@ -169,7 +169,7 @@ export interface JobSummary {
   source_dir?: string;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (localToken && !headers.has("X-RH-Token")) {
     headers.set("X-RH-Token", localToken);
