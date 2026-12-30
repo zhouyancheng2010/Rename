@@ -7,7 +7,9 @@
     Scope="perMachine"
     InstallerVersion="500"
   >
-    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 RenameHub，请先卸载后再安装。" />
+    <!-- AllowSameVersionUpgrades prevents two ProductCodes for the same
+         version from being installed side by side on reinstall/repair. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已安装更新版本的 RenameHub，请先卸载后再安装。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RenameHub" />
