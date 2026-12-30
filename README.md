@@ -55,17 +55,17 @@ M0 当前已实现的最小切片：
 - 元数据读取：PDF Info 字典、Office OOXML `docProps/core.xml`（经系统 `tar.exe` 解包）、图片 EXIF/GPS + Windows Shell 属性、MP3 ID3v2/v1、MP4/M4V/MOV/MKV/WebM 技术标签、TTF/OTF/TTC 字体名称；损坏/不支持文件安全返回空字段。
 - 计划器：文件身份快照、绝对路径/文件名校验、目标已存在冲突、重复目标拦截；支持“覆盖原文件 / 移动至 / 另存至”三种保存方式，另存/移动目标目录校验、文件夹不允许移入自身；冲突策略支持默认失败 / 跳过 / 自动加序号 / 备份后替换；预览中可逐项手动修改新名称并重新校验。
 - 执行：C++ 直接重命名、默认不覆盖、逐项状态、SQLite 事务/任务历史、撤销；移动支持跨卷（先复制后删源，失败回滚），另存撤销只删除副本并校验副本未被修改；文件夹递归复制并保留修改时间；备份后替换会把原目标备份到数据目录 `backups/<任务号>`，撤销时恢复；复制可选 SHA-256 校验（不一致删除副本并报错）；时间属性支持创建/访问/修改时间与只读/隐藏属性；批量新建支持空文件夹与空文件；Hub 启动时把上次中断的 `running` 任务安全收尾（未完成项标记 `interrupted`），执行/撤销用跨进程互斥锁串行化。
-- 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、路径类型查询、递归扫描、预览/执行/撤销 API、时间与文件属性读写、名称提取导出 CSV、批量新建文件夹/空文件 API、收集最新版本 `POST /api/v1/collect/preview|apply`。
-- 自动化与收集内核：`engine/src/automation.cpp` 提供 interval/cron 调度、目录快照 diff、防抖、忽略自身/临时文件、JSON 持久化；`engine/src/collector.cpp` 提供按正则分组收集最新版本、展平/保留相对路径、冲突规划（当前为引擎内核 + Collector API，后台调度循环/UI 待接）。
-- Vue 3 + Element Plus 工作台（参照金舟布局）：顶部标题栏 + 左侧工具导航（文件重命名、文件夹重命名、文件+文件夹、文件时间属性、文件夹时间属性、提取文件名称、提取文件夹名称、批量新建文件夹、任务记录、设置）+ 中间批量列表/空状态拖放区 + 右侧属性面板 + 底部状态栏；文件重命名面板含 模板/自定义/插入/替换/删除/清理/导入 七个页签，场景模板已内置在“模板”页签；面板固定显示“当前规则”（来源：模板「xxx」/手动设置，含条数与规则明细，支持上移/下移/停用/启用），套用模板=把模板的规则一次性填入当前规则并自动预览，到其他页签修改设置会改为手动规则（模板取消，不叠加）；编号设置（数字/字母/随机/时间/UUID、随机种子、按父目录重置）、大小写、简繁体、拼音、扩展名、按分隔符拆分重组、高级筛选（扩展名/大小/修改时间/只读/隐藏/名称正则）；“包含子文件夹”开关配合 Hub 递归扫描；底部“保存方式”支持覆盖原文件/移动至/另存至（可校验 SHA-256），“冲突处理”支持默认失败/跳过/自动加序号/备份后替换；所有修改先弹出预览确认（原名称→新名称、说明、状态，并显示本次执行规则及来源，可逐项修改新名称并重新校验），执行后可撤销；文件+文件夹模块可把文件和文件夹改成同一名称（如 `001-报告.pdf` 与 `001-报告` → `报告.pdf` 与 `报告`）；导入支持 CSV/TXT/XLSX/JSON（单列按顺序、两列按旧名映射）；支持资源管理器带入选择、拖拽添加、任务记录（含清空记录）；设置页含本机服务状态/刷新、中英文切换（壳层/导航/设置页）、主题、数据/日志目录与诊断；桌面端通过 Electron 原生对话框、浏览器端通过本机 Hub 的 `--pick` 子进程打开真正的 Windows 资源管理器文件/文件夹选择框；默认浅色，顶栏可切换浅色/深色/中英文。
+- 本机 Hub：回环 HTTP、本机会话 token、健康检查、盘符/目录浏览、路径类型查询、递归扫描、预览/执行/撤销 API、时间与文件属性读写、名称提取导出 CSV/TXT/XLSX（`POST /api/v1/extract`，默认 CSV）、批量新建文件夹/空文件 API、收集最新版本 `POST /api/v1/collect/preview|apply`。
+- 自动化与收集内核：`engine/src/automation.cpp` 提供 interval/cron 调度、目录快照 diff、防抖、忽略自身/临时文件、JSON 持久化；`engine/src/collector.cpp` 提供按正则分组收集最新版本、展平/保留相对路径、冲突规划（收集与展平已接入界面；后台调度循环/自动化 UI 待接）。
+- Vue 3 + Element Plus 工作台（参照金舟布局）：顶部标题栏 + 左侧工具导航（文件重命名、文件夹重命名、文件+文件夹、文件时间属性、文件夹时间属性、提取文件名称、提取文件夹名称、批量新建文件夹、收集最新版本、展平整理、批量移动/复制、任务记录、设置）+ 中间批量列表/空状态拖放区 + 右侧属性面板 + 底部状态栏；列表支持排序（手动/名称/自然顺序/修改时间/大小）与抽样（仅前 N 项），排序/抽样同步作用于实时预览、执行与提取；文件重命名面板含 模板/自定义/插入/替换/删除/清理/导入 七个页签，场景模板已内置在“模板”页签；面板固定显示“当前规则”（来源：模板「xxx」/手动设置，含条数与规则明细，支持上移/下移/停用/启用），套用模板=把模板的规则一次性填入当前规则并实时预览，到其他页签修改设置会改为手动规则（模板取消，不叠加）；编号设置（数字/字母/随机/时间/UUID、随机种子、按父目录重置）、大小写、简繁体、拼音、扩展名、按分隔符拆分重组、高级筛选（扩展名/大小/修改时间/只读/隐藏/名称正则）；“包含子文件夹”开关配合 Hub 递归扫描；底部“保存方式”支持覆盖原文件/移动至/另存至（可校验 SHA-256），“冲突处理”支持默认失败/跳过/自动加序号/备份后替换；**预览不再弹出独立对话框**：列表实时显示 原名称/新名称/状态/说明，可直接在“新名称”列编辑单项并重新校验，顶部实时摘要与执行规则/来源；执行前仅弹出轻量确认框，执行后可撤销；文件+文件夹模块可把文件和文件夹改成同一名称（如 `001-报告.pdf` 与 `001-报告` → `报告.pdf` 与 `报告`）；导入支持 CSV/TXT/XLSX/JSON（单列按顺序、两列按旧名映射）；提取支持 CSV/TXT/XLSX；支持资源管理器带入选择、拖拽添加、任务记录（含清空记录）；设置页含本机服务状态/刷新、中英文切换（壳层/导航/设置页）、主题、数据/日志目录与诊断；桌面端通过 Electron 原生对话框、浏览器端通过本机 Hub 的 `--pick` 子进程打开真正的 Windows 资源管理器文件/文件夹选择框；默认浅色、蓝色强调色（`#2563eb`/深色 `#60a5fa`），顶栏可切换浅色/深色/中英文。
 - Electron 桌面壳：单实例、系统托盘、无边框菜单栏、自动连接或启动本机 Hub；关闭窗口默认最小化到托盘。
 - 资源管理器右键：`RenameHubShellExt.dll`（`IExplorerCommand`）注册“使用 RenameHub 重命名”，多选/文件夹/驱动器路径写入选择文件并启动桌面端，工作台自动带入选择；`--selection-file` 同时支持第二实例转发。0.1.0 已修复 COM 引用计数缺陷（旧版会导致 Windows 11 25H2 Explorer 崩溃）；当前安装包默认不自动注册右键（实验性，按 `packaging/windows/README.md` 手动启用/清理）。
 - Windows 服务：`rh-service.exe` 注册 `RenameHubAgent`（延迟自动启动、LocalSystem、失败重启），持续探测 `127.0.0.1:18420`，异常时以当前登录用户身份拉起本机 Hub；支持 `install/uninstall/status`。
 - 任务 API：`GET /api/v1/jobs/{id}` 返回逐项结果与新旧文件名，任务记录页可查看详情并撤销。
 - Go 控制台：PostgreSQL、健康检查、管理员登录/会话、`/auth/me`、退出登录；账号存储在 PostgreSQL `users` 表，口令仅保存 bcrypt 哈希（不可逆）；管理台包含概览、会话管理、审计日志（搜索/事件筛选/CSV 导出）、用户（新建账号/重置口令）、系统信息、Agent 管理；支持 RBAC（admin/operator/auditor）、登录失败锁定（`RH_LOGIN_MAX_FAILURES`/`RH_LOGIN_LOCK_MINUTES`）、审计哈希链（`GET /api/v1/audit/verify`，追加式触发器）、Agent 注册码/令牌/心跳/吊销（`RH_AGENT_REGISTRATION_TTL_HOURS`）；可选自助注册（`RH_ALLOW_SELF_REGISTRATION=1`，新账号固定为 operator）；忘记口令只能重置：管理员在“用户”页重置（旧会话立即失效），唯一管理员可在服务器运行 `rh-server -reset-password <账号> -new-password <新口令>`（或设置 `RH_NEW_PASSWORD`）；hash 路由、`localStorage` 会话、错误条与重试；接口测试与浏览器界面测试通过。
-- 验证：C++ CTest 6 个目标（core/rules_v2/metadata_v2/collector/automation/shell_ext_lifecycle）全部通过；Go 单元+PostgreSQL 集成测试通过；UI 测试（rules/mixed/selection/picker/audit/advanced/rule-order/edit/smoke、settings 浏览器检查、control-plane-ui）通过；性能基准见 `artifacts/bench/`（H: 只读受控采样 + 合成执行 200/1k/10k）；安装/卸载与打包 E2E 见下文。
+- 验证：C++ CTest 6 个目标（core/rules_v2/metadata_v2/collector/automation/shell_ext_lifecycle）全部通过；Go 单元+PostgreSQL 集成测试通过；UI 测试（audit/rules/mixed/advanced/rule-order/edit/picker/live-preview/selection/smoke、control-plane-ui、settings 浏览器检查、collect/flatten/move-copy 冒烟）通过；性能基准见 `artifacts/bench/`（H: 只读受控采样 + 合成执行 200/1k/10k）；安装/卸载与打包 E2E 见下文。
 
-仍属于 M0 已知边界：500GB+ 全盘遍历尚未完成（性能报告为受控采样 + 20k 条目有界探测）、暂停/继续/取消、JavaScript 沙箱与 AI 规则助手、定时/目录监视的后台调度线程与 UI（内核已实现）、Webhook、多租户/审批/许可证/Agent 派发（已实现 RBAC/审计链/Agent 注册，尚无 MFA/SSO/LDAP）、代码签名/SBOM/许可证审查、M0 已知问题清单；Collector 目前为引擎 + API（暂无独立 UI）；元数据为尽力而为：PDF Info/Office core.xml/图片 EXIF+Shell/MP3 ID3/MP4/MKV/字体，加密/损坏文件按缺失字段处理，音频仅 MP3、视频仅技术标签、GPS 无地址反查。
+仍属于 M0 已知边界：500GB+ 全盘遍历尚未完成（性能报告为受控采样 + 20k 条目有界探测）、暂停/继续/取消、JavaScript 沙箱与 AI 规则助手、定时/目录监视的后台调度线程与 UI（内核已实现）、Webhook、重复文件查找/哈希校验/批量删除/压缩/内容替换等金舟类扩展（第二/三批，未在 M0 矩阵内）、多租户/审批/许可证/Agent 派发（已实现 RBAC/审计链/Agent 注册，尚无 MFA/SSO/LDAP）、代码签名/SBOM/许可证审查、M0 已知问题清单；资源管理器右键已修复 COM 引用计数缺陷，但为稳妥起见默认不自动注册（按 `packaging/windows/README.md` 手动启用/清理）；元数据为尽力而为：PDF Info/Office core.xml/图片 EXIF+Shell/MP3 ID3/MP4/MKV/字体，加密/损坏文件按缺失字段处理，音频仅 MP3、视频仅技术标签、GPS 无地址反查。
 
 ### VS Code 一键构建与启动
 
@@ -99,7 +99,7 @@ M0 当前已实现的最小切片：
 启动脚本在缺少构建产物时会自动调用一次构建。启动后的默认地址：
 
 - 本机工作台：`http://127.0.0.1:18420/`
-- 页面：文件重命名 `#/files`、文件夹重命名 `#/folders`、文件+文件夹 `#/mixed`、文件时间属性 `#/time/files`、文件夹时间属性 `#/time/folders`、提取文件名称 `#/extract/files`、提取文件夹名称 `#/extract/folders`、批量新建文件夹 `#/mkdir`、任务记录 `#/jobs`、设置 `#/settings`（场景模板在文件重命名右侧“模板”页签；旧链接 `#/templates` 会自动跳到该页签）
+- 页面：文件重命名 `#/files`、文件夹重命名 `#/folders`、文件+文件夹 `#/mixed`、文件时间属性 `#/time/files`、文件夹时间属性 `#/time/folders`、提取文件名称 `#/extract/files`、提取文件夹名称 `#/extract/folders`、批量新建文件夹 `#/mkdir`、收集最新版本 `#/collect`、展平整理 `#/flatten`、批量移动/复制 `#/move-copy`、任务记录 `#/jobs`、设置 `#/settings`（场景模板在文件重命名右侧“模板”页签；旧链接 `#/templates` 会自动跳到该页签）
 - Go 控制面：`http://127.0.0.1:18081/`（账号信息在本地生成的 `.env` 中；本机已按用户要求设置短账号/短口令，详见 `.env`，不写入仓库）
 
 `.env` 由启动脚本在首次运行时生成，已被 Git 忽略，不进入仓库、日志或证据。当前开发机镜像源不可直连 Docker Hub 时，可在 `.env` 中设置 `RH_POSTGRES_IMAGE` 等镜像变量。
@@ -151,6 +151,9 @@ node apps\web\scripts\ui-smoke.mjs http://127.0.0.1:18420 D:\ProgramData\RenameH
 # 布局与溢出审计（1600/1366/1120 三档视口）
 node apps\web\scripts\ui-audit.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo
 
+# 实时预览专项（无预览弹窗、内联改名、冲突阻断、执行/撤销、蓝主题、三档视口）
+node apps\web\scripts\ui-live-preview.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo artifacts\ui
+
 # 规则引擎 API 冒烟（19 类规则、日期/模板、通配符筛选、组合执行、逐项详情、撤销）
 node scripts\rule-smoke.mjs http://127.0.0.1:18420
 
@@ -160,6 +163,9 @@ node apps\web\scripts\ui-mixed.mjs http://127.0.0.1:18420 artifacts\ui
 node apps\web\scripts\ui-advanced.mjs http://127.0.0.1:18420 build\advanced-test artifacts\ui
 node apps\web\scripts\ui-rule-order.mjs http://127.0.0.1:18420
 node apps\web\scripts\ui-edit.mjs http://127.0.0.1:18420
+node apps\web\scripts\ui-selection.mjs http://127.0.0.1:18420 artifacts\ui
+node apps\web\scripts\ui-picker.mjs http://127.0.0.1:18420
+node apps\web\scripts\ui-smoke.mjs http://127.0.0.1:18420 D:\ProgramData\RenameHub\demo artifacts\ui
 
 # 性能基准（H: 只读采样 + 合成目录执行；不写入 H:）
 $env:RENAME_BENCH_ROOT = 'H:\'
