@@ -64,6 +64,7 @@ struct Filters {
 struct OutputOptions {
   std::string mode = "inplace";
   std::string dir;
+  bool verify_hash = false;
 };
 
 struct ConflictOptions {

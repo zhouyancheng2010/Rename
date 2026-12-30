@@ -66,6 +66,8 @@ class JobStore {
   bool ListJobs(int limit, std::vector<JobSummary>& jobs,
                 std::string& code, std::string& message);
   bool ClearJobs(int& deleted, std::string& code, std::string& message);
+  bool RecoverInterruptedJobs(int& recovered, std::string& code,
+                              std::string& message);
 
  private:
   bool ExecLocked(const char* sql, std::string& code, std::string& message);

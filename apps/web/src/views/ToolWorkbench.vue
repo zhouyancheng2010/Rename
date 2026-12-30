@@ -605,6 +605,7 @@ const rename = reactive({
   cleanTrimMode: "both" as "both" | "start" | "end",
   saveMode: "inplace" as "inplace" | "move" | "copy",
   saveDir: "",
+  verifyHash: false,
   conflictPolicy: "fail" as "fail" | "skip" | "suffix" | "replace",
 });
 
@@ -667,6 +668,7 @@ function resetRenamePanel() {
   rename.cleanTrimMode = "both";
   rename.saveMode = "inplace";
   rename.saveDir = "";
+  rename.verifyHash = false;
   rename.conflictPolicy = "fail";
   ruleOrder.value = [];
   ruleDisabled.value = [];
@@ -793,7 +795,11 @@ function buildRenameRuleEntries(): Array<{ key: string; rule: ApiRule }> {
 
 function renameOutput() {
   if (rename.saveMode === "inplace") return undefined;
-  return { mode: rename.saveMode, dir: rename.saveDir.trim() };
+  return {
+    mode: rename.saveMode,
+    dir: rename.saveDir.trim(),
+    verify_hash: rename.saveMode === "copy" && rename.verifyHash,
+  };
 }
 
 function validateRenameOutput(): string {
@@ -1290,9 +1296,13 @@ function localDateTimeInput(date: Date): string {
 
 const timeForm = reactive({
   setCreated: false,
+  setAccessed: false,
   setModified: true,
   created: localDateTimeInput(new Date()),
+  accessed: localDateTimeInput(new Date()),
   modified: localDateTimeInput(new Date()),
+  readonly: "unchanged" as "unchanged" | "on" | "off",
+  hidden: "unchanged" as "unchanged" | "on" | "off",
 });
 
 async function startTime() {
@@ -1300,8 +1310,15 @@ async function startTime() {
     ElMessage.warning(`请先添加要修改时间属性的${itemNoun.value}`);
     return;
   }
-  if (!timeForm.setCreated && !timeForm.setModified) {
-    ElMessage.warning("请至少勾选一个要修改的时间");
+  const attributeChanged =
+    timeForm.readonly !== "unchanged" || timeForm.hidden !== "unchanged";
+  if (
+    !timeForm.setCreated &&
+    !timeForm.setAccessed &&
+    !timeForm.setModified &&
+    !attributeChanged
+  ) {
+    ElMessage.warning("请至少勾选一个要修改的时间或文件属性");
     return;
   }
   const paths = items.value.map((item) => item.path);
@@ -1314,10 +1331,22 @@ async function startTime() {
         oldParts.push(`创建 ${item.created || "—"}`);
         newParts.push(`创建 ${timeForm.created.replace("T", " ")}`);
       }
-      if (timeForm.setModified) {
-        oldParts.push(`修改 ${item.modified || "—"}`);
-        newParts.push(`修改 ${timeForm.modified.replace("T", " ")}`);
-      }
+    if (timeForm.setModified) {
+      oldParts.push(`修改 ${item.modified || "—"}`);
+      newParts.push(`修改 ${timeForm.modified.replace("T", " ")}`);
+    }
+    if (timeForm.setAccessed) {
+      oldParts.push(`访问 ${item.accessed || "—"}`);
+      newParts.push(`访问 ${timeForm.accessed.replace("T", " ")}`);
+    }
+    if (timeForm.readonly !== "unchanged") {
+      oldParts.push(`只读 ${item.readonly ? "是" : "否"}`);
+      newParts.push(`只读 ${timeForm.readonly === "on" ? "是" : "否"}`);
+    }
+    if (timeForm.hidden !== "unchanged") {
+      oldParts.push(`隐藏 ${item.hidden ? "是" : "否"}`);
+      newParts.push(`隐藏 ${timeForm.hidden === "on" ? "是" : "否"}`);
+    }
       return {
         source: item.path,
         old: item.exists ? oldParts.join(" / ") : "路径不存在",
@@ -1327,7 +1356,7 @@ async function startTime() {
       };
     });
     preview.title = isFolderMode.value ? "预览文件夹时间属性" : "预览文件时间属性";
-    preview.subtitle = "时间属性修改后不可撤销，请核对后再执行。";
+    preview.subtitle = "时间与文件属性修改后不可撤销，请核对后再执行。";
     preview.rules = [];
     preview.ruleSource = "";
     preview.overrides = {};
@@ -1346,9 +1375,13 @@ async function startTime() {
       const requestBody: {
         paths: string[];
         set_created?: boolean;
+        set_accessed?: boolean;
         set_modified?: boolean;
         created?: string;
+        accessed?: string;
         modified?: string;
+        readonly?: "unchanged" | "on" | "off";
+        hidden?: "unchanged" | "on" | "off";
       } = { paths };
       if (timeForm.setCreated) {
         requestBody.set_created = true;
@@ -1358,13 +1391,19 @@ async function startTime() {
         requestBody.set_modified = true;
         requestBody.modified = timeForm.modified;
       }
+      if (timeForm.setAccessed) {
+        requestBody.set_accessed = true;
+        requestBody.accessed = timeForm.accessed;
+      }
+      requestBody.readonly = timeForm.readonly;
+      requestBody.hidden = timeForm.hidden;
       const applied = (await timeAttributes(requestBody)) as {
         updated: number;
         failed: { path: string; message: string }[];
       };
       preview.open = false;
       previewConfirmHandler = null;
-      resultText.value = `已更新 ${applied.updated} 项时间属性${applied.failed.length ? `，${applied.failed.length} 项失败` : ""}`;
+      resultText.value = `已更新 ${applied.updated} 项时间/文件属性${applied.failed.length ? `，${applied.failed.length} 项失败` : ""}`;
       if (applied.failed.length > 0) ElMessage.warning(resultText.value);
       else ElMessage.success(resultText.value);
     };
@@ -1445,6 +1484,7 @@ async function openOutputFolder() {
 
 const mkdir = reactive({
   parent: "",
+  kind: "folder" as "folder" | "file",
   name: "新建文件夹",
   count: 5,
   onlyNumber: false,
@@ -1464,6 +1504,7 @@ let mkdirSequence = 0;
 function mkdirRequest(dryRun: boolean) {
   return {
     parent: mkdir.parent.trim(),
+    kind: mkdir.kind,
     name: mkdir.onlyNumber ? "" : mkdir.name.trim(),
     count: Math.max(1, Math.min(1000, Number(mkdir.count) || 1)),
     start: Math.max(0, Number(mkdir.start) || 0),
@@ -1525,8 +1566,9 @@ async function startMkdir() {
     status: entry.exists ? "existing" : "ready",
     reason: entry.exists ? "已存在，将跳过" : "待创建",
   }));
-  preview.title = "预览新建文件夹";
-  preview.subtitle = "将按以下名称在目标目录中创建文件夹；已存在的同名文件夹会被跳过。";
+  const itemLabel = mkdir.kind === "file" ? "空文件" : "文件夹";
+  preview.title = `预览新建${itemLabel}`;
+  preview.subtitle = `将按以下名称在目标目录中创建${itemLabel}；已存在的同名项会被跳过。`;
   preview.rules = [];
   preview.ruleSource = "";
   preview.overrides = {};
@@ -1539,13 +1581,13 @@ async function startMkdir() {
     unchanged: rows.filter((row) => row.status === "existing").length,
     skipped: 0,
   };
-  preview.confirmLabel = `创建 ${preview.summary.ready} 个文件夹`;
+  preview.confirmLabel = `创建 ${preview.summary.ready} 个${itemLabel}`;
   preview.canConfirm = preview.summary.ready > 0;
   previewConfirmHandler = async () => {
     const result = await makeFolders(mkdirRequest(false));
     preview.open = false;
     previewConfirmHandler = null;
-    resultText.value = `已创建 ${result.created?.length ?? 0} 个文件夹${result.existing?.length ? `，${result.existing.length} 个已存在` : ""}`;
+    resultText.value = `已创建 ${result.created?.length ?? 0} 个${itemLabel}${result.existing?.length ? `，${result.existing.length} 个已存在` : ""}`;
     ElMessage.success(resultText.value);
     await refreshMkdirPreview();
   };
@@ -1745,6 +1787,7 @@ watch(
 watch(
   () => [
     mkdir.parent,
+    mkdir.kind,
     mkdir.name,
     mkdir.count,
     mkdir.onlyNumber,
@@ -2382,10 +2425,14 @@ function clearPreset() {
                 />
                 <el-button @click="openBrowser('dir-pick', undefined, 'save')">选择</el-button>
               </div>
+              <label v-if="rename.saveMode === 'copy'" class="p-check">
+                <el-checkbox v-model="rename.verifyHash" />
+                <span>复制后校验 SHA-256（不一致则删除副本并报错）</span>
+              </label>
               <p class="p-hint">
                 {{
                   rename.saveMode === "move"
-                    ? "按新名称移动到目标目录，原位置不再保留；可在任务记录中撤销。"
+                    ? "按新名称移动到目标目录（不同子文件夹的文件会放到同一目录，即展平），原位置不再保留；可在任务记录中撤销。"
                     : "原文件保持不变，按新名称在目标目录生成副本；撤销会删除副本。"
                 }}
               </p>
@@ -2398,7 +2445,7 @@ function clearPreset() {
         <template v-else-if="isTime">
           <div class="panel-scroll">
             <div class="panel-section">
-              <p class="p-hint">选择要修改的时间属性并填写新时间。修改前会先预览当前值与新值。</p>
+              <p class="p-hint">选择要修改的时间或文件属性并填写新值。修改前会先预览当前值与新值。</p>
               <label class="p-check">
                 <el-checkbox v-model="timeForm.setCreated" />
                 <span class="p-check-title">创建时间</span>
@@ -2409,7 +2456,28 @@ function clearPreset() {
                 <span class="p-check-title">修改时间</span>
               </label>
               <el-input v-model="timeForm.modified" type="datetime-local" :disabled="!timeForm.setModified" />
-              <p class="p-hint is-warning"><el-icon><Warning /></el-icon> 时间属性修改后不可撤销。</p>
+              <label class="p-check">
+                <el-checkbox v-model="timeForm.setAccessed" />
+                <span class="p-check-title">访问时间</span>
+              </label>
+              <el-input v-model="timeForm.accessed" type="datetime-local" :disabled="!timeForm.setAccessed" />
+              <div class="p-field">
+                <label class="p-label" for="timeReadonly">只读属性</label>
+                <el-select id="timeReadonly" v-model="timeForm.readonly">
+                  <el-option label="不改变" value="unchanged" />
+                  <el-option label="设为只读" value="on" />
+                  <el-option label="取消只读" value="off" />
+                </el-select>
+              </div>
+              <div class="p-field">
+                <label class="p-label" for="timeHidden">隐藏属性</label>
+                <el-select id="timeHidden" v-model="timeForm.hidden">
+                  <el-option label="不改变" value="unchanged" />
+                  <el-option label="设为隐藏" value="on" />
+                  <el-option label="取消隐藏" value="off" />
+                </el-select>
+              </div>
+              <p class="p-hint is-warning"><el-icon><Warning /></el-icon> 时间与文件属性修改后不可撤销。</p>
             </div>
           </div>
         </template>
@@ -2470,6 +2538,13 @@ function clearPreset() {
                   <el-input id="mkdirParent" v-model="mkdir.parent" placeholder="选择文件夹" />
                   <el-button @click="openBrowser('dir-pick', undefined, 'mkdir')">选择</el-button>
                 </div>
+              </div>
+              <div class="p-field">
+                <label class="p-label" for="mkdirKind">创建类型</label>
+                <el-select id="mkdirKind" v-model="mkdir.kind">
+                  <el-option label="文件夹" value="folder" />
+                  <el-option label="空文件" value="file" />
+                </el-select>
               </div>
               <div class="p-field">
                 <label class="p-label" for="mkdirName">创建名称</label>

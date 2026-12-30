@@ -14,6 +14,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <bcrypt.h>
 #endif
 
 #include "renamehub/filesystem.hpp"
@@ -22,6 +23,40 @@
 
 namespace rh {
 namespace {
+
+// Serialises rename/undo operations across processes (UI, CLI, multiple
+// tabs) so two jobs cannot touch the same files at the same time.
+class CrossProcessApplyLock {
+ public:
+  CrossProcessApplyLock() {
+#ifdef _WIN32
+    handle_ = CreateMutexW(nullptr, FALSE, L"Local\\RenameHub.ApplyMutex");
+    if (handle_ != nullptr) {
+      const DWORD wait = WaitForSingleObject(handle_, 60000);
+      locked_ = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+    }
+#else
+    locked_ = true;
+#endif
+  }
+  ~CrossProcessApplyLock() {
+#ifdef _WIN32
+    if (locked_ && handle_ != nullptr) {
+      ReleaseMutex(handle_);
+    }
+    if (handle_ != nullptr) {
+      CloseHandle(handle_);
+    }
+#endif
+  }
+  bool locked() const { return locked_; }
+
+ private:
+#ifdef _WIN32
+  HANDLE handle_ = nullptr;
+#endif
+  bool locked_ = false;
+};
 
 bool DebugApplyEnabled() {
   static const bool enabled = []() {
@@ -169,6 +204,63 @@ std::string FormatLocalFileTime(const FILETIME& utcTime) {
 #endif
 }
 
+std::string FileSha256Hex(const std::string& path) {
+#ifdef _WIN32
+  HANDLE file = CreateFileW(
+      Utf8ToPath(path).c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return {};
+  }
+  BCRYPT_ALG_HANDLE algorithm = nullptr;
+  if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr,
+                                  0) != 0) {
+    CloseHandle(file);
+    return {};
+  }
+  DWORD objectLength = 0;
+  DWORD resultLength = 0;
+  BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
+                    reinterpret_cast<PUCHAR>(&objectLength),
+                    sizeof(objectLength), &resultLength, 0);
+  std::vector<UCHAR> hashObject(objectLength);
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  bool ok = BCryptCreateHash(algorithm, &hash, hashObject.data(), objectLength,
+                             nullptr, 0, 0) == 0;
+  std::vector<UCHAR> buffer(64 * 1024);
+  DWORD read = 0;
+  while (ok && ReadFile(file, buffer.data(),
+                        static_cast<DWORD>(buffer.size()), &read, nullptr) &&
+         read > 0) {
+    ok = BCryptHashData(hash, buffer.data(), read, 0) == 0;
+  }
+  UCHAR digest[32] = {0};
+  if (ok) {
+    ok = BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+  }
+  if (hash != nullptr) {
+    BCryptDestroyHash(hash);
+  }
+  BCryptCloseAlgorithmProvider(algorithm, 0);
+  CloseHandle(file);
+  if (!ok) {
+    return {};
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(64);
+  for (const UCHAR byte : digest) {
+    hex.push_back(kHex[byte >> 4]);
+    hex.push_back(kHex[byte & 0x0F]);
+  }
+  return hex;
+#else
+  (void)path;
+  return {};
+#endif
+}
+
 bool ParseLocalDateTime(const std::string& text, FILETIME& out) {
 #ifdef _WIN32
   SYSTEMTIME local{};
@@ -208,7 +300,7 @@ bool ParseLocalDateTime(const std::string& text, FILETIME& out) {
 }
 
 bool ReadFileTimes(const std::string& path, FILETIME& created,
-                   FILETIME& modified) {
+                   FILETIME& accessed, FILETIME& modified) {
 #ifdef _WIN32
   HANDLE handle = CreateFileW(
       Utf8ToPath(path).c_str(), FILE_READ_ATTRIBUTES,
@@ -217,19 +309,21 @@ bool ReadFileTimes(const std::string& path, FILETIME& created,
   if (handle == INVALID_HANDLE_VALUE) {
     return false;
   }
-  const BOOL ok = GetFileTime(handle, &created, nullptr, &modified);
+  const BOOL ok = GetFileTime(handle, &created, &accessed, &modified);
   CloseHandle(handle);
   return ok != FALSE;
 #else
   (void)path;
   (void)created;
+  (void)accessed;
   (void)modified;
   return false;
 #endif
 }
 
 bool WriteFileTimes(const std::string& path, bool setCreated,
-                    const FILETIME& created, bool setModified,
+                    const FILETIME& created, bool setAccessed,
+                    const FILETIME& accessed, bool setModified,
                     const FILETIME& modified) {
 #ifdef _WIN32
   HANDLE handle = CreateFileW(
@@ -239,7 +333,8 @@ bool WriteFileTimes(const std::string& path, bool setCreated,
   if (handle == INVALID_HANDLE_VALUE) {
     return false;
   }
-  const BOOL ok = SetFileTime(handle, setCreated ? &created : nullptr, nullptr,
+  const BOOL ok = SetFileTime(handle, setCreated ? &created : nullptr,
+                              setAccessed ? &accessed : nullptr,
                               setModified ? &modified : nullptr);
   CloseHandle(handle);
   return ok != FALSE;
@@ -247,8 +342,37 @@ bool WriteFileTimes(const std::string& path, bool setCreated,
   (void)path;
   (void)setCreated;
   (void)created;
+  (void)setAccessed;
+  (void)accessed;
   (void)setModified;
   (void)modified;
+  return false;
+#endif
+}
+
+bool WriteFileAttributes(const std::string& path, const std::string& readonly,
+                         const std::string& hidden) {
+#ifdef _WIN32
+  const DWORD current = GetFileAttributesW(Utf8ToPath(path).c_str());
+  if (current == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  DWORD next = current;
+  if (readonly == "on") {
+    next |= FILE_ATTRIBUTE_READONLY;
+  } else if (readonly == "off") {
+    next &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+  }
+  if (hidden == "on") {
+    next |= FILE_ATTRIBUTE_HIDDEN;
+  } else if (hidden == "off") {
+    next &= ~static_cast<DWORD>(FILE_ATTRIBUTE_HIDDEN);
+  }
+  return SetFileAttributesW(Utf8ToPath(path).c_str(), next) != FALSE;
+#else
+  (void)path;
+  (void)readonly;
+  (void)hidden;
   return false;
 #endif
 }
@@ -375,6 +499,10 @@ LocalHub::LocalHub(std::string data_dir)
 
 bool LocalHub::Init(std::string& code, std::string& message) {
   if (!store_.Open(code, message)) {
+    return false;
+  }
+  int recovered = 0;
+  if (!store_.RecoverInterruptedJobs(recovered, code, message)) {
     return false;
   }
   started_at_ = std::chrono::steady_clock::now();
@@ -697,6 +825,20 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
         return false;
       }
     }
+    if (outputJson.contains("verify_hash") &&
+        !outputJson["verify_hash"].is_null()) {
+      if (!outputJson["verify_hash"].is_boolean()) {
+        code = "invalid_output";
+        message = "output.verify_hash must be a boolean";
+        return false;
+      }
+      output.verify_hash = outputJson["verify_hash"].get<bool>();
+      if (output.verify_hash && output.mode != "copy") {
+        code = "invalid_output";
+        message = "output.verify_hash is only supported for copy mode";
+        return false;
+      }
+    }
   }
   if (request.contains("conflict") && !request["conflict"].is_null()) {
     if (!request["conflict"].is_object()) {
@@ -919,6 +1061,11 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
     return MakeError(http_status, 422, "no_items", "no paths were provided");
   }
   std::lock_guard<std::mutex> lock(job_mutex_);
+  CrossProcessApplyLock processLock;
+  if (!processLock.locked()) {
+    return MakeError(http_status, 409, "busy",
+                     "another rename operation is in progress");
+  }
   const Plan plan =
       BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles,
                 conflict, overrides);
@@ -1051,6 +1198,19 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
             operated = RenameNoReplace(sourcePath, targetPath, operationCode,
                                        operationMessage);
           }
+          if (operated && output.verify_hash && !IsDirectory(sourcePath)) {
+            const std::string sourceHash = FileSha256Hex(item.source);
+            const std::string targetHash = FileSha256Hex(item.target);
+            if (sourceHash.empty() || targetHash.empty() ||
+                sourceHash != targetHash) {
+              std::string removeCode;
+              std::string removeMessage;
+              RemovePath(targetPath, removeCode, removeMessage);
+              operated = false;
+              operationCode = "hash_mismatch";
+              operationMessage = "copied file hash did not match source";
+            }
+          }
           if (!operated) {
             failureCode = operationCode;
             failureMessage = operationMessage;
@@ -1115,6 +1275,11 @@ nlohmann::json LocalHub::Apply(const nlohmann::json& request,
 nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
                               std::string& code, std::string& message) {
   std::lock_guard<std::mutex> lock(job_mutex_);
+  CrossProcessApplyLock processLock;
+  if (!processLock.locked()) {
+    return MakeError(http_status, 409, "busy",
+                     "another rename operation is in progress");
+  }
   JobRecord job;
   if (!store_.GetJob(job_id, job, code, message)) {
     const int status = code == "job_not_found" ? 404 : 500;
@@ -1312,19 +1477,43 @@ nlohmann::json LocalHub::TimeAttributes(const nlohmann::json& request,
   }
   const bool preview = request.value("preview", false);
   const bool setCreated = request.value("set_created", false);
+  const bool setAccessed = request.value("set_accessed", false);
   const bool setModified = request.value("set_modified", false);
+  std::string readonlyState = request.value("readonly", std::string("unchanged"));
+  std::string hiddenState = request.value("hidden", std::string("unchanged"));
+  const bool timeChanged = setCreated || setAccessed || setModified;
+  const bool attributeChanged =
+      readonlyState != "unchanged" || hiddenState != "unchanged";
   FILETIME createdTime{};
+  FILETIME accessedTime{};
   FILETIME modifiedTime{};
+  if (readonlyState != "unchanged" && readonlyState != "on" &&
+      readonlyState != "off") {
+    return MakeError(http_status, 422, "invalid_request",
+                     "readonly must be unchanged, on or off");
+  }
+  if (hiddenState != "unchanged" && hiddenState != "on" &&
+      hiddenState != "off") {
+    return MakeError(http_status, 422, "invalid_request",
+                     "hidden must be unchanged, on or off");
+  }
   if (!preview) {
-    if (!setCreated && !setModified) {
+    if (!timeChanged && !attributeChanged) {
       return MakeError(http_status, 422, "no_attribute",
-                       "select at least one time attribute to change");
+                       "select at least one time or file attribute to change");
     }
     if (setCreated) {
       if (!ParseLocalDateTime(request.value("created", std::string()),
                               createdTime)) {
         return MakeError(http_status, 422, "invalid_time",
                          "created must be a local time like 2026-12-29T10:00");
+      }
+    }
+    if (setAccessed) {
+      if (!ParseLocalDateTime(request.value("accessed", std::string()),
+                              accessedTime)) {
+        return MakeError(http_status, 422, "invalid_time",
+                         "accessed must be a local time like 2026-12-29T10:00");
       }
     }
     if (setModified) {
@@ -1360,8 +1549,9 @@ nlohmann::json LocalHub::TimeAttributes(const nlohmann::json& request,
       continue;
     }
     FILETIME currentCreated{};
+    FILETIME currentAccessed{};
     FILETIME currentModified{};
-    if (!ReadFileTimes(path, currentCreated, currentModified)) {
+    if (!ReadFileTimes(path, currentCreated, currentAccessed, currentModified)) {
       if (preview) {
         items.push_back({{"path", path},
                          {"name", PathToUtf8(Utf8ToPath(path).filename())},
@@ -1374,20 +1564,34 @@ nlohmann::json LocalHub::TimeAttributes(const nlohmann::json& request,
       continue;
     }
     if (preview) {
-      items.push_back({{"path", path},
-                       {"name", PathToUtf8(Utf8ToPath(path).filename())},
-                       {"is_directory", IsDirectory(Utf8ToPath(path))},
-                       {"exists", true},
-                       {"created", FormatLocalFileTime(currentCreated)},
-                       {"modified", FormatLocalFileTime(currentModified)}});
+        items.push_back({{"path", path},
+                         {"name", PathToUtf8(Utf8ToPath(path).filename())},
+                         {"is_directory", IsDirectory(Utf8ToPath(path))},
+                         {"exists", true},
+                         {"created", FormatLocalFileTime(currentCreated)},
+                         {"accessed", FormatLocalFileTime(currentAccessed)},
+                         {"modified", FormatLocalFileTime(currentModified)},
+                         {"readonly",
+                          (GetFileAttributesW(Utf8ToPath(path).c_str()) &
+                           FILE_ATTRIBUTE_READONLY) != 0},
+                         {"hidden",
+                          (GetFileAttributesW(Utf8ToPath(path).c_str()) &
+                           FILE_ATTRIBUTE_HIDDEN) != 0}});
       continue;
     }
-    if (WriteFileTimes(path, setCreated, createdTime, setModified,
-                       modifiedTime)) {
+    bool ok = true;
+    if (timeChanged) {
+      ok = WriteFileTimes(path, setCreated, createdTime, setAccessed,
+                          accessedTime, setModified, modifiedTime);
+    }
+    if (ok && attributeChanged) {
+      ok = WriteFileAttributes(path, readonlyState, hiddenState);
+    }
+    if (ok) {
       ++updated;
     } else {
       failed.push_back(
-          {{"path", path}, {"message", "could not update time attributes"}});
+          {{"path", path}, {"message", "could not update time or file attributes"}});
     }
   }
   if (preview) {
@@ -1477,8 +1681,9 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
     if (includePath) row.push_back(path);
     if (includeCreated || includeModified) {
       FILETIME createdTime{};
+      FILETIME accessedTime{};
       FILETIME modifiedTime{};
-      if (!ReadFileTimes(path, createdTime, modifiedTime)) {
+      if (!ReadFileTimes(path, createdTime, accessedTime, modifiedTime)) {
         if (includeCreated) row.push_back("");
         if (includeModified) row.push_back("");
       } else {
@@ -1543,6 +1748,7 @@ nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,
       request.value("separator", std::string("-"));
   const std::string position =
       request.value("position", std::string("prefix"));
+  const std::string kind = request.value("kind", std::string("folder"));
   if (count < 1 || count > 1000) {
     return MakeError(http_status, 422, "invalid_request",
                      "count must be between 1 and 1000");
@@ -1564,6 +1770,10 @@ nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,
       mode != "time") {
     return MakeError(http_status, 422, "invalid_request",
                      "mode must be number, alpha, random or time");
+  }
+  if (kind != "folder" && kind != "file") {
+    return MakeError(http_status, 422, "invalid_request",
+                     "kind must be folder or file");
   }
   nlohmann::json names = nlohmann::json::array();
   nlohmann::json created = nlohmann::json::array();
@@ -1601,6 +1811,7 @@ nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,
   if (dryRun) {
     return MakeOk(nlohmann::json{
         {"parent", parentText},
+        {"kind", kind},
         {"names", std::move(names)},
     });
   }
@@ -1611,7 +1822,16 @@ nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,
       continue;
     }
     std::error_code error;
-    if (std::filesystem::create_directory(target, error) && !error) {
+    if (kind == "file") {
+      std::ofstream output(target, std::ios::binary | std::ios::trunc);
+      if (output) {
+        output.close();
+        created.push_back(name);
+      } else {
+        return MakeError(http_status, 500, "create_failed",
+                         "could not create file: " + name);
+      }
+    } else if (std::filesystem::create_directory(target, error) && !error) {
       created.push_back(name);
     } else {
       return MakeError(http_status, 500, "mkdir_failed",
@@ -1620,6 +1840,7 @@ nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,
   }
   return MakeOk(nlohmann::json{
       {"parent", parentText},
+      {"kind", kind},
       {"created", std::move(created)},
       {"existing", std::move(existing)},
   });

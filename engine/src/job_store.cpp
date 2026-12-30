@@ -560,4 +560,59 @@ bool JobStore::ClearJobs(int& deleted, std::string& code,
   return true;
 }
 
+bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
+                                      std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  code.clear();
+  message.clear();
+  recovered = 0;
+  if (db_ == nullptr) {
+    code = "db_error";
+    message = "database is not open";
+    return false;
+  }
+  sqlite3* db = static_cast<sqlite3*>(db_);
+  Statement countStatement;
+  if (!Prepare(db, "SELECT COUNT(*) FROM jobs WHERE state = 'running';",
+               countStatement, code, message)) {
+    return false;
+  }
+  if (sqlite3_step(countStatement.handle) == SQLITE_ROW) {
+    recovered = sqlite3_column_int(countStatement.handle, 0);
+  }
+  if (recovered == 0) {
+    return true;
+  }
+  if (!ExecLocked("BEGIN IMMEDIATE;", code, message)) {
+    return false;
+  }
+  auto rollback = [&]() {
+    std::string ignoredCode;
+    std::string ignoredMessage;
+    ExecLocked("ROLLBACK;", ignoredCode, ignoredMessage);
+  };
+  if (!ExecLocked(
+          "UPDATE job_items SET status = 'failed', code = 'interrupted', "
+          "message = 'process exited before this item completed' "
+          "WHERE status = 'pending' AND job_id IN "
+          "(SELECT id FROM jobs WHERE state = 'running');",
+          code, message)) {
+    rollback();
+    return false;
+  }
+  if (!ExecLocked(
+          "UPDATE jobs SET state = CASE WHEN EXISTS (SELECT 1 FROM job_items "
+          "WHERE job_items.job_id = jobs.id AND job_items.status = 'done') "
+          "THEN 'partial' ELSE 'failed' END WHERE state = 'running';",
+          code, message)) {
+    rollback();
+    return false;
+  }
+  if (!ExecLocked("COMMIT;", code, message)) {
+    rollback();
+    return false;
+  }
+  return true;
+}
+
 }  // namespace rh

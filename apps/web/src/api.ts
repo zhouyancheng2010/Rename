@@ -256,6 +256,7 @@ export function scanDirectory(
 export interface OutputOptions {
   mode: "inplace" | "move" | "copy";
   dir?: string;
+  verify_hash?: boolean;
 }
 
 export interface ConflictOptions {
@@ -403,7 +404,10 @@ export interface TimeAttributeItem {
   exists: boolean;
   is_directory?: boolean;
   created?: string;
+  accessed?: string;
   modified?: string;
+  readonly?: boolean;
+  hidden?: boolean;
   error?: string;
 }
 
@@ -411,9 +415,13 @@ export interface TimeAttributeRequest {
   paths: string[];
   preview?: boolean;
   set_created?: boolean;
+  set_accessed?: boolean;
   set_modified?: boolean;
   created?: string;
+  accessed?: string;
   modified?: string;
+  readonly?: "unchanged" | "on" | "off";
+  hidden?: "unchanged" | "on" | "off";
 }
 
 export function timeAttributes(requestBody: TimeAttributeRequest): Promise<
@@ -454,6 +462,7 @@ export function extractNames(body: ExtractRequest): Promise<ExtractResult> {
 export interface MakeFoldersRequest {
   parent: string;
   name: string;
+  kind?: "folder" | "file";
   count: number;
   start?: number;
   step?: number;
@@ -468,6 +477,7 @@ export interface MakeFoldersRequest {
 
 export interface MakeFoldersResult {
   parent: string;
+  kind?: "folder" | "file";
   names?: { name: string; exists: boolean }[];
   created?: string[];
   existing?: string[];
