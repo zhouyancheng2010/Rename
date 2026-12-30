@@ -63,24 +63,32 @@
       <RegistryValue Root="HKCU" Key="Software\RenameHub" Name="AppPath" Type="string" Value="[INSTALLFOLDER]RenameHub.exe" />
       <RemoveRegistryKey Root="HKLM" Key="Software\RenameHub" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKCU" Key="Software\RenameHub" Action="removeOnUninstall" />
-      <!-- Clean stale per-user registrations left by earlier manual regsvr32 runs. -->
-      <RemoveRegistryKey Root="HKCU" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKCU" Key="Software\Classes\*\shell\RenameHub" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\RenameHub" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKCU" Key="Software\Classes\Drive\shell\RenameHub" Action="removeOnInstall" />
-      <!-- Context menu is opt-in for now; clean stale keys from earlier builds. -->
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Action="removeOnInstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Action="removeOnUninstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Action="removeOnUninstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Action="removeOnUninstall" />
-      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Action="removeOnUninstall" />
+      <!-- Stale HKLM/HKCU context-menu keys are cleaned by the
+           CleanContextMenu/CleanContextMenuUser custom actions before this
+           component writes the fresh HKLM registration below. -->
       <RemoveRegistryKey Root="HKCU" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKCU" Key="Software\Classes\*\shell\RenameHub" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\RenameHub" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKCU" Key="Software\Classes\Drive\shell\RenameHub" Action="removeOnUninstall" />
+    </Component>
+
+    <Component Id="ContextMenuRegistration" Directory="INSTALLFOLDER" Guid="4E9B8C73-BF5D-4A0E-83D6-7A8B9C0D1E2F">
+      <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Type="string" Value="RenameHub Shell Extension" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}\InprocServer32" Type="string" Value="[INSTALLFOLDER]RenameHubShellExt.dll" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}\InprocServer32" Name="ThreadingModel" Type="string" Value="Apartment" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Action="removeOnUninstall" />
+      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Action="removeOnUninstall" />
+      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Action="removeOnUninstall" />
+      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Action="removeOnUninstall" />
     </Component>
 
     <Component Id="ApplicationShortcut" Directory="ApplicationProgramsFolder" Guid="5F0C9D84-C06E-4B1F-94E7-8B9C0D1E2F30">
@@ -133,17 +141,39 @@
       Impersonate="no"
       Return="ignore"
     />
+    <!-- Remove stale HKLM/HKCU context-menu registrations (earlier builds and
+         manual regsvr32 runs) before WriteRegistryValues writes the fresh
+         registration. -->
+    <CustomAction
+      Id="CleanContextMenu"
+      Directory="SystemFolder"
+      ExeCommand='"[SystemFolder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "[INSTALLFOLDER]scripts\renamehub-service.ps1" -Action UnregisterContextMenu -Scope Machine'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore"
+    />
+    <CustomAction
+      Id="CleanContextMenuUser"
+      Directory="SystemFolder"
+      ExeCommand='"[SystemFolder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "[INSTALLFOLDER]scripts\renamehub-service.ps1" -Action UnregisterContextMenu -Scope User'
+      Execute="deferred"
+      Impersonate="yes"
+      Return="ignore"
+    />
 
     <Feature Id="MainFeature" Title="RenameHub" Level="1">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentRef Id="ServiceComponent" />
       <ComponentRef Id="AppRegistration" />
+      <ComponentRef Id="ContextMenuRegistration" />
       <ComponentRef Id="ApplicationShortcut" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
     <InstallExecuteSequence>
       <Custom Action="ConfigureService" After="InstallServices" Condition='NOT REMOVE~="ALL"' />
+      <Custom Action="CleanContextMenu" Before="WriteRegistryValues" Condition='NOT REMOVE~="ALL"' />
+      <Custom Action="CleanContextMenuUser" Before="WriteRegistryValues" Condition='NOT REMOVE~="ALL"' />
       <Custom Action="StopProcesses" Before="RemoveFiles" Condition='Installed OR REMOVE~="ALL" OR WIX_UPGRADE_DETECTED' />
     </InstallExecuteSequence>
 
