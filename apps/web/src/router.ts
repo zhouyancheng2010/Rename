@@ -15,6 +15,8 @@ declare module "vue-router" {
     title: string;
     subtitle: string;
     tool?: ToolMode;
+    /** Renders the full-height workbench layout without the subpage header. */
+    workspace?: boolean;
   }
 }
 
@@ -83,6 +85,39 @@ const toolRoutes: Array<{
   },
 ];
 
+const workspaceRoutes: RouteRecordRaw[] = [
+  {
+    path: "/collect",
+    name: "collect",
+    component: () => import("./views/CollectView.vue"),
+    meta: {
+      title: "收集最新版本",
+      subtitle: "按型号或名称分组，保留每组最新的文件并移动/复制到输出目录",
+      workspace: true,
+    },
+  },
+  {
+    path: "/flatten",
+    name: "flatten",
+    component: () => import("./views/FlattenView.vue"),
+    meta: {
+      title: "展平整理",
+      subtitle: "递归扫描文件夹，把子文件夹中的文件展平到同一输出目录",
+      workspace: true,
+    },
+  },
+  {
+    path: "/move-copy",
+    name: "move-copy",
+    component: () => import("./views/MoveCopyView.vue"),
+    meta: {
+      title: "批量移动/复制",
+      subtitle: "把选中的文件与文件夹整体移动或复制到同一输出目录",
+      workspace: true,
+    },
+  },
+];
+
 const routes: RouteRecordRaw[] = [
   { path: "/", redirect: "/files" },
   ...toolRoutes.map((route) => ({
@@ -95,6 +130,7 @@ const routes: RouteRecordRaw[] = [
       tool: route.tool,
     },
   })),
+  ...workspaceRoutes,
   {
     path: "/jobs",
     name: "jobs",

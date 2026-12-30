@@ -3,7 +3,10 @@ import { computed, onMounted, ref, watch, type Component } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
 import {
   Clock,
+  Collection,
+  CopyDocument,
   Document,
+  Filter,
   Files,
   Folder,
   FolderAdd,
@@ -48,7 +51,7 @@ const healthTooltip = computed(() => {
 });
 
 const versionLabel = computed(() => (health.value?.version ? `v${health.value.version}` : "v0.1.0"));
-const isToolRoute = computed(() => Boolean(route.meta.tool));
+const usesWorkbenchLayout = computed(() => Boolean(route.meta.tool) || Boolean(route.meta.workspace));
 
 const pageTitle = computed(() => {
   if (route.name === "jobs") return t("page.jobs.title");
@@ -71,6 +74,9 @@ const TOOL_LINKS: Array<{ to: string; labelKey: MessageKey; icon: Component }> =
   { to: "/extract/files", labelKey: "nav.extractFiles", icon: Document },
   { to: "/extract/folders", labelKey: "nav.extractFolders", icon: FolderOpened },
   { to: "/mkdir", labelKey: "nav.mkdir", icon: FolderAdd },
+  { to: "/collect", labelKey: "nav.collect", icon: Collection },
+  { to: "/flatten", labelKey: "nav.flatten", icon: Filter },
+  { to: "/move-copy", labelKey: "nav.moveCopy", icon: CopyDocument },
 ];
 
 async function refreshJobCount() {
@@ -168,7 +174,7 @@ watch(
       </aside>
 
       <main class="app-main">
-        <template v-if="isToolRoute">
+        <template v-if="usesWorkbenchLayout">
           <RouterView v-slot="{ Component }">
             <component :is="Component" :key="route.name" />
           </RouterView>
@@ -206,3 +212,30 @@ watch(
     </footer>
   </div>
 </template>
+
+<style scoped>
+/* Keep the full tool list, including job history and settings, visible in the
+   690-762px tall viewport of a 1366x768 or 1120x800 laptop window. */
+@media (max-height: 840px) and (min-width: 901px) {
+  .rail-nav {
+    gap: 1px;
+  }
+
+  .rail-item {
+    gap: 3px;
+    padding: 6px 4px 5px;
+  }
+
+  .rail-icon {
+    font-size: 19px;
+  }
+
+  .rail-label {
+    line-height: 1.2;
+  }
+
+  .rail-nav-secondary {
+    padding-top: 6px;
+  }
+}
+</style>

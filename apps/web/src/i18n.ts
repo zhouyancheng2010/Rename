@@ -20,6 +20,9 @@ const zh = {
   "nav.extractFiles": "提取文件名称",
   "nav.extractFolders": "提取文件夹名称",
   "nav.mkdir": "批量新建文件夹",
+  "nav.collect": "收集最新版本",
+  "nav.flatten": "展平整理",
+  "nav.moveCopy": "批量移动/复制",
   "nav.jobs": "任务记录",
   "nav.settings": "设置",
 
@@ -133,6 +136,9 @@ const en: Record<MessageKey, string> = {
   "nav.extractFiles": "Extract File Names",
   "nav.extractFolders": "Extract Folder Names",
   "nav.mkdir": "New Folders",
+  "nav.collect": "Collect Latest",
+  "nav.flatten": "Flatten",
+  "nav.moveCopy": "Move / Copy",
   "nav.jobs": "Job History",
   "nav.settings": "Settings",
 

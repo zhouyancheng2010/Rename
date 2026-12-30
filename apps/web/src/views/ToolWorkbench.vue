@@ -54,7 +54,7 @@ import {
 } from "../api";
 import RuleSummary from "../components/RuleSummary.vue";
 import { findPreset, RULE_PRESETS, type PresetRule, type RulePreset } from "../presets";
-import { describeCode, errorText, formatBytes, getParentPath, planStatusLabel, planStatusType, shortenId, stateLabel } from "../utils";
+import { describeCode, errorText, formatBytes, formatFileTime, getParentPath, planStatusLabel, planStatusType, shortenId, stateLabel } from "../utils";
 import type { ToolMode } from "../router";
 
 const route = useRoute();
@@ -111,7 +111,8 @@ interface BatchItem {
   path: string;
   name: string;
   is_directory: boolean;
-  size?: number;
+  size: number;
+  modified_filetime: number;
 }
 
 const items = ref<BatchItem[]>([]);
@@ -126,6 +127,51 @@ function baseName(path: string): string {
   return index >= 0 ? trimmed.slice(index + 1) : trimmed;
 }
 
+function finiteOrZero(value: unknown): number {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+interface BatchItemMeta {
+  name?: string;
+  is_directory?: boolean;
+  size?: number;
+  modified_filetime?: number;
+}
+
+function makeBatchItem(
+  path: string,
+  isDirectory: boolean,
+  meta?: BatchItemMeta,
+): BatchItem {
+  return {
+    path,
+    name: meta?.name ?? baseName(path),
+    is_directory: meta?.is_directory ?? isDirectory,
+    size: finiteOrZero(meta?.size),
+    modified_filetime: finiteOrZero(meta?.modified_filetime),
+  };
+}
+
+// Directory listings (`/fs/list`, `/fs/scan`) include size and a Windows
+// FILETIME for the last write; keep both so the list can sort by them.
+// `statPath` does not return these fields, so manually picked paths keep 0.
+function batchItemFromEntry(entry: DirectoryEntry, isDirectory = entry.is_directory): BatchItem {
+  return makeBatchItem(entry.path, isDirectory, {
+    name: entry.name,
+    is_directory: isDirectory,
+    size: entry.size,
+    modified_filetime: entry.modified_filetime,
+  });
+}
+
+function itemMeta(item: BatchItem): string {
+  const parts: string[] = [];
+  if (item.modified_filetime > 0) parts.push(formatFileTime(item.modified_filetime));
+  if (!item.is_directory || item.size > 0) parts.push(formatBytes(item.size));
+  return parts.join(" · ");
+}
+
 function addBatchItems(additions: BatchItem[]) {
   const known = new Set(items.value.map((item) => item.path.toLowerCase()));
   for (const addition of additions) {
@@ -136,18 +182,23 @@ function addBatchItems(additions: BatchItem[]) {
   resultText.value = "";
 }
 
-async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-files" | "auto") {
+async function addPaths(
+  paths: string[],
+  hint?: "file" | "folder" | "folder-files" | "auto",
+  metaByPath?: Map<string, BatchItemMeta>,
+) {
   if (paths.length === 0) return;
   const kind = hint || "auto";
   const additions: BatchItem[] = [];
   const toast = ElMessage;
+  const metaFor = (path: string) => metaByPath?.get(path);
   if (kind === "file") {
     for (const path of paths) {
-      additions.push({ path, name: baseName(path), is_directory: false });
+      additions.push(makeBatchItem(path, false, metaFor(path)));
     }
   } else if (kind === "folder") {
     for (const path of paths) {
-      additions.push({ path, name: baseName(path), is_directory: true });
+      additions.push(makeBatchItem(path, true, metaFor(path)));
     }
   } else if (kind === "folder-files") {
     for (const path of paths) {
@@ -155,7 +206,7 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
         if (includeSubfolders.value) {
           const result = await scanDirectory(path, true, true, false, 5000);
           for (const entry of result.entries) {
-            additions.push({ path: entry.path, name: entry.name, is_directory: false });
+            additions.push(batchItemFromEntry(entry, false));
           }
           if (result.has_more) {
             toast.warning("子文件夹内容较多，仅添加了前 5000 项");
@@ -164,7 +215,7 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
           const page = await listDirectory(path, 0, 1000);
           for (const entry of page.entries) {
             if (!entry.is_directory) {
-              additions.push({ path: entry.path, name: entry.name, is_directory: false });
+              additions.push(batchItemFromEntry(entry, false));
             }
           }
         }
@@ -174,21 +225,24 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
     }
   } else {
     for (const path of paths) {
-      let isDirectory = false;
-      try {
-        const stat = await statPath(path);
-        isDirectory = stat.is_directory;
-      } catch {
-        isDirectory = false;
+      const meta = metaFor(path);
+      let isDirectory = meta?.is_directory ?? false;
+      if (!meta) {
+        try {
+          const stat = await statPath(path);
+          isDirectory = stat.is_directory;
+        } catch {
+          isDirectory = false;
+        }
       }
       if (isFolderMode.value) {
         if (isDirectory) {
-          additions.push({ path, name: baseName(path), is_directory: true });
+          additions.push(makeBatchItem(path, true, meta));
           if (includeSubfolders.value) {
             try {
               const result = await scanDirectory(path, true, false, true, 5000);
               for (const entry of result.entries) {
-                additions.push({ path: entry.path, name: entry.name, is_directory: true });
+                additions.push(batchItemFromEntry(entry, true));
               }
             } catch {
               // Ignore unreadable directories.
@@ -196,16 +250,12 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
           }
         }
       } else if (isMixed.value) {
-        additions.push({ path, name: baseName(path), is_directory: isDirectory });
+        additions.push(makeBatchItem(path, isDirectory, meta));
         if (isDirectory && includeSubfolders.value) {
           try {
             const result = await scanDirectory(path, true, true, true, 5000);
             for (const entry of result.entries) {
-              additions.push({
-                path: entry.path,
-                name: entry.name,
-                is_directory: entry.is_directory,
-              });
+              additions.push(batchItemFromEntry(entry));
             }
           } catch {
             // Ignore unreadable directories.
@@ -216,13 +266,13 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
           if (includeSubfolders.value) {
             const result = await scanDirectory(path, true, true, false, 5000);
             for (const entry of result.entries) {
-              additions.push({ path: entry.path, name: entry.name, is_directory: false });
+              additions.push(batchItemFromEntry(entry, false));
             }
           } else {
             const page = await listDirectory(path, 0, 1000);
             for (const entry of page.entries) {
               if (!entry.is_directory) {
-                additions.push({ path: entry.path, name: entry.name, is_directory: false });
+                additions.push(batchItemFromEntry(entry, false));
               }
             }
           }
@@ -230,7 +280,7 @@ async function addPaths(paths: string[], hint?: "file" | "folder" | "folder-file
           // Ignore unreadable directories.
         }
       } else {
-        additions.push({ path, name: baseName(path), is_directory: false });
+        additions.push(makeBatchItem(path, false, meta));
       }
     }
   }
@@ -243,10 +293,102 @@ function removeItem(path: string) {
 
 function clearItems() {
   items.value = [];
+  resetListOrder();
   lastJob.value = null;
   resultText.value = "";
   extractResult.value = null;
 }
+
+/* ------------------------- sort & sampling -------------------------- */
+
+type SortMode = "manual" | "name" | "natural" | "modified" | "size";
+
+const SORT_MODES: Array<{ value: SortMode; label: string }> = [
+  { value: "manual", label: "手动（添加顺序）" },
+  { value: "name", label: "名称（A→Z）" },
+  { value: "natural", label: "自然顺序" },
+  { value: "modified", label: "修改时间（新→旧）" },
+  { value: "size", label: "大小（大→小）" },
+];
+
+// Default is "manual" so the list keeps the exact order items were added in,
+// preserving numbering/import order for existing flows.
+const sortMode = ref<SortMode>("manual");
+// Empty or "全部"/"all" means no sampling; otherwise only the first N sorted
+// items are displayed, previewed, executed and exported.
+const sampleInput = ref("");
+
+function resetListOrder() {
+  sortMode.value = "manual";
+  sampleInput.value = "";
+}
+
+const sampleRequested = computed(() => {
+  const raw = sampleInput.value.trim();
+  return raw.length > 0 && raw !== "全部" && raw.toLowerCase() !== "all";
+});
+
+const sampleLimit = computed(() => {
+  const raw = sampleInput.value.trim();
+  if (!raw || raw === "全部" || raw.toLowerCase() === "all") return 0;
+  if (!/^\d+$/.test(raw)) return 0;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+});
+
+const sampleInvalid = computed(() => sampleRequested.value && sampleLimit.value === 0);
+
+function compareItemNames(left: BatchItem, right: BatchItem, natural: boolean): number {
+  return left.name.localeCompare(right.name, "zh-CN", {
+    numeric: natural,
+    sensitivity: "base",
+  });
+}
+
+// Sorting never mutates `items`; it derives a view. Ties fall back to the
+// original add order so results are stable across re-renders.
+const orderedItems = computed<BatchItem[]>(() => {
+  const indexed = items.value.map((item, index) => ({ item, index }));
+  const mode = sortMode.value;
+  if (mode === "manual") return indexed.map((entry) => entry.item);
+  indexed.sort((left, right) => {
+    let result = 0;
+    if (mode === "name") {
+      result = compareItemNames(left.item, right.item, false);
+    } else if (mode === "natural") {
+      result = compareItemNames(left.item, right.item, true);
+    } else if (mode === "modified") {
+      result = (right.item.modified_filetime || 0) - (left.item.modified_filetime || 0);
+    } else if (mode === "size") {
+      result = (right.item.size || 0) - (left.item.size || 0);
+    }
+    return result !== 0 ? result : left.index - right.index;
+  });
+  return indexed.map((entry) => entry.item);
+});
+
+// Single source of truth for list display, live preview, execute and export.
+const effectiveItems = computed<BatchItem[]>(() => {
+  const ordered = orderedItems.value;
+  const limit = sampleLimit.value;
+  return limit > 0 ? ordered.slice(0, limit) : ordered;
+});
+
+const sampleReduced = computed(
+  () => sampleLimit.value > 0 && sampleLimit.value < items.value.length,
+);
+
+const sampleNotice = computed(() => {
+  const limit = sampleLimit.value;
+  const total = items.value.length;
+  if (limit <= 0 || total === 0) return "";
+  if (limit >= total) return `抽样 ${limit} 项 ≥ 当前 ${total} 项，将处理全部`;
+  return `已按前 ${limit} 项处理（共 ${total} 项）`;
+});
+
+const sampleInvalidNotice = computed(() =>
+  sampleInvalid.value ? "抽样数量请输入正整数 N 或“全部”" : "",
+);
 
 async function undoLast() {
   if (!lastJob.value) return;
@@ -361,7 +503,7 @@ async function applyPickedPaths(
       try {
         const result = await scanDirectory(folder, true, true, false, 5000);
         for (const entry of result.entries) {
-          additions.push({ path: entry.path, name: entry.name, is_directory: false });
+          additions.push(batchItemFromEntry(entry, false));
         }
         if (result.has_more) {
           ElMessage.warning("子文件夹内容较多，仅添加了前 5000 项");
@@ -376,7 +518,7 @@ async function applyPickedPaths(
   if (includeSubfolders.value && modeValue === "folder") {
     const additions: BatchItem[] = [];
     for (const folder of picked) {
-      additions.push({ path: folder, name: baseName(folder), is_directory: true });
+      additions.push(makeBatchItem(folder, true));
       try {
         const result = await scanDirectory(
           folder,
@@ -386,11 +528,7 @@ async function applyPickedPaths(
           5000,
         );
         for (const entry of result.entries) {
-          additions.push({
-            path: entry.path,
-            name: entry.name,
-            is_directory: entry.is_directory,
-          });
+          additions.push(batchItemFromEntry(entry));
         }
         if (result.has_more) {
           ElMessage.warning("子文件夹内容较多，仅添加了前 5000 项");
@@ -516,6 +654,19 @@ function browserClose() {
   browser.open = false;
 }
 
+function browserEntryMeta(): Map<string, BatchItemMeta> {
+  const meta = new Map<string, BatchItemMeta>();
+  for (const entry of browser.entries) {
+    meta.set(entry.path, {
+      name: entry.name,
+      is_directory: entry.is_directory,
+      size: entry.size,
+      modified_filetime: entry.modified_filetime,
+    });
+  }
+  return meta;
+}
+
 async function browserConfirm() {
   if (browser.mode === "dir-pick") {
     const target = browser.path;
@@ -537,7 +688,7 @@ async function browserConfirm() {
       ElMessage.warning("请先勾选要添加的文件");
       return;
     }
-    await addPaths(Array.from(browser.selected), "file");
+    await addPaths(Array.from(browser.selected), "file", browserEntryMeta());
   } else if (browser.mode === "folder") {
     const picked = Array.from(browser.selected);
     if (picked.length === 0 && browser.path) picked.push(browser.path);
@@ -545,7 +696,7 @@ async function browserConfirm() {
       ElMessage.warning("请先勾选要添加的文件夹");
       return;
     }
-    await addPaths(picked, "folder");
+    await addPaths(picked, "folder", browserEntryMeta());
   } else if (browser.mode === "folder-files") {
     const picked = Array.from(browser.selected);
     if (picked.length === 0 && browser.path) picked.push(browser.path);
@@ -1207,7 +1358,9 @@ function scrollToPreview() {
 async function runLivePreview() {
   window.clearTimeout(livePreviewTimer);
   const sequence = ++livePreviewSequence;
-  const paths = items.value.map((item) => item.path);
+  // Preview always follows the effective (sorted + sampled) list and order.
+  const sourceItems = effectiveItems.value;
+  const paths = sourceItems.map((item) => item.path);
   if (paths.length === 0) {
     preview.loading = false;
     preview.error = "";
@@ -1223,14 +1376,14 @@ async function runLivePreview() {
     preview.rules = [];
     preview.ruleSource = "";
     preview.editable = false;
-    preview.rows = items.value.map((item) => ({
+    preview.rows = sourceItems.map((item) => ({
       source: item.path,
       old: item.name,
       new: "导出",
       status: "ready",
-      reason: "将写入导出文件",
+      reason: `将写入 ${extractFormatLabel.value} 导出文件`,
     }));
-    preview.summary = { ready: items.value.length, conflict: 0, error: 0, unchanged: 0, skipped: 0 };
+    preview.summary = { ready: sourceItems.length, conflict: 0, error: 0, unchanged: 0, skipped: 0 };
     return;
   }
   preview.loading = true;
@@ -1405,6 +1558,10 @@ async function executeRename() {
     ElMessage.warning(`请先添加要改名的${itemNoun.value}`);
     return;
   }
+  if (sampleInvalid.value) {
+    ElMessage.warning(sampleInvalidNotice.value);
+    return;
+  }
   if (
     rename.tab === "clean" &&
     rename.cleanMode === "regex_replace" &&
@@ -1454,9 +1611,12 @@ async function executeRename() {
   }
   const actionLabel =
     rename.saveMode === "move" ? "改名并移动" : rename.saveMode === "copy" ? "改名并另存" : "改名";
+  const sampleSuffix = sampleReduced.value
+    ? `（${sampleNotice.value}）`
+    : "";
   try {
     await ElMessageBox.confirm(
-      `将执行 ${preview.summary.ready} 项${actionLabel}${rename.saveMode === "inplace" ? "" : `，目标目录：${rename.saveDir.trim()}`}。执行后可撤销，是否继续？`,
+      `将执行 ${preview.summary.ready} 项${actionLabel}${sampleSuffix}${rename.saveMode === "inplace" ? "" : `，目标目录：${rename.saveDir.trim()}`}。执行后可撤销，是否继续？`,
       "确认执行改名",
       {
         confirmButtonText: "执行改名",
@@ -1468,7 +1628,7 @@ async function executeRename() {
   } catch {
     return;
   }
-  const paths = items.value.map((item) => item.path);
+  const paths = effectiveItems.value.map((item) => item.path);
   applying.value = true;
   try {
     const job = await applyChanges(
@@ -1485,6 +1645,7 @@ async function executeRename() {
       resultText.value = `已完成 ${job.summary.done ?? 0} 项${actionLabel}${job.summary.unchanged ? `，${job.summary.unchanged} 项未变化` : ""}`;
       ElMessage.success(resultText.value);
       items.value = [];
+      resetListOrder();
       preview.overrides = {};
     } else if (job.state === "partial") {
       resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
@@ -1523,6 +1684,10 @@ async function executeTime() {
     ElMessage.warning(`请先添加要修改时间属性的${itemNoun.value}`);
     return;
   }
+  if (sampleInvalid.value) {
+    ElMessage.warning(sampleInvalidNotice.value);
+    return;
+  }
   const attributeChanged =
     timeForm.readonly !== "unchanged" || timeForm.hidden !== "unchanged";
   if (
@@ -1546,15 +1711,16 @@ async function executeTime() {
     return;
   }
   try {
+    const sampleSuffix = sampleReduced.value ? `（${sampleNotice.value}）` : "";
     await ElMessageBox.confirm(
-      `将修改 ${preview.summary.ready} 项${itemNoun.value}的时间或文件属性；修改后不可撤销，是否继续？`,
+      `将修改 ${preview.summary.ready} 项${itemNoun.value}的时间或文件属性${sampleSuffix}；修改后不可撤销，是否继续？`,
       "确认修改属性",
       { confirmButtonText: "应用修改", cancelButtonText: "取消", type: "warning" },
     );
   } catch {
     return;
   }
-  const paths = items.value.map((item) => item.path);
+  const paths = effectiveItems.value.map((item) => item.path);
   applying.value = true;
   try {
     const requestBody: {
@@ -1599,6 +1765,24 @@ async function executeTime() {
 
 /* ----------------------------- extract flow ------------------------- */
 
+const EXTRACT_FORMATS = [
+  {
+    value: "csv",
+    label: "CSV（Excel 可直接打开）",
+    hint: "导出为 UTF-8 CSV（含 BOM），可直接用 Excel/WPS 打开。",
+  },
+  {
+    value: "txt",
+    label: "TXT（制表符分隔，UTF-8）",
+    hint: "导出为 UTF-8 TXT（含 BOM，制表符分隔），可用 Excel/WPS 导入或用文本编辑器打开。",
+  },
+  {
+    value: "xlsx",
+    label: "XLSX（Excel/WPS 工作簿）",
+    hint: "导出为 XLSX 工作簿（首个工作表，所有列以文本写入），可直接用 Excel/WPS 打开。",
+  },
+] as const;
+
 const extract = reactive({
   includeExtension: true,
   includePath: false,
@@ -1611,6 +1795,32 @@ const extract = reactive({
 const extractResult = ref<ExtractResult | null>(null);
 const extracting = ref(false);
 
+const extractFormatLabel = computed(() => {
+  const format = (extract.format || "csv").toLowerCase();
+  return format === "txt" ? "TXT" : format === "xlsx" ? "XLSX" : "CSV";
+});
+
+const extractHint = computed(
+  () =>
+    EXTRACT_FORMATS.find((item) => item.value === extract.format)?.hint ??
+    EXTRACT_FORMATS[0].hint,
+);
+
+function extractFormatFromFile(file: string): string {
+  const dot = file.lastIndexOf(".");
+  const extension = dot >= 0 ? file.slice(dot + 1).toLowerCase() : "";
+  if (extension === "txt") return "TXT";
+  if (extension === "xlsx") return "XLSX";
+  if (extension === "csv") return "CSV";
+  return extractFormatLabel.value;
+}
+
+// The banner always describes the file that was actually written, derived
+// from its extension rather than the currently selected dropdown value.
+const extractResultFormat = computed(() =>
+  extractResult.value ? extractFormatFromFile(extractResult.value.file) : extractFormatLabel.value,
+);
+
 async function startExtract() {
   if (items.value.length === 0) {
     ElMessage.warning(`请先添加要提取的${itemNoun.value}`);
@@ -1620,10 +1830,15 @@ async function startExtract() {
     ElMessage.warning("请填写输出目录");
     return;
   }
+  if (sampleInvalid.value) {
+    ElMessage.warning(sampleInvalidNotice.value);
+    return;
+  }
   extracting.value = true;
   try {
+    const format = (extract.format || "csv").toLowerCase();
     const result = await extractNames({
-      paths: items.value.map((item) => item.path),
+      paths: effectiveItems.value.map((item) => item.path),
       include_extension: extract.includeExtension && !isFolderMode.value,
       include_path: extract.includePath,
       include_created: extract.includeCreated,
@@ -1631,10 +1846,11 @@ async function startExtract() {
       kind: isFolderMode.value ? "folder" : "file",
       output_dir: extract.outputDir.trim(),
       file_name: extract.fileName.trim() || (isFolderMode.value ? "文件夹名称提取" : "文件名提取"),
-      format: "csv",
+      format,
     });
     extractResult.value = result;
-    resultText.value = `已导出 ${result.count} 条记录`;
+    const sampleSuffix = sampleReduced.value ? ` · ${sampleNotice.value}` : "";
+    resultText.value = `已导出 ${result.count} 条记录（${extractFormatFromFile(result.file)}）${sampleSuffix}`;
     ElMessage.success(resultText.value);
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -1884,6 +2100,7 @@ async function applySelectionFromHub() {
       // A new Explorer handoff replaces the current list so a second
       // right-click action does not silently merge with old items.
       items.value = [];
+      resetListOrder();
       lastJob.value = null;
       resultText.value = "";
       extractResult.value = null;
@@ -1900,21 +2117,17 @@ async function applyPathFromRoute() {
   try {
     const page = await listDirectory(path, 0, 1000);
     if (isMixed.value) {
-      const all: BatchItem[] = page.entries.map((entry) => ({
-        path: entry.path,
-        name: entry.name,
-        is_directory: entry.is_directory,
-      }));
+      const all: BatchItem[] = page.entries.map((entry) => batchItemFromEntry(entry));
       addBatchItems(all);
     } else if (isFolderMode.value) {
       const folders: BatchItem[] = page.entries
         .filter((entry) => entry.is_directory)
-        .map((entry) => ({ path: entry.path, name: entry.name, is_directory: true }));
+        .map((entry) => batchItemFromEntry(entry, true));
       addBatchItems(folders);
     } else {
       const files: BatchItem[] = page.entries
         .filter((entry) => !entry.is_directory)
-        .map((entry) => ({ path: entry.path, name: entry.name, is_directory: false }));
+        .map((entry) => batchItemFromEntry(entry, false));
       addBatchItems(files);
     }
   } catch {
@@ -1984,6 +2197,7 @@ watch(
 
 watch(
   () => [
+    rename.tab,
     rename.customName,
     rename.insertPosition,
     rename.insertText,
@@ -2038,7 +2252,10 @@ watch(
     rename.cleanTrimMode,
   ],
   () => {
-    if (presetRules.value) {
+    // Switching tabs is a settings change too: a template only stays active
+    // while its own "模板" tab is shown, so moving to another tab falls back
+    // to manual rules; switching to "模板" (e.g. while applying one) keeps it.
+    if (presetRules.value && rename.tab !== "templates") {
       presetRules.value = null;
       presetName.value = "";
     }
@@ -2059,10 +2276,37 @@ watch(
 watch(
   items,
   () => {
+    if (items.value.length === 0) {
+      resetListOrder();
+    }
     preview.overrides = {};
     scheduleLivePreview();
   },
   { deep: true },
+);
+
+// Sorting and sampling redefine the effective list, so recompute immediately
+// and drop any stale preview rows. Per-item overrides are keyed by source
+// path and intentionally survive re-ordering/sampling.
+watch([sortMode, sampleLimit], () => {
+  window.clearTimeout(livePreviewTimer);
+  preview.rows = [];
+  preview.summary = { ...EMPTY_SUMMARY };
+  if (isMkdir.value) return;
+  void runLivePreview();
+});
+
+watch(
+  () => extract.format,
+  () => {
+    extractResult.value = null;
+    if (isExtract.value && resultText.value.startsWith("已导出")) {
+      resultText.value = "";
+    }
+    if (isExtract.value && items.value.length > 0) {
+      void runLivePreview();
+    }
+  },
 );
 
 watch(
@@ -2141,9 +2385,36 @@ function clearPreset() {
 
         <div v-if="isExtract && extractResult" class="result-banner is-info">
           <el-icon><Document /></el-icon>
+          <span class="extract-format-tag">{{ extractResultFormat }}</span>
           <span class="extract-file" :title="extractResult.file">已导出 {{ extractResult.count }} 条 → {{ extractResult.file }}</span>
           <el-button size="small" :icon="CopyDocument" @click="copyText(extractResult.file, '文件路径')">复制路径</el-button>
           <el-button size="small" @click="openOutputFolder">打开目录</el-button>
+        </div>
+
+        <!-- sort & sampling toolbar: drives list, live preview, execute and export -->
+        <div v-if="!isMkdir && items.length > 0" class="list-toolbar">
+          <div class="list-toolbar-main">
+            <label class="toolbar-label" for="sortMode">排序</label>
+            <select id="sortMode" v-model="sortMode" class="toolbar-select" aria-label="列表排序方式">
+              <option v-for="option in SORT_MODES" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+            <label class="toolbar-label" for="sampleCount">抽样</label>
+            <input
+              id="sampleCount"
+              v-model="sampleInput"
+              type="text"
+              class="toolbar-input"
+              inputmode="numeric"
+              placeholder="全部"
+              aria-label="抽样数量（仅前 N 项，留空或输入“全部”处理全部）"
+              title="仅处理前 N 项；留空或输入“全部”处理全部"
+            />
+            <span class="toolbar-hint">仅前 N 项；留空或填“全部”处理全部</span>
+          </div>
+          <div class="list-toolbar-status">
+            <span v-if="sampleNotice" class="sample-notice">{{ sampleNotice }}</span>
+            <span v-else-if="sampleInvalidNotice" class="sample-notice is-warning">{{ sampleInvalidNotice }}</span>
+          </div>
         </div>
 
         <!-- live preview summary (rename / time / extract) -->
@@ -2205,7 +2476,7 @@ function clearPreset() {
             <strong>点击添加 / 拖拽{{ itemNoun }}到此区域</strong>
             <p>
               {{ isFolderMode ? "选择要批量处理的文件夹；" : isMixed ? "可同时选择文件和文件夹，按同一套规则一起改名；" : "选择要批量处理的文件；" }}
-              {{ isExtract ? "提取结果将导出为 CSV 文件。" : isTime ? "添加后会在列表中实时显示新的时间与属性。" : isMixed ? "文件和文件夹可改成同一名称（如文件 报告.pdf 与文件夹 报告）。" : "支持插入、替换、删除、编号与导入名称表；列表实时预览新名称。" }}
+              {{ isExtract ? `提取结果将导出为 ${extractFormatLabel} 文件。` : isTime ? "添加后会在列表中实时显示新的时间与属性。" : isMixed ? "文件和文件夹可改成同一名称（如文件 报告.pdf 与文件夹 报告）。" : "支持插入、替换、删除、编号与导入名称表；列表实时预览新名称。" }}
             </p>
             <div class="empty-actions">
               <el-button v-if="!isFolderMode" type="primary" plain :icon="Plus" @click="openBrowser('file')">添加文件</el-button>
@@ -2226,7 +2497,7 @@ function clearPreset() {
               <span class="col-action">操作</span>
             </div>
             <div
-              v-for="(item, index) in items"
+              v-for="(item, index) in effectiveItems"
               :key="item.path"
               class="batch-row live-row preview-row"
               :class="previewRowClass(item.path)"
@@ -2237,6 +2508,7 @@ function clearPreset() {
                 <span class="old-copy">
                   <span class="name-text" :title="item.name">{{ item.name }}</span>
                   <span class="name-sub" :title="item.path">{{ item.path }}</span>
+                  <span v-if="itemMeta(item)" class="name-meta" :title="itemMeta(item)">{{ itemMeta(item) }}</span>
                 </span>
               </span>
               <span v-if="isTime" class="col-current" :title="previewRowFor(item.path)?.old || ''">{{ previewRowFor(item.path)?.old || "—" }}</span>
@@ -2835,7 +3107,12 @@ function clearPreset() {
               <div class="p-field">
                 <label class="p-label" for="extractFormat">导出格式</label>
                 <el-select id="extractFormat" v-model="extract.format">
-                  <el-option label="CSV（Excel 可直接打开）" value="csv" />
+                  <el-option
+                    v-for="option in EXTRACT_FORMATS"
+                    :key="option.value"
+                    :label="option.label"
+                    :value="option.value"
+                  />
                 </el-select>
               </div>
               <div class="p-field">
@@ -2845,7 +3122,7 @@ function clearPreset() {
                   <el-button @click="openBrowser('dir-pick', undefined, 'extract')">选择</el-button>
                 </div>
               </div>
-              <p class="p-hint">导出为 UTF-8 CSV，可直接用 Excel 打开。</p>
+              <p class="p-hint">{{ extractHint }}</p>
             </div>
           </div>
         </template>
@@ -3116,6 +3393,17 @@ function clearPreset() {
   color: var(--rh-accent-strong);
   background: var(--rh-accent-soft);
   border-color: var(--rh-accent-border);
+}
+
+.result-banner > .extract-format-tag {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 999px;
 }
 
 .result-banner > span {
@@ -4075,6 +4363,90 @@ function clearPreset() {
   background: var(--rh-danger-soft);
 }
 
+/* Sort & sampling toolbar */
+.list-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 7px 10px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 6px;
+}
+
+.list-toolbar-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.toolbar-label {
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.toolbar-select,
+.toolbar-input {
+  height: 28px;
+  padding: 0 8px;
+  color: var(--rh-ink);
+  font-size: 12px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border);
+  border-radius: 6px;
+  outline: none;
+}
+
+.toolbar-select {
+  min-width: 132px;
+  cursor: pointer;
+}
+
+.toolbar-input {
+  width: 84px;
+}
+
+.toolbar-select:focus,
+.toolbar-input:focus {
+  border-color: var(--rh-accent);
+  box-shadow: 0 0 0 2px var(--rh-accent-soft);
+}
+
+.toolbar-hint {
+  color: var(--rh-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.list-toolbar-status {
+  min-width: 0;
+}
+
+.sample-notice {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  color: var(--rh-accent-strong);
+  font-size: 11.5px;
+  white-space: nowrap;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 999px;
+}
+
+.sample-notice.is-warning {
+  color: var(--rh-warning-ink);
+  background: var(--rh-warning-soft);
+  border-color: var(--rh-warning-border);
+}
+
 /* Live preview bar + inline list */
 .live-bar {
   display: flex;
@@ -4175,6 +4547,15 @@ function clearPreset() {
   white-space: nowrap;
 }
 
+.name-meta {
+  overflow: hidden;
+  color: var(--rh-faint);
+  font-size: 10px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .col-new {
   min-width: 0;
 }
@@ -4255,7 +4636,7 @@ function clearPreset() {
   background: var(--rh-row-hover);
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 1120px) {
   .tool-panel {
     width: 360px;
   }
@@ -4314,6 +4695,10 @@ function clearPreset() {
   }
 
   .live-row .name-sub {
+    display: none;
+  }
+
+  .live-row .name-meta {
     display: none;
   }
 }

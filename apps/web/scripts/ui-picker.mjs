@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { formatPreviewRows, waitForLiveRows } from "./ui-preview.mjs";
 
 const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const baseUrl = (process.argv[2] || "http://127.0.0.1:18420").replace(/\/+$/, "");
@@ -48,29 +49,37 @@ try {
   await page.locator(".tool-rail").waitFor({ timeout: 20000 });
   await page.waitForTimeout(500);
 
-  // 添加文件 → native picker bridge
-  await page.getByRole("button", { name: "添加文件" }).first().click();
-  await page.locator(".batch-row:not(.is-head)").first().waitFor({ timeout: 15000 });
-  const fileRows = await page.locator(".batch-row:not(.is-head)").count();
+  // 添加文件 → native picker bridge → live table appears in the main window
+  await page.locator('.center-actions button[aria-label="添加文件"]').click();
+  const fileRows = await waitForLiveRows(page, (rows) => rows.length === 2, {
+    label: "添加 2 个文件后的实时列表",
+  });
   const modalCount = await page.locator(".browser-modal").count();
-  console.log(`PICKER_FILES=${fileRows}`);
+  console.log(`PICKER_FILES=${fileRows.length}`);
+  console.log(`PICKER_FILES_DETAIL=${formatPreviewRows(fileRows)}`);
   console.log(`PICKER_MODAL=${modalCount}`);
-  if (fileRows !== 2) throw new Error(`expected 2 picked files, got ${fileRows}`);
+  if (fileRows.length !== 2) throw new Error(`expected 2 picked files, got ${fileRows.length}`);
+  if (!fileRows.some((row) => row.oldPath === pickedFiles[0])) {
+    throw new Error("picked file path was not added to the live list");
+  }
   if (modalCount !== 0) throw new Error("in-app browser modal should not open when native bridge exists");
 
-  // 混合模式：添加文件夹 → native picker bridge（加入文件夹本身）
+  // 混合模式：添加文件 + 添加文件夹 → native picker bridge（加入文件夹本身）
   await page.goto(`${baseUrl}/#/mixed`, { waitUntil: "load", timeout: 60000 });
   await page.locator(".tool-rail").waitFor({ timeout: 20000 });
   await page.waitForTimeout(500);
-  await page.getByRole("button", { name: "添加文件" }).first().click();
-  await page.locator(".batch-row:not(.is-head)").first().waitFor({ timeout: 15000 });
-  await page.getByRole("button", { name: "添加文件夹" }).first().click();
-  await page.waitForTimeout(700);
-  const rows = await page.locator(".batch-row:not(.is-head)").count();
-  const paths = await page.locator(".batch-row:not(.is-head) .col-path").allInnerTexts();
-  console.log(`PICKER_ROWS=${rows}`);
-  if (rows !== 3) throw new Error(`expected 3 rows after adding folder, got ${rows}`);
-  if (!paths.some((item) => item.includes("folder"))) throw new Error("picked folder was not added");
+  await page.locator('.center-actions button[aria-label="添加文件"]').click();
+  await waitForLiveRows(page, (rows) => rows.length === 2, { label: "混合模式添加文件" });
+  await page.locator('.center-actions button[aria-label="添加文件夹"]').click();
+  const mixedRows = await waitForLiveRows(page, (rows) => rows.length === 3, {
+    label: "混合模式添加文件夹",
+  });
+  console.log(`PICKER_ROWS=${mixedRows.length}`);
+  console.log(`PICKER_ROWS_DETAIL=${formatPreviewRows(mixedRows)}`);
+  if (mixedRows.length !== 3) throw new Error(`expected 3 rows after adding folder, got ${mixedRows.length}`);
+  if (!mixedRows.some((row) => row.oldPath === folder)) {
+    throw new Error("picked folder was not added to the live list");
+  }
 
   // 选择输出目录 → native picker bridge
   await page.goto(`${baseUrl}/#/extract/files`, { waitUntil: "load", timeout: 60000 });

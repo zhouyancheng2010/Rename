@@ -391,6 +391,260 @@ std::string CsvEscape(const std::string& value) {
   return escaped;
 }
 
+std::string TxtEscape(const std::string& value) {
+  std::string escaped;
+  escaped.reserve(value.size());
+  for (const char character : value) {
+    if (character == '\t' || character == '\r' || character == '\n') {
+      escaped.push_back(' ');
+    } else {
+      escaped.push_back(character);
+    }
+  }
+  return escaped;
+}
+
+std::string XmlEscape(const std::string& value) {
+  std::string escaped;
+  escaped.reserve(value.size() + 16);
+  for (const unsigned char character : value) {
+    switch (character) {
+      case '&':
+        escaped += "&amp;";
+        break;
+      case '<':
+        escaped += "&lt;";
+        break;
+      case '>':
+        escaped += "&gt;";
+        break;
+      case '"':
+        escaped += "&quot;";
+        break;
+      case '\'':
+        escaped += "&apos;";
+        break;
+      default:
+        // XML 1.0 forbids most C0 control characters; keep printable ASCII,
+        // tab/LF/CR and UTF-8 continuation/lead bytes.
+        if (character == '\t' || character == '\n' || character == '\r' ||
+            character >= 0x20) {
+          escaped.push_back(static_cast<char>(character));
+        }
+        break;
+    }
+  }
+  return escaped;
+}
+
+std::uint32_t Crc32(const std::string& data) {
+  std::uint32_t table[256];
+  for (std::uint32_t index = 0; index < 256; ++index) {
+    std::uint32_t value = index;
+    for (int bit = 0; bit < 8; ++bit) {
+      value = (value & 1u) != 0 ? (0xEDB88320u ^ (value >> 1)) : (value >> 1);
+    }
+    table[index] = value;
+  }
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (const unsigned char byte : data) {
+    crc = table[(crc ^ byte) & 0xFFu] ^ (crc >> 8);
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+void AppendLittleEndian16(std::string& out, std::uint16_t value) {
+  out.push_back(static_cast<char>(value & 0xFFu));
+  out.push_back(static_cast<char>((value >> 8) & 0xFFu));
+}
+
+void AppendLittleEndian32(std::string& out, std::uint32_t value) {
+  for (int shift = 0; shift < 32; shift += 8) {
+    out.push_back(static_cast<char>((value >> shift) & 0xFFu));
+  }
+}
+
+struct ZipStoreEntry {
+  std::string name;
+  std::string data;
+};
+
+// XLSX is an OOXML (ZIP) package. Storing entries uncompressed (method 0)
+// produces a fully valid archive without pulling in a compression library.
+std::string BuildZipStore(const std::vector<ZipStoreEntry>& entries) {
+  constexpr std::uint16_t kDosTime = 0;
+  constexpr std::uint16_t kDosDate = (46u << 9) | (1u << 5) | 1u;  // 2026-01-01
+  std::string archive;
+  std::vector<std::uint32_t> offsets;
+  offsets.reserve(entries.size());
+  for (const auto& entry : entries) {
+    offsets.push_back(static_cast<std::uint32_t>(archive.size()));
+    const std::uint32_t crc = Crc32(entry.data);
+    const std::uint32_t size = static_cast<std::uint32_t>(entry.data.size());
+    AppendLittleEndian32(archive, 0x04034b50u);
+    AppendLittleEndian16(archive, 20);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, kDosTime);
+    AppendLittleEndian16(archive, kDosDate);
+    AppendLittleEndian32(archive, crc);
+    AppendLittleEndian32(archive, size);
+    AppendLittleEndian32(archive, size);
+    AppendLittleEndian16(archive, static_cast<std::uint16_t>(entry.name.size()));
+    AppendLittleEndian16(archive, 0);
+    archive += entry.name;
+    archive += entry.data;
+  }
+  const std::uint32_t centralOffset =
+      static_cast<std::uint32_t>(archive.size());
+  for (std::size_t index = 0; index < entries.size(); ++index) {
+    const auto& entry = entries[index];
+    const std::uint32_t crc = Crc32(entry.data);
+    const std::uint32_t size = static_cast<std::uint32_t>(entry.data.size());
+    AppendLittleEndian32(archive, 0x02014b50u);
+    AppendLittleEndian16(archive, 20);
+    AppendLittleEndian16(archive, 20);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, kDosTime);
+    AppendLittleEndian16(archive, kDosDate);
+    AppendLittleEndian32(archive, crc);
+    AppendLittleEndian32(archive, size);
+    AppendLittleEndian32(archive, size);
+    AppendLittleEndian16(archive, static_cast<std::uint16_t>(entry.name.size()));
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian16(archive, 0);
+    AppendLittleEndian32(archive, 0);
+    AppendLittleEndian32(archive, offsets[index]);
+    archive += entry.name;
+  }
+  const std::uint32_t centralSize =
+      static_cast<std::uint32_t>(archive.size()) - centralOffset;
+  AppendLittleEndian32(archive, 0x06054b50u);
+  AppendLittleEndian16(archive, 0);
+  AppendLittleEndian16(archive, 0);
+  AppendLittleEndian16(archive, static_cast<std::uint16_t>(entries.size()));
+  AppendLittleEndian16(archive, static_cast<std::uint16_t>(entries.size()));
+  AppendLittleEndian32(archive, centralSize);
+  AppendLittleEndian32(archive, centralOffset);
+  AppendLittleEndian16(archive, 0);
+  return archive;
+}
+
+std::string SpreadsheetColumnName(std::size_t index) {
+  std::string name;
+  std::size_t value = index + 1;
+  while (value > 0) {
+    name.insert(name.begin(), static_cast<char>('A' + (value - 1) % 26));
+    value = (value - 1) / 26;
+  }
+  return name;
+}
+
+std::string BuildXlsxArchive(const std::vector<std::string>& headers,
+                             const std::vector<std::vector<std::string>>& rows) {
+  std::size_t columnCount = headers.size();
+  for (const auto& row : rows) {
+    columnCount = std::max(columnCount, row.size());
+  }
+  std::vector<std::size_t> widths(columnCount, 8);
+  auto considerWidth = [&widths](std::size_t column, const std::string& value) {
+    if (column >= widths.size()) return;
+    // Rough display width: count UTF-8 code points, then cap the column.
+    std::size_t codepoints = 0;
+    for (const unsigned char character : value) {
+      if ((character & 0xC0u) != 0x80u) ++codepoints;
+    }
+    widths[column] = std::max(widths[column], codepoints + 2);
+  };
+  for (std::size_t column = 0; column < headers.size(); ++column) {
+    considerWidth(column, headers[column]);
+  }
+  for (const auto& row : rows) {
+    for (std::size_t column = 0; column < row.size(); ++column) {
+      considerWidth(column, row[column]);
+    }
+  }
+  std::string sheet =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<worksheet "
+      "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
+  if (columnCount > 0) {
+    sheet += "<cols>";
+    for (std::size_t column = 0; column < columnCount; ++column) {
+      const std::size_t width =
+          std::min<std::size_t>(60, std::max<std::size_t>(10, widths[column]));
+      sheet += "<col min=\"" + std::to_string(column + 1) + "\" max=\"" +
+               std::to_string(column + 1) + "\" width=\"" +
+               std::to_string(width) + "\" customWidth=\"1\"/>";
+    }
+    sheet += "</cols>";
+  }
+  sheet += "<sheetData>";
+  auto appendRow = [&sheet](const std::vector<std::string>& cells,
+                            std::size_t rowNumber) {
+    sheet += "<row r=\"" + std::to_string(rowNumber) + "\">";
+    for (std::size_t column = 0; column < cells.size(); ++column) {
+      sheet += "<c r=\"" + SpreadsheetColumnName(column) +
+               std::to_string(rowNumber) +
+               "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">" +
+               XmlEscape(cells[column]) + "</t></is></c>";
+    }
+    sheet += "</row>";
+  };
+  appendRow(headers, 1);
+  for (std::size_t index = 0; index < rows.size(); ++index) {
+    appendRow(rows[index], index + 2);
+  }
+  sheet += "</sheetData></worksheet>";
+
+  const std::string contentTypes =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<Types "
+      "xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+      "<Default Extension=\"rels\" "
+      "ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+      "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+      "<Override PartName=\"/xl/workbook.xml\" "
+      "ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+      "<Override PartName=\"/xl/worksheets/sheet1.xml\" "
+      "ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+      "</Types>";
+  const std::string rootRels =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<Relationships "
+      "xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+      "<Relationship Id=\"rId1\" "
+      "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" "
+      "Target=\"xl/workbook.xml\"/>"
+      "</Relationships>";
+  const std::string workbook =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<workbook "
+      "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+      "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+      "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+      "</workbook>";
+  const std::string workbookRels =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+      "<Relationships "
+      "xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+      "<Relationship Id=\"rId1\" "
+      "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" "
+      "Target=\"worksheets/sheet1.xml\"/>"
+      "</Relationships>";
+
+  return BuildZipStore({
+      {"[Content_Types].xml", contentTypes},
+      {"_rels/.rels", rootRels},
+      {"xl/workbook.xml", workbook},
+      {"xl/_rels/workbook.xml.rels", workbookRels},
+      {"xl/worksheets/sheet1.xml", sheet},
+  });
+}
+
 std::string FileNameStem(const std::string& name) {
   const FsPath path = Utf8ToPath(name);
   const std::string stem = PathToUtf8(path.stem());
@@ -1763,6 +2017,18 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
   if (pathArray.size() > 100000) {
     return MakeError(http_status, 422, "invalid_request", "too many paths");
   }
+  std::string format = "csv";
+  if (request.contains("format") && !request["format"].is_null()) {
+    if (!request["format"].is_string()) {
+      return MakeError(http_status, 422, "invalid_request",
+                       "format must be csv, txt or xlsx");
+    }
+    format = LowerAscii(TrimWhitespace(request["format"].get<std::string>()));
+  }
+  if (format != "csv" && format != "txt" && format != "xlsx") {
+    return MakeError(http_status, 422, "invalid_request",
+                     "format must be csv, txt or xlsx");
+  }
   const bool includeExtension = request.value("include_extension", true);
   const bool includePath = request.value("include_path", false);
   const bool includeCreated = request.value("include_created", false);
@@ -1783,8 +2049,10 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
   if (fileName.empty()) {
     fileName = "文件名提取";
   }
+  const std::string extension =
+      format == "xlsx" ? ".xlsx" : format == "txt" ? ".txt" : ".csv";
   std::string invalidReason;
-  if (!ValidateFileNameUtf8(fileName + ".csv", invalidReason)) {
+  if (!ValidateFileNameUtf8(fileName + extension, invalidReason)) {
     return MakeError(http_status, 422, "invalid_file_name", invalidReason);
   }
   std::vector<std::string> headers;
@@ -1793,13 +2061,8 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
   if (includeCreated) headers.push_back("创建时间");
   if (includeModified) headers.push_back("修改时间");
 
-  std::string csv = "\xEF\xBB\xBF";
-  for (std::size_t index = 0; index < headers.size(); ++index) {
-    if (index > 0) csv += ",";
-    csv += CsvEscape(headers[index]);
-  }
-  csv += "\r\n";
-  int rowCount = 0;
+  std::vector<std::vector<std::string>> rows;
+  rows.reserve(pathArray.size());
   for (const auto& entry : pathArray) {
     if (!entry.is_string()) {
       return MakeError(http_status, 422, "invalid_request",
@@ -1820,7 +2083,7 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
       name = FileNameStem(fullName);
     }
     std::vector<std::string> row;
-    row.push_back(name);
+    row.push_back(std::move(name));
     if (includePath) row.push_back(path);
     if (includeCreated || includeModified) {
       FILETIME createdTime{};
@@ -1834,20 +2097,37 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
         if (includeModified) row.push_back(FormatLocalFileTime(modifiedTime));
       }
     }
-    for (std::size_t index = 0; index < row.size(); ++index) {
-      if (index > 0) csv += ",";
-      csv += CsvEscape(row[index]);
-    }
-    csv += "\r\n";
-    ++rowCount;
+    rows.push_back(std::move(row));
   }
-  const FsPath outputFile = outputDir / Utf8ToPath(fileName + ".csv");
+
+  std::string content;
+  if (format == "xlsx") {
+    content = BuildXlsxArchive(headers, rows);
+  } else {
+    content = "\xEF\xBB\xBF";
+    auto appendRow = [&content](const std::vector<std::string>& cells,
+                                bool tabSeparated) {
+      for (std::size_t index = 0; index < cells.size(); ++index) {
+        if (index > 0) content += tabSeparated ? "\t" : ",";
+        content +=
+            tabSeparated ? TxtEscape(cells[index]) : CsvEscape(cells[index]);
+      }
+      content += "\r\n";
+    };
+    const bool tabSeparated = format == "txt";
+    appendRow(headers, tabSeparated);
+    for (const auto& row : rows) {
+      appendRow(row, tabSeparated);
+    }
+  }
+
+  const FsPath outputFile = outputDir / Utf8ToPath(fileName + extension);
   std::ofstream output(outputFile, std::ios::binary | std::ios::trunc);
   if (!output) {
     return MakeError(http_status, 500, "write_failed",
                      "could not write the export file");
   }
-  output.write(csv.data(), static_cast<std::streamsize>(csv.size()));
+  output.write(content.data(), static_cast<std::streamsize>(content.size()));
   output.close();
   if (!output) {
     return MakeError(http_status, 500, "write_failed",
@@ -1855,8 +2135,9 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
   }
   return MakeOk(nlohmann::json{
       {"file", PathToUtf8(outputFile)},
-      {"count", rowCount},
+      {"count", rows.size()},
       {"columns", headers},
+      {"format", format},
   });
 }
 

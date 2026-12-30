@@ -45,6 +45,12 @@ std::filesystem::path WriteFile(const std::filesystem::path& directory,
   return path;
 }
 
+std::string ReadFileBytes(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(input),
+                     std::istreambuf_iterator<char>());
+}
+
 }  // namespace
 
 TEST_CASE("rule transformations preserve extension and order") {
@@ -711,6 +717,148 @@ TEST_CASE("time attributes, extraction and folder creation") {
   CHECK(made["data"]["created"].size() == 3);
   CHECK(std::filesystem::is_directory(folder / L"01-项目"));
   CHECK(std::filesystem::is_directory(folder / L"03-项目"));
+}
+
+TEST_CASE("extraction exports CSV, TXT and XLSX with selected columns") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"export-src";
+  const std::filesystem::path output = temp.path / L"export-out";
+  std::filesystem::create_directories(folder);
+  std::filesystem::create_directories(output);
+  const auto alpha = WriteFile(folder, L"alpha.txt", "alpha");
+  const auto beta = WriteFile(folder, L"beta,report.csv", "beta");
+  const auto ampersand = WriteFile(folder, L"A&B.txt", "ampersand");
+
+  LocalHub hub(PathToUtf8(temp.path / L"data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+  int status = 200;
+
+  auto baseRequest = [&]() {
+    json request;
+    request["paths"] = {
+        PathToUtf8(alpha), PathToUtf8(beta), PathToUtf8(ampersand)};
+    request["include_extension"] = true;
+    request["include_path"] = true;
+    request["include_modified"] = true;
+    request["output_dir"] = PathToUtf8(output);
+    request["file_name"] = "清单";
+    return request;
+  };
+
+  // Default format stays CSV (backwards compatible) and quotes every field.
+  const json csvResult = hub.Extract(baseRequest(), status, code, message);
+  REQUIRE(status == 200);
+  CHECK(csvResult["data"]["count"] == 3);
+  CHECK(csvResult["data"]["format"] == "csv");
+  CHECK(csvResult["data"]["file"] == PathToUtf8(output / L"清单.csv"));
+  const std::string csv = ReadFileBytes(output / L"清单.csv");
+  REQUIRE(csv.size() > 3);
+  CHECK(csv.substr(0, 3) == "\xEF\xBB\xBF");
+  CHECK(csv.find("\"名称\",\"路径\",\"修改时间\"\r\n") != std::string::npos);
+  CHECK(csv.find("\"alpha.txt\",\"" + PathToUtf8(alpha) + "\"") !=
+        std::string::npos);
+  CHECK(csv.find("\"beta,report.csv\",\"" + PathToUtf8(beta) + "\"") !=
+        std::string::npos);
+  CHECK(csv.find("\"A&B.txt\"") != std::string::npos);
+
+  // TXT: UTF-8 BOM, tab separated, same columns and row order.
+  json txtRequest = baseRequest();
+  txtRequest["format"] = "txt";
+  const json txtResult = hub.Extract(txtRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(txtResult["data"]["count"] == 3);
+  CHECK(txtResult["data"]["format"] == "txt");
+  CHECK(txtResult["data"]["file"] == PathToUtf8(output / L"清单.txt"));
+  const std::string txt = ReadFileBytes(output / L"清单.txt");
+  REQUIRE(txt.size() > 3);
+  CHECK(txt.substr(0, 3) == "\xEF\xBB\xBF");
+  CHECK(txt.find("名称\t路径\t修改时间\r\n") != std::string::npos);
+  CHECK(txt.find("alpha.txt\t" + PathToUtf8(alpha) + "\t") !=
+        std::string::npos);
+  CHECK(txt.find("A&B.txt\t" + PathToUtf8(ampersand) + "\t") !=
+        std::string::npos);
+  CHECK(txt.find("\"") == std::string::npos);
+  CHECK(txt.find("\t\r\n") == std::string::npos);
+
+  // XLSX: stored ZIP archive with the minimal OOXML package. This request
+  // also exercises include_extension=false + include_created=true.
+  json xlsxRequest = baseRequest();
+  xlsxRequest["format"] = "xlsx";
+  xlsxRequest["include_extension"] = false;
+  xlsxRequest["include_modified"] = false;
+  xlsxRequest["include_created"] = true;
+  const json xlsxResult = hub.Extract(xlsxRequest, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(xlsxResult["data"]["count"] == 3);
+  CHECK(xlsxResult["data"]["format"] == "xlsx");
+  CHECK(xlsxResult["data"]["file"] == PathToUtf8(output / L"清单.xlsx"));
+  const std::filesystem::path xlsxPath = output / L"清单.xlsx";
+  REQUIRE(std::filesystem::exists(xlsxPath));
+  CHECK_FALSE(std::filesystem::exists(output / L"清单.csv.csv"));
+  const std::string xlsx = ReadFileBytes(xlsxPath);
+  REQUIRE(xlsx.size() > 4);
+  CHECK(xlsx.substr(0, 4) == std::string("PK\x03\x04", 4));
+  // A valid ZIP ends with the end-of-central-directory record and lists its
+  // entries in the central directory. Entries are stored uncompressed, so the
+  // OOXML part names and XML text are visible directly in the archive.
+  CHECK(xlsx.find("PK\x05\x06") != std::string::npos);
+  CHECK(xlsx.find("PK\x01\x02") != std::string::npos);
+  for (const char* name :
+       {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml"}) {
+    INFO(name);
+    CHECK(xlsx.find(name) != std::string::npos);
+  }
+  CHECK(xlsx.find("<c r=\"A1\" t=\"inlineStr\">") != std::string::npos);
+  CHECK(xlsx.find("名称（不含扩展名）") != std::string::npos);
+  CHECK(xlsx.find("路径") != std::string::npos);
+  CHECK(xlsx.find("创建时间") != std::string::npos);
+  CHECK(xlsx.find("修改时间") == std::string::npos);
+  CHECK(xlsx.find("alpha") != std::string::npos);
+  CHECK(xlsx.find("beta,report") != std::string::npos);
+  CHECK(xlsx.find("A&amp;B") != std::string::npos);
+  CHECK(xlsx.find("<row r=\"4\">") != std::string::npos);
+  CHECK(xlsx.find("Sheet1") != std::string::npos);
+  CHECK(xlsx.find("spreadsheetml.sheet.main+xml") != std::string::npos);
+  CHECK(xlsx.find("worksheets/sheet1.xml") != std::string::npos);
+
+  // Invalid formats are rejected before anything is written.
+  std::filesystem::remove(output / L"清单.csv");
+  json badRequest = baseRequest();
+  badRequest["format"] = "pdf";
+  status = 200;
+  const json badFormat = hub.Extract(badRequest, status, code, message);
+  CHECK(status == 422);
+  CHECK(badFormat["ok"] == false);
+  CHECK(badFormat["code"] == "invalid_request");
+  CHECK_FALSE(std::filesystem::exists(output / L"清单.pdf"));
+  CHECK_FALSE(std::filesystem::exists(output / L"清单.csv"));
+  badRequest["format"] = 42;
+  status = 200;
+  const json badType = hub.Extract(badRequest, status, code, message);
+  CHECK(status == 422);
+  CHECK(badType["code"] == "invalid_request");
+
+  // A file name that is invalid for the chosen extension is rejected.
+  json badNameRequest = baseRequest();
+  badNameRequest["format"] = "xlsx";
+  badNameRequest["file_name"] = "CON";
+  status = 200;
+  const json badName = hub.Extract(badNameRequest, status, code, message);
+  CHECK(status == 422);
+  CHECK(badName["code"] == "invalid_file_name");
+
+  // write_failed is reported when the target path cannot be written.
+  std::filesystem::create_directory(output / L"占用.xlsx");
+  json blockedRequest = baseRequest();
+  blockedRequest["format"] = "xlsx";
+  blockedRequest["file_name"] = "占用";
+  status = 200;
+  const json blocked = hub.Extract(blockedRequest, status, code, message);
+  CHECK(status == 500);
+  CHECK(blocked["code"] == "write_failed");
 }
 
 TEST_CASE("local hub clears job history without touching renamed files") {

@@ -520,6 +520,9 @@ export interface CollectItem {
   is_latest: boolean;
   modified: number;
   created: number;
+  modified_iso?: string;
+  created_iso?: string;
+  time_value?: number;
   time_iso: string;
   time_fallback: boolean;
   tie_break: boolean;
@@ -531,22 +534,24 @@ export interface CollectItem {
   replace_existing: boolean;
 }
 
+export interface CollectSummary {
+  groups: number;
+  selected: number;
+  skipped: number;
+  ready: number;
+  conflict: number;
+  error: number;
+  tied_groups: number;
+  replace: number;
+}
+
 export interface CollectResult {
   ok: boolean;
   dry_run: boolean;
   time_basis: "modified" | "created";
   group_regex: string;
   items: CollectItem[];
-  summary: {
-    groups: number;
-    selected: number;
-    skipped: number;
-    ready: number;
-    conflict: number;
-    error: number;
-    tied_groups: number;
-    replace: number;
-  };
+  summary: CollectSummary;
   job?: Job;
 }
 

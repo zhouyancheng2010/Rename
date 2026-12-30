@@ -160,10 +160,6 @@ Function StopRenameHubProcesses
   Pop $1
 FunctionEnd
 
-Function RegisterContextMenuMachine
-  !insertmacro RegisterContextMenuKeys HKLM
-FunctionEnd
-
 Function UnregisterContextMenuAll
   !insertmacro UnregisterContextMenuKeys HKLM
   !insertmacro UnregisterContextMenuKeys HKCU
