@@ -13,7 +13,9 @@ import { ensureHub, EDGE_PATH } from "./ui-hub.mjs";
 import {
   clickPrimary,
   normalizeText,
+  readPreviewRows,
   readMessageBox,
+  waitForLiveRows,
   waitForLiveSummary,
   waitForResultBanner,
 } from "./ui-preview.mjs";
@@ -26,6 +28,10 @@ const { baseUrl, stop } = await ensureHub(baseUrlArg);
 const sandbox = await mkdtemp(path.join(os.tmpdir(), "renamehub-ui-i18n-"));
 for (const name of ["alpha.txt", "beta.txt"]) {
   await writeFile(path.join(sandbox, name), `content ${name}`, "utf8");
+}
+const conflictSandbox = await mkdtemp(path.join(os.tmpdir(), "renamehub-ui-i18n-conflict-"));
+for (const name of ["alpha.txt", "en-alpha.txt"]) {
+  await writeFile(path.join(conflictSandbox, name), `content ${name}`, "utf8");
 }
 
 const browser = await chromium.launch({
@@ -111,7 +117,7 @@ try {
   if (!jobsEmpty.includes("No job records yet") || !jobsEmpty.includes("Go to the rename workbench")) {
     throw new Error(`jobs empty: ${jobsEmpty}`);
   }
-  for (const label of ["All", "Succeeded", "Partial", "Failed", "Undone"]) {
+  for (const label of ["All", "Active", "Paused", "Succeeded", "Partial", "Failed", "Cancelled", "Undone"]) {
     if (!jobsFilters.some((item) => item.startsWith(label))) throw new Error(`jobs filter missing ${label}: ${jobsFilters.join(" | ")}`);
   }
   if (jobsStatLabels.join("|") !== "Job records|Successful jobs|Partially successful|Failed jobs") {
@@ -119,12 +125,64 @@ try {
   }
   if (jobsListTitle !== "Job list") throw new Error(`jobs list title: ${jobsListTitle}`);
   if (jobsClear !== "Clear history") throw new Error(`jobs clear button: ${jobsClear}`);
+  const jobsEmptyButtons = (await page.locator(".jobs-empty .empty-actions button").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_JOBS_EMPTY_BUTTONS=${jobsEmptyButtons.join(" | ")}`);
+  if (!jobsEmptyButtons.includes("Go to automation")) {
+    throw new Error(`jobs empty automation action: ${jobsEmptyButtons.join(" | ")}`);
+  }
+  const priorityText = normalizeText(await page.locator(".priority-select").innerText());
+  console.log(`I18N_JOBS_PRIORITY_SELECT=${priorityText}`);
+  if (!priorityText.includes("All priorities")) throw new Error(`priority filter copy: ${priorityText}`);
+  await page.locator(".priority-select").click();
+  const priorityOptions = (await page.locator(".el-select-dropdown__item").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_JOBS_PRIORITY_OPTIONS=${priorityOptions.join(" | ")}`);
+  for (const label of ["All priorities", "High (≥1)", "Normal (0)", "Low (<0)"]) {
+    if (!priorityOptions.includes(label)) throw new Error(`priority option missing ${label}: ${priorityOptions.join(" | ")}`);
+  }
+  await page.locator(".el-select-dropdown__item").filter({ hasText: "All priorities" }).first().click();
+  await page.locator(".el-select-dropdown").filter({ hasText: "All priorities" }).first().waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
+
+  // Error-code and rule-summary i18n (utils.ts + rules.ts): a conflicting
+  // rename renders the translated target_exists reason and English rule chip.
+  await page.goto(`${baseUrl}/#/files?path=${encodeURIComponent(conflictSandbox)}`, {
+    waitUntil: "load",
+    timeout: 60000,
+  });
+  await page.locator(".live-table .preview-row:not(.is-head)").first().waitFor({ timeout: 30000 });
+  await page.locator(".panel-tab").filter({ hasText: "Insert" }).click();
+  await page.locator("#insertText").fill("en-");
+  const conflictRows = await waitForLiveRows(
+    page,
+    (rows, state) => {
+      const row = rows.find((item) => item.oldName === "alpha.txt");
+      return (
+        Boolean(row) &&
+        row.status === "Conflict" &&
+        state.summary.includes("1 Conflict") &&
+        state.summary.includes("1 Ready")
+      );
+    },
+    { label: "English conflict preview" },
+  );
+  const conflictRow = conflictRows.find((item) => item.oldName === "alpha.txt");
+  console.log(`I18N_CONFLICT_STATUS=${conflictRow.status} REASON=${conflictRow.reason}`);
+  if (!conflictRow.reason.includes("Target name already exists; overwrite is off by default")) {
+    throw new Error(`English conflict reason (utils.ts code i18n): ${conflictRow.reason}`);
+  }
+  const ruleChipText = normalizeText(await page.locator(".preview-rules").innerText());
+  console.log(`I18N_RULE_CHIP=${ruleChipText}`);
+  if (!ruleChipText.includes("Add prefix") || !ruleChipText.includes("Text")) {
+    throw new Error(`English rule summary (rules.ts i18n): ${ruleChipText}`);
+  }
 
   // Workbench with files + insert rule in English.
   await page.goto(`${baseUrl}/#/files?path=${encodeURIComponent(sandbox)}`, {
     waitUntil: "load",
     timeout: 60000,
   });
+  // The conflict check above used the same /files route, so reload to reset
+  // the workbench state before loading the main sandbox.
+  await page.reload({ waitUntil: "load", timeout: 120000 });
   await page.locator(".live-table .preview-row:not(.is-head)").first().waitFor({ timeout: 30000 });
   await page.locator(".panel-tab").filter({ hasText: "Insert" }).click();
   await page.locator("#insertText").fill("en-");
@@ -176,10 +234,33 @@ try {
   const jobRowText = normalizeText(await jobRow.innerText());
   console.log(`I18N_JOBS_HEADERS=${headers.join(" | ")}`);
   console.log(`I18N_JOB_ROW=${jobRowText}`);
-  for (const label of ["Job", "Status", "Files", "Created"]) {
+  for (const label of ["Job", "Status", "Files", "Priority", "Created", "Actions"]) {
     if (!headers.includes(label)) throw new Error(`jobs header missing ${label}: ${headers.join(" | ")}`);
   }
   if (!jobRowText.includes("Succeeded")) throw new Error(`job row status not English: ${jobRowText}`);
+  // Detail drawer: queue meta labels + English rule summary + undo copy.
+  await jobRow.click();
+  await page.locator(".job-drawer").waitFor({ state: "visible", timeout: 15000 });
+  await page.locator(".detail-table .el-table__row").first().waitFor({ timeout: 15000 });
+  const drawerText = normalizeText(await page.locator(".job-drawer").innerText());
+  const metaLabels = (await page.locator(".drawer-meta .meta-label").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_JOB_META=${metaLabels.join(" | ")}`);
+  for (const label of ["Priority", "Attempts", "Updated"]) {
+    if (!metaLabels.includes(label)) throw new Error(`job meta missing ${label}: ${metaLabels.join(" | ")}`);
+  }
+  const drawerRule = normalizeText(await page.locator(".detail-rules").innerText());
+  console.log(`I18N_JOB_RULE=${drawerRule}`);
+  if (!drawerRule.includes("Add prefix") || !drawerRule.includes("Text")) {
+    throw new Error(`job detail rule summary not English: ${drawerRule}`);
+  }
+  const drawerActions = (await page.locator(".drawer-actions button").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_JOB_DRAWER_ACTIONS=${drawerActions.join(" | ")}`);
+  if (!drawerActions.includes("Undo this job")) {
+    throw new Error(`job drawer undo action: ${drawerActions.join(" | ")}`);
+  }
+  await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-job-detail.png") });
+  await page.locator(".drawer-head .icon-button").click();
+  await page.locator(".job-drawer").waitFor({ state: "hidden", timeout: 10000 });
   await page.getByRole("button", { name: "Clear history" }).click();
   const clearDialog = await readMessageBox(page);
   console.log(`I18N_CLEAR_TITLE=${clearDialog.title}`);
@@ -197,6 +278,58 @@ try {
   await page.getByText("No job records yet").waitFor({ timeout: 15000 });
   await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-jobs.png") });
 
+  // Automation page in English: tabs, stats, empty states and task dialog.
+  await page.goto(`${baseUrl}/#/automation`, { waitUntil: "load", timeout: 60000 });
+  await page.locator(".automation-page").waitFor({ state: "visible", timeout: 20000 });
+  await page.getByText("No scheduled tasks yet").waitFor({ timeout: 20000 });
+  const autoTabs = (await page.locator(".filter-tab").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_AUTO_TABS=${autoTabs.join(" | ")}`);
+  for (const label of ["Scheduled tasks", "Directory watch", "Webhook", "Event log"]) {
+    if (!autoTabs.some((item) => item.startsWith(label))) {
+      throw new Error(`automation tab missing ${label}: ${autoTabs.join(" | ")}`);
+    }
+  }
+  const autoStats = (await page.locator(".stat-label").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_AUTO_STATS=${autoStats.join(" | ")}`);
+  if (autoStats.join("|") !== "Runtime status|Scheduled tasks|Directory watch|Webhook") {
+    throw new Error(`automation stat labels: ${autoStats.join(" | ")}`);
+  }
+  await page.getByRole("button", { name: "New scheduled task" }).first().click();
+  const taskDialog = page.locator(".automation-dialog:visible").last();
+  await taskDialog.waitFor({ state: "visible", timeout: 10000 });
+  const taskDialogTitle = normalizeText(await taskDialog.locator(".el-dialog__title").innerText());
+  const taskDialogText = normalizeText(await taskDialog.innerText());
+  console.log(`I18N_AUTO_TASK_DIALOG=${taskDialogTitle}`);
+  if (taskDialogTitle !== "New scheduled task") throw new Error(`task dialog title: ${taskDialogTitle}`);
+  for (const label of [
+    "Task ID",
+    "Name",
+    "Rules JSON (same structure as the workbench “Applied rules”)",
+    "Schedule type",
+    "Fixed interval",
+    "Interval (seconds)",
+    "Missed policy",
+    "Skip (no catch-up)",
+    "Input type",
+    "Files only",
+    "Queue priority (higher runs first)",
+    "Automatic retries on failure (1-10)",
+    "Enable this task",
+    "Expand folders recursively",
+    "Save task",
+  ]) {
+    if (!taskDialogText.includes(label)) throw new Error(`task dialog missing English copy: ${label}`);
+  }
+  await taskDialog.locator(".el-dialog__footer button").filter({ hasText: "Cancel" }).click();
+  await page.locator(".automation-dialog:visible").first().waitFor({ state: "hidden", timeout: 10000 });
+  await page.locator(".filter-tab").filter({ hasText: "Directory watch" }).click();
+  await page.getByText("No directory watches yet").waitFor({ timeout: 15000 });
+  await page.locator(".filter-tab").filter({ hasText: "Webhook" }).click();
+  await page.getByText("No Webhooks yet").waitFor({ timeout: 15000 });
+  await page.locator(".filter-tab").filter({ hasText: "Event log" }).click();
+  await page.getByText("No automation events yet").waitFor({ timeout: 15000 });
+  await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-automation.png") });
+
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) console.log(error);
   if (errors.length > 0) throw new Error("Renderer reported errors.");
@@ -204,5 +337,6 @@ try {
 } finally {
   await browser.close();
   await rm(sandbox, { recursive: true, force: true });
+  await rm(conflictSandbox, { recursive: true, force: true });
   await stop();
 }

@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RenameHub Windows 11 modern (top-level) File Explorer context menu.
+
+  This is a SPARSE MSIX package ("package with external location"). It carries
+  only package identity, the COM server registration and the context-menu
+  extension declarations. The handler DLL (RenameHubShellExt.dll) and
+  RenameHub.exe stay in the normal installation directory that is passed to
+  Add-AppxPackage -ExternalLocation.
+
+  Requirements:
+    * Windows 11 22H2 (build 22621) or later. desktop10:ItemType (Drive) needs
+      22621; Windows 10 does not support windows.fileExplorerContextMenus and
+      must keep using the classic registry menu.
+    * The package must be signed by a certificate that is trusted on the target
+      machine (see scripts/shell-modern-build.ps1 and shell-modern-register.ps1).
+    * Identity/Publisher/Version values can be overridden by the build script
+      (it rewrites the staging copy); keep the committed defaults in sync with
+      the production certificate subject before release.
+
+  Keep the CLSID below in sync with engine/shell/RenameHubShellExt.cpp.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:desktop10="http://schemas.microsoft.com/appx/manifest/desktop/windows10/10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  IgnorableNamespaces="uap rescap desktop4 desktop5 desktop10 uap10 com">
+
+  <Identity Name="RenameHubContextMenu"
+            Publisher="CN=RenameHub"
+            Version="0.1.0.0"
+            ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>RenameHub Context Menu</DisplayName>
+    <PublisherDisplayName>RenameHub</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Resources>
+    <Resource Language="zh-cn" />
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Dependencies>
+    <!-- desktop10:ItemType (Drive) requires Windows 11 22H2 (22621). -->
+    <TargetDeviceFamily Name="Windows.Desktop"
+                        MinVersion="10.0.22621.0"
+                        MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+
+  <Applications>
+    <!-- Executable is the installed RenameHub.exe in the external location. -->
+    <Application Id="RenameHub.App"
+                 Executable="RenameHub.exe"
+                 uap10:TrustLevel="mediumIL"
+                 uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements AppListEntry="none"
+                          DisplayName="RenameHub Context Menu"
+                          Description="RenameHub File Explorer context menu integration"
+                          BackgroundColor="transparent"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- Top-level Windows 11 context menu entries. The same CLSID is reused
+             for every shell item type; Explorer calls IExplorerCommand on the
+             same handler for files, folders, folder background and drives. -->
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="RenameHubFiles"
+                             Clsid="6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="RenameHubFolder"
+                             Clsid="6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="RenameHubBackground"
+                             Clsid="6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D" />
+            </desktop5:ItemType>
+            <desktop10:ItemType Type="Drive">
+              <desktop10:Verb Id="RenameHubDrive"
+                              Clsid="6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D" />
+            </desktop10:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+
+        <!-- The handler DLL lives in the external location (install dir). -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="RenameHub context menu handler">
+              <com:Class Id="6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D"
+                         Path="RenameHubShellExt.dll"
+                         ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

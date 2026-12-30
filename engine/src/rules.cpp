@@ -27,6 +27,7 @@
 
 #include "renamehub/filesystem.hpp"
 #include "renamehub/metadata.hpp"
+#include "renamehub/sandbox.hpp"
 
 namespace rh {
 namespace {
@@ -49,6 +50,7 @@ constexpr std::size_t kMaxDelimiterLength = 32;
 constexpr std::size_t kMaxRegexFilterPatterns = 64;
 constexpr std::size_t kMaxRegexFilterLength = 1024;
 constexpr int kMaxSplitFieldIndex = 999;
+constexpr std::size_t kMaxScriptLength = 4096;
 
 // RULE-003 regex safety limits.
 constexpr std::size_t kMaxRegexPatternLength = 1024;
@@ -902,13 +904,15 @@ class RegexExecutor {
         task->cv.notify_all();
       }
       if (abandoned) {
+        // This worker is still inside a timed-out regex. Run() has already
+        // cleared worker_running_ (and started a replacement when work was
+        // queued), so exit here once the stuck match finally returns.
         return;
       }
-      std::unique_lock<std::mutex> lock(mutex_);
-      if (queue_.empty()) {
-        worker_running_ = false;
-        return;
-      }
+      // Stay alive for the next job. Spawning a fresh thread for every item
+      // dominated regex-rule batches and made the timeout budget sensitive to
+      // thread scheduling under load; one persistent worker keeps the
+      // per-item handoff to a queue push + condition-variable wakeup.
     }
   }
 
@@ -916,6 +920,49 @@ class RegexExecutor {
   std::condition_variable cv_;
   std::deque<std::shared_ptr<RegexTask>> queue_;
   bool worker_running_ = false;
+};
+
+// Compiled-regex cache shared by the search/replace entry points. A
+// std::regex is immutable once constructed, so one shared_ptr can be matched
+// concurrently by different worker generations. Rebuilding the automaton for
+// every item was the dominant cost of a regex rule over large batches (for
+// example a 10k-item preview with strip_prefix); the cache is bounded so a
+// caller cycling through many distinct patterns cannot grow it without limit.
+class RegexCache {
+ public:
+  static RegexCache& Instance() {
+    static RegexCache* instance = new RegexCache();
+    return *instance;
+  }
+
+  std::shared_ptr<const std::regex> Get(const std::string& pattern,
+                                        std::string& error) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto found = cache_.find(pattern);
+      if (found != cache_.end()) {
+        return found->second;
+      }
+    }
+    std::shared_ptr<const std::regex> compiled;
+    try {
+      compiled =
+          std::make_shared<const std::regex>(pattern, std::regex::ECMAScript);
+    } catch (const std::regex_error& compileError) {
+      error = compileError.what();
+      return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cache_.size() >= kMaxCachedPatterns) {
+      cache_.clear();
+    }
+    return cache_.emplace(pattern, compiled).first->second;
+  }
+
+ private:
+  static constexpr std::size_t kMaxCachedPatterns = 256;
+  std::mutex mutex_;
+  std::unordered_map<std::string, std::shared_ptr<const std::regex>> cache_;
 };
 
 struct RegexRunResult {
@@ -993,14 +1040,21 @@ RegexExecOutcome ExecuteRegexSearch(const std::string& pattern,
   auto result = std::make_shared<RegexRunResult>();
   auto task = std::make_shared<RegexTask>();
   task->work = [pattern, input, continuous, result] {
+    std::string compileError;
+    const std::shared_ptr<const std::regex> expression =
+        RegexCache::Instance().Get(pattern, compileError);
+    if (!expression) {
+      result->failed = true;
+      result->error = compileError;
+      return;
+    }
     try {
-      const std::regex expression(pattern, std::regex::ECMAScript);
       std::smatch match;
       const bool found =
           continuous
-              ? std::regex_search(input, match, expression,
+              ? std::regex_search(input, match, *expression,
                                   std::regex_constants::match_continuous)
-              : std::regex_search(input, match, expression);
+              : std::regex_search(input, match, *expression);
       if (found) {
         result->matched = true;
         result->position = static_cast<std::size_t>(match.position());
@@ -1030,18 +1084,27 @@ RegexExecOutcome ExecuteRegexSearch(const std::string& pattern,
 
 RegexExecOutcome ExecuteRegexReplace(const std::string& pattern,
                                      const std::string& input,
-                                     const std::string& replacement) {
+                                     const std::string& replacement,
+                                     int timeout_override_ms = 0) {
   RegexExecOutcome outcome = CheckRegexPreconditions(pattern, input);
   if (outcome.status != RegexExecStatus::Ok) {
     return outcome;
   }
-  const int timeout_ms = g_regex_timeout_ms.load();
+  const int timeout_ms =
+      timeout_override_ms > 0 ? timeout_override_ms : g_regex_timeout_ms.load();
   auto result = std::make_shared<RegexRunResult>();
   auto task = std::make_shared<RegexTask>();
   task->work = [pattern, input, replacement, result] {
+    std::string compileError;
+    const std::shared_ptr<const std::regex> expression =
+        RegexCache::Instance().Get(pattern, compileError);
+    if (!expression) {
+      result->failed = true;
+      result->error = compileError;
+      return;
+    }
     try {
-      const std::regex expression(pattern, std::regex::ECMAScript);
-      result->output = std::regex_replace(input, expression, replacement);
+      result->output = std::regex_replace(input, *expression, replacement);
     } catch (const std::regex_error& error) {
       result->failed = true;
       result->error = error.what();
@@ -2759,6 +2822,22 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
         ok = ReadBoolField(item, "trim_fields", false, op.trim_fields,
                            field_message);
       }
+    } else if (op.type == "script") {
+      // RULE-017: restricted sandbox script. The source is parsed and
+      // statically validated here so forbidden identifiers (eval, require,
+      // process, fetch, ...), unknown functions and unsupported syntax are
+      // rejected when the rule set is parsed, before any file is inspected.
+      ok = ReadStringField(item, "script", op.script, true, kMaxScriptLength,
+                           field_message);
+      if (ok) {
+        std::string scriptCode;
+        std::string scriptMessage;
+        ok = ValidateScript(op.script, scriptCode, scriptMessage);
+        if (!ok) {
+          field_code = scriptCode.empty() ? "invalid_script" : scriptCode;
+          field_message = scriptMessage;
+        }
+      }
     } else {
       ok = false;
       field_message = "unsupported rule type: " + op.type;
@@ -3173,6 +3252,44 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
         return outcome;
       }
       stem = rendered;
+    } else if (op.type == "script") {
+      // RULE-017: the script returns the complete new file name. It runs in
+      // the restricted sandbox (see renamehub/sandbox.hpp); the outcome code
+      // is one of script_timeout / script_too_complex / script_error /
+      // invalid_script and is propagated to the plan item unchanged.
+      ScriptContext scriptContext;
+      scriptContext.name = stem;
+      scriptContext.ext = extension;
+      scriptContext.full = oldName;
+      scriptContext.parent = PathToUtf8(source.parent_path().filename());
+      scriptContext.index = context.item_index;
+      scriptContext.source = source;
+      scriptContext.is_directory = isDirectory;
+      const ScriptOutcome scriptOutcome =
+          RunScript(op.script, scriptContext);
+      if (!scriptOutcome.ok) {
+        outcome.code =
+            scriptOutcome.code.empty() ? "script_error" : scriptOutcome.code;
+        outcome.message = scriptOutcome.message;
+        return outcome;
+      }
+      const std::string newName = scriptOutcome.output;
+      if (newName == oldName) {
+        outcome.ok = true;
+        outcome.new_name = newName;
+        outcome.changed = false;
+        return outcome;
+      }
+      std::string reason;
+      if (!ValidateFileNameUtf8(newName, reason)) {
+        outcome.code = "invalid_target_name";
+        outcome.message = reason;
+        return outcome;
+      }
+      outcome.ok = true;
+      outcome.new_name = newName;
+      outcome.changed = true;
+      return outcome;
     } else {
       outcome.code = "unsupported_rule";
       outcome.message = "unsupported rule type: " + op.type;
@@ -3383,6 +3500,68 @@ bool MatchesRegexFilters(const std::string& file_name,
     }
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// RULE-017 script sandbox helpers. These keep script functions consistent
+// with the built-in rules: the same regex guard/worker, date formatter,
+// Unicode case mapping and pinyin table are reused instead of reimplemented.
+// ---------------------------------------------------------------------------
+
+bool ScriptRegexReplace(const std::string& input, const std::string& pattern,
+                        const std::string& replacement, int timeout_ms,
+                        std::string& output, std::string& code,
+                        std::string& message) {
+  output.clear();
+  code.clear();
+  message.clear();
+  int budget = timeout_ms;
+  if (budget < 1) {
+    budget = 1;
+  }
+  if (budget > kMaxRegexTimeoutMs) {
+    budget = kMaxRegexTimeoutMs;
+  }
+  const RegexExecOutcome exec =
+      ExecuteRegexReplace(pattern, input, replacement, budget);
+  if (exec.status != RegexExecStatus::Ok) {
+    code = RegexFailureCode(exec.status);
+    message = exec.message;
+    return false;
+  }
+  output = exec.output;
+  return true;
+}
+
+bool ScriptFormatDate(const std::filesystem::path& source,
+                      const std::string& format, std::string& output,
+                      std::string& message) {
+  output.clear();
+  message.clear();
+  std::string formatMessage;
+  if (!ValidateDateFormat(format, formatMessage)) {
+    message = formatMessage;
+    return false;
+  }
+  std::tm modified{};
+  if (!GetModifiedLocalTime(source, modified)) {
+    message = "could not read source modified time";
+    return false;
+  }
+  output = FormatDateTime(
+      modified, format.empty() ? std::string(kDefaultDateFormat) : format);
+  return true;
+}
+
+std::string ScriptCase(const std::string& input, const std::string& mode) {
+  if (mode == "upper" || mode == "title" || mode == "capitalize") {
+    return ConvertCase(input, mode);
+  }
+  return ConvertCase(input, "lower");
+}
+
+std::string ScriptPinyin(const std::string& input, const std::string& mode) {
+  return ConvertPinyin(input, mode == "initials" ? "initials" : "full");
 }
 
 }  // namespace rh

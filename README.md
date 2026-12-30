@@ -7,10 +7,10 @@
 
 | 项 | 状态 |
 |---|---|
-| 阶段 | M0 进行中 |
-| 日期 | 2026-12-29 |
-| 代码 | C++ 引擎/本机 Hub、Go 控制台（会话/审计/用户管理）、Vue 3 + Element Plus 工作台（金舟式左侧工具导航 + 右侧属性面板，含文件/文件夹/混合重命名、时间属性、提取、新建文件夹）、Electron 桌面壳、Windows 服务守护与资源管理器右键组件、五种交付形态（Docker/Web、MSI、NSIS、单文件便携、ZIP 便携）均已构建并完成本机验证；安装包对服务/右键的集成、性能基线、AcceptanceHub 候选待做 |
-| 验收平台 | 已注册 dev 账号并确认 `RENAME` 项目成员；项目当前无候选、无工单 |
+| 阶段 | 第 2 轮开发完成，进行最终集成/重建/安装验证；**V1.0 仍未达标**（V1.0 必须项 70：完整 30 / 部分 40；按 `docs/01` §4.3，未达完整 40 项记录为未达标） |
+| 日期 | 2026-12-30 |
+| 代码 | C++ 引擎/本机 Hub、Go 控制台、Vue 3 + Element Plus 工作台、Electron 桌面壳、Windows 服务、经典右键、五种交付形态均已构建；第 1 轮新增任务队列/暂停/继续/取消/重试/优先级、自动化运行时/Webhook/UI、安全语义（长路径/仅大小写/重解析点/ADS/ACL/锁/只读/正则保护/扩展拉丁）、高级元数据（XMP/IPTC/FLAC/OGG/Opus/MP3 时长/MP4/MKV/GPS 城市）、企业能力（组织/scope/审批四眼/许可证/规则模板库/报表/备份保留/任务队列/Agent 派发/TOTP MFA/身份提供方配置）、虚拟列表/拖拽/i18n、Docker 加固/LAN 开关（Hub 层仅回环）等已提交（`2b278be`/`936756d`/`842e0c0`）；当前安装为 MSI 0.1.0 `2b278be`（18:53 起；此前为 NSIS），HEAD `842e0c0`；**最终候选待第 2 轮收尾后的干净提交、重建、manifest、证据与平台工单** |
+| 验收平台 | 已注册 dev 账号并确认 `RENAME` 项目成员；截至 2026-12-30 12:53 记录无候选、无工单（本文件生成时未复查） |
 | 大型目录基准 | `H:` 为本地 NTFS 机械盘，卷容量 927.73 GB，已用约 798.8 GB；仅作只读性能参照 |
 
 ## 已确认口径
@@ -21,7 +21,7 @@
 - 交付形态共 5 种：Docker/Web、MSI、NSIS、单文件便携、ZIP 便携。
 - 本机 Web：由本机 C++ Hub 提供本地服务，浏览器可列出并操作任意当前用户有权限的本地磁盘；默认只监听 `127.0.0.1`。
 - 远程/集团 Web：中央 Go 服务处理容器挂载目录，或通过已授权 Agent 处理端点目录；跨机器 Web 不能直接读取另一台电脑的本地磁盘。
-- 资源管理器右键：先做经典 Windows 菜单；Windows 11 一级菜单的 MSIX/稀疏包作为后续增强。
+- 资源管理器右键：经典 Windows 菜单默认注册；Windows 11 一级菜单的稀疏 MSIX 方案已实现并经测试，安装器默认不自动启用（需受信任签名证书）。
 - 操作系统：Windows 10 22H2 x64 与 Windows 11 x64 纳入 V1.0（Win10 22H2 需 ESU/风险确认）；Windows 7/8/8.1/XP 不支持，不另立传统客户端。
 - 性能：支持 500GB 以上大型目录，界面不冻结；500GB 是容量，扫描/预览瓶颈还取决于文件数量、目录深度和介质类型。
 - 安全默认：预览与执行使用同一 C++ 规则引擎；默认不覆盖、不删除；批量操作不承诺整批原子回滚，提供逐项日志与事务日志。
@@ -60,14 +60,15 @@ M0 当前已实现的最小切片：
 - 收集/展平内核与界面：`engine/src/collector.cpp` 按正则分组收集最新版本、展平/保留相对路径、冲突规划；GUI 已提供“收集最新版本”“展平整理”“批量移动/复制”三页。
 - Vue 3 + Element Plus 工作台（参照金舟布局）：顶部标题栏 + 左侧工具导航（文件重命名、文件夹重命名、文件+文件夹、文件时间属性、文件夹时间属性、提取文件名称、提取文件夹名称、批量新建文件夹、收集最新版本、展平整理、批量移动/复制、任务记录、设置）+ 中间批量列表/空状态拖放区 + 右侧属性面板 + 底部状态栏；列表支持排序（手动/名称/自然顺序/修改时间/大小）与抽样（仅前 N 项），排序/抽样同步作用于实时预览、执行与提取；文件重命名面板含 模板/自定义/插入/替换/删除/清理/导入 七个页签，场景模板已内置在“模板”页签；面板固定显示“当前规则”（来源：模板「xxx」/手动设置，含条数与规则明细，支持上移/下移/停用/启用），套用模板=把模板的规则一次性填入当前规则并实时预览，到其他页签修改设置会改为手动规则（模板取消，不叠加）；编号设置（数字/字母/随机/时间/UUID、随机种子、按父目录重置）、大小写、简繁体、拼音、扩展名、按分隔符拆分重组、高级筛选（扩展名/大小/修改时间/只读/隐藏/名称正则）；“包含子文件夹”开关配合 Hub 递归扫描；底部“保存方式”支持覆盖原文件/移动至/另存至（可校验 SHA-256），“冲突处理”支持默认失败/跳过/自动加序号/备份后替换；**预览不再弹出独立对话框**：列表实时显示 原名称/新名称/状态/说明，可直接在“新名称”列编辑单项并重新校验，顶部实时摘要与执行规则/来源；执行前仅弹出轻量确认框，执行后可撤销；文件+文件夹模块可把文件和文件夹改成同一名称（如 `001-报告.pdf` 与 `001-报告` → `报告.pdf` 与 `报告`）；导入支持 CSV/TXT/XLSX/JSON（单列按顺序、两列按旧名映射）；提取支持 CSV/TXT/XLSX；支持资源管理器带入选择、拖拽添加、任务记录（含清空记录）；设置页含本机服务状态/刷新、中英文切换（壳层/导航/设置页）、主题、数据/日志目录与诊断；桌面端通过 Electron 原生对话框、浏览器端通过本机 Hub 的 `--pick` 子进程打开真正的 Windows 资源管理器文件/文件夹选择框；默认浅色、蓝色强调色（`#2563eb`/深色 `#60a5fa`），顶栏可切换浅色/深色/中英文。
 - Electron 桌面壳：单实例、系统托盘、无边框菜单栏、自动连接或启动本机 Hub；关闭窗口默认最小化到托盘。
-- 局域网访问开关（默认关闭）：桌面端/`scripts/toggle-lan-access.ps1` 需显式确认且要求认证；当前 Hub 层仅接受回环，非回环绑定会拒绝并回退 `127.0.0.1`（WEB-007 完整局域网/HTTPS 尚未接线，详见 `packaging/windows/LAN-ACCESS.md`）。
+- 局域网访问（默认关闭）：桌面端/设置页/`scripts/toggle-lan-access.ps1` 需显式确认 + 生成一次性凭据；Hub 支持非回环绑定、Cookie 会话登录、Origin/CSRF、IP 锁定与审计；无内置 TLS，局域网为 HTTP（需反向代理终止 TLS，反代方案未端到端实测），详见 `packaging/windows/LAN-ACCESS.md`。
 - 资源管理器右键：`RenameHubShellExt.dll`（`IExplorerCommand`）注册“使用 RenameHub 重命名”，多选/文件夹/驱动器路径写入选择文件并启动桌面端，工作台自动带入选择；`--selection-file` 同时支持第二实例转发。0.1.0 已修复 COM 引用计数缺陷（旧版会在首次卸载后使计数变负，下一次加载返回悬空工厂指针并导致 Windows 11 25H2 Explorer 崩溃）；修复后生命周期回归测试通过，安装包默认注册经典右键（HKLM，per-machine），也可用 `scripts/renamehub-service.ps1 -Action UnregisterContextMenu` 关闭并清理。
 - Windows 服务：`rh-service.exe` 注册 `RenameHubAgent`（延迟自动启动、LocalSystem、失败重启），持续探测 `127.0.0.1:18420`，异常时以当前登录用户身份拉起本机 Hub；支持 `install/uninstall/status`。
 - 任务 API：`GET /api/v1/jobs/{id}` 返回逐项结果与新旧文件名，任务记录页可查看详情并撤销。
 - Go 控制台：PostgreSQL、健康检查、管理员登录/会话、`/auth/me`、退出登录；账号存储在 PostgreSQL `users` 表，口令仅保存 bcrypt 哈希（不可逆）；管理台包含概览、会话管理、审计日志（搜索/事件筛选/CSV 导出）、用户（新建账号/重置口令）、系统信息、Agent 管理；支持 RBAC（admin/operator/auditor）、登录失败锁定（`RH_LOGIN_MAX_FAILURES`/`RH_LOGIN_LOCK_MINUTES`）、审计哈希链（`GET /api/v1/audit/verify`，追加式触发器）、Agent 注册码/令牌/心跳/吊销（`RH_AGENT_REGISTRATION_TTL_HOURS`）；可选自助注册（`RH_ALLOW_SELF_REGISTRATION=1`，新账号固定为 operator）；忘记口令只能重置：管理员在“用户”页重置（旧会话立即失效），唯一管理员可在服务器运行 `rh-server -reset-password <账号> -new-password <新口令>`（或设置 `RH_NEW_PASSWORD`）。**企业能力**：组织/成员/项目隔离、用户路径范围（scope）及 Agent/任务强制校验、审批与四眼（计划哈希绑定、一次性消费）、离线许可证（HMAC/Ed25519 验签与功能位）、规则/模板中心库与版本历史、报表 CSV/JSON 导出、备份/校验/下载与保留策略、任务队列/优先级/重试/取消与 Agent 领取/回执、TOTP MFA（二步登录）、身份提供方配置（OIDC/SAML/LDAP 仅配置与状态，登录流程未实现）、审计事件扩展；控制台新增组织、审批、许可证、规则/模板、任务、报表、备份与保留页面（admin/operator/auditor 可见性与只读控制）；接口与浏览器测试通过。
-- 验证：C++ CTest 8 个目标（core/rules_v2/metadata_v2/collector/automation/automation_runtime/safety/shell_ext_lifecycle）全部通过；Go 单元+PostgreSQL 集成测试（含企业集成）通过；UI 测试（audit/rules/mixed/advanced/rule-order/edit/picker/live-preview/selection/smoke/automation/virtual-list/rule-drag/i18n/drag-fallback、control-plane-ui、企业控制台页面冒烟、collect/flatten/move-copy 冒烟）通过；性能基准见 `artifacts/bench/`；安装/卸载与打包 E2E 见下文。
+- **第 2 轮增量（2026-12-30 晚）**：**OIDC/SAML/LDAP 登录**（OIDC PKCE+JWKS 验签、SAML 最小 XMLDSig、LDAP/AD bind、SSO 账号映射）、**MFA 恢复码/强制策略/密钥加密**（WebAuthn 仅数据模型与 501）、**备份恢复/保留清理/许可证席位强制/组织安全删除/审批单条 GET**；**受限脚本沙箱**（`script` 规则，自研 AST 解释器、白名单、50ms/10000 步、禁止文件/网络/进程/反射，非完整 JS，管理员授权策略未落地）；**AI 规则助手**（本地确定性 NL→规则 DSL、不联网/不读文件内容/不自动执行；远程 OpenAI 兼容模块仅库级未接 Hub）；**Win11 稀疏 MSIX 现代右键菜单**（文件/文件夹/背景/驱动器/多选 15，Explorer 无崩溃；安装器默认不启用现代菜单）；**完整局域网访问**（显式确认、非回环绑定、Cookie 会话登录、PBKDF2 凭据、Origin/CSRF、IP 锁定、审计、运行期启停；无内置 TLS，需反代）；**性能优化**（正则 worker+编译缓存、规划器缓存、项级 WAL NORMAL + 恢复对账：10k 正则预览 7.7s→2.5s、10k apply 54.5s→20.4s、undo 52.3s→18.0s；100k 预览 24.5s；10k 取消 406ms；100 万条目仍未测）；**i18n 收尾**（zh/en 各 1211 键；Jobs/Automation/规则/错误码全量；三个新工具页框架仍中文）；**发布运维**（真实 NSIS 原地重装/NSIS→MSI/同版本重装/卸载回滚、便携/ZIP 46 项、Docker Compose 32 项、自签名测试证书签名流程、SBOM 157 组件、manifest 与证据包刷新；正式包仍未签名）。
+- 验证（第 2 轮）：C++ CTest **9/9**（core/rules_v2/metadata_v2/collector/automation/automation_runtime/safety/script_ai/shell_ext_lifecycle，40.3s）；Go 全部包（含 PostgreSQL 集成、OIDC/SAML/LDAP mock、恢复/回滚、许可证上限）通过；UI **18 个脚本**通过（audit/rules/mixed/advanced/rule-order/edit/picker/live-preview/selection/smoke/automation/virtual-list/rule-drag/i18n/drag-fallback/jobs-control/new-tools/automation-crud）；`control-plane-ui` 通过；`test_lan_access.ps1` **134/134**；`lan-access-smoke` 7/7；企业身份 UI 11 项、API 冒烟 64/64；脚本/AI 测试 20 用例/681 断言、API 21/21、UI 15/15；Win11 现代/经典菜单各 8 PASS/0 FAIL；安装/卸载/便携/Docker/签名/性能证据见 `artifacts/release/` 与 `artifacts/bench/ROUND2-PERF-REPORT.md`。完整证据与缺口见 `artifacts/reviews/coverage-status-2026-12-30.md` 与 `artifacts/release/ROUND2-STATUS.md`。
 
-仍属于 V1.0 已知边界/缺口（详见 `artifacts/release/V1.0-gap-list.md` 与 `M0-D11-known-issues.md`）：OIDC/SAML 登录跳转回调、LDAP bind 登录与 SSO 账号映射未实现（仅有身份提供方配置/状态）；MFA 恢复码/WebAuthn 未做；备份无自动恢复（生成/校验/下载/保留清理）；许可证席位/端点仅展示未强制计数；500GB+ 全量执行/百万条目/全盘无界遍历未实测；Win10 22H2 未实测；暂停/取消仅在项边界生效；自动化无邮件/IM 通知通道；JS 沙箱、AI 规则助手、Win11 一级右键菜单、完整局域网/HTTPS 访问、代码签名/法务许可证复核未完成；重复文件查找/哈希校验/批量删除/压缩/内容替换等金舟类扩展未在矩阵内。资源管理器右键已修复 COM 引用计数缺陷并通过生命周期/注册/调用验证；360 等安全软件可能拦截安装包/服务/更新 exe（`MSI 1603` 的已确认原因之一），安装前请退出主动防御或加信任区。
+仍属于 V1.0 已知边界/缺口（详见 `artifacts/release/V1.0-gap-list.md`、`M0-D11-known-issues.md` 与 `artifacts/reviews/coverage-status-2026-12-30.md`）：**按 `docs/01` §4.3，V1.0 必须项 70 项中 40 项未达完整（均为部分），V1.0 未达标**，逐项见覆盖状态报告。真实 IdP 的 SAML 兼容性、WebAuthn 注册/断言、MFA 恢复码之外的策略、脚本管理员授权策略、AI 远程端点接线与 HTTPS、反代 TLS 端到端、多用户局域网账号、Win10 22H2、500GB+ 全量执行/100 万条目/全盘无界遍历、SMB/UNC、HEIC/AVIF、Office 样本、加密/损坏 PDF、干净机与真实跨版本升级/降级（无旧包，降级 SKIP）、NSIS 卸载残留 1 文件（F-06 未复现未定位）、便携 `/EXTRACT` 退出码修复后重建、正式代码签名/项目 LICENSE/法务许可证复核/素材授权、群晖 DSM 实机与 NAS 部署、备份恢复维护窗口与跨 schema 兼容、重复文件查找/哈希校验/批量删除/压缩/内容替换等金舟类扩展未在矩阵内。另：`ui-i18n` 的英文预览计数曾因测试数据/顺序出现一次失败，已定位为测试前置任务未清空（脚本已修复）；360 等安全软件可能拦截安装包/服务/更新 exe（`MSI 1603` 的已确认原因之一），安装前请退出主动防御或加信任区。
 
 ### VS Code 一键构建与启动
 
@@ -131,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-pack
 
 产物在 `artifacts/win/`：`RenameHub-<版本>-setup.exe`（NSIS 安装包）、`RenameHub-<版本>-portable.exe`（单文件便携）、`RenameHub-<版本>.msi`（MSI）、`RenameHub-<版本>-win-x64-portable.zip`（ZIP 便携）和 `SHA256SUMS.txt`。安装包为 per-machine（需管理员），默认安装到 `D:\Program Files\RenameHub`（D: 不存在时 NSIS 回退 `%ProgramFiles%`；MSI 可用 `INSTALLFOLDER` 覆盖），自动注册 `RenameHubAgent` 服务、AppPath 与经典资源管理器右键（HKLM），卸载时清理服务/右键；可用 `scripts/renamehub-service.ps1 -Action UnregisterContextMenu` 关闭并清理。便携版同样可按需注册/清理。旧 per-user 版本（`%LOCALAPPDATA%\Programs\RenameHub`）不会被自动迁移，建议先卸载旧包。详细说明见 [packaging/windows/README.md](packaging/windows/README.md)。
 
-已验证：NSIS 安装/卸载、MSI 安装/卸载、单文件便携解压与启动、ZIP 解压后启动；打包应用均通过 `apps/desktop/scripts/e2e-packaged.mjs`（`app.isPackaged=true`、内置 Hub 自启动与退出、页面无报错）。经典右键扩展（修复后）已在 Windows 11 25H2 上验证：Explorer 可加载 `RenameHubShellExt.dll`、枚举出“使用 RenameHub 重命名”、通过 `FolderItem.InvokeVerb` 正确转发所选路径，连续打开目录未产生崩溃事件。安装包需在管理员终端执行；安装/卸载后请核对服务 `RenameHubAgent`、右键注册表与进程。
+已验证（2026-12-30 第 1 轮，开发机 Windows 11 26200）：MSI 安装、同版本重装（`842e0c0` 增加 `AllowSameVersionUpgrades="yes"`，重装后仅 1 个卸载项；此前 `20261230-182107` 曾双卸载项）、MSI 卸载（`msiexec /x` exit 0，原始日志待归档）；NSIS 安装（18:30）与原地重装（`20261230-184047`：67 PASS/0 FAIL/3 SKIP）；`20261230-184712` NSIS→MSI 升级 + MSI 同版本重装 78 PASS/1 FAIL/2 SKIP（**FAIL：NSIS 卸载后安装目录残留 1 个文件，F-06**；降级因无旧包 SKIP），最终安装为 MSI 0.1.0 `2b278be`；旧包 NSIS 卸载 exit 0（14:42）；单文件便携/ZIP 当前包已重建（18:15/18:19）但本轮未复跑启动 E2E；打包应用旧基线曾通过 `apps/desktop/scripts/e2e-packaged.mjs`。服务 `RenameHubAgent` 当前 Running、延迟自启、失败恢复 3 次（5s/10s/30s）；Hub `18420` 报 `version=0.1.0`、`git_commit=2b278be`。经典右键默认注册 HKLM，`20261230-183120` 19 PASS/0 FAIL：Explorer 可加载 `RenameHubShellExt.dll`、枚举“使用 RenameHub 重命名”、调用转发文件/文件夹/驱动器路径，Explorer 稳定；多选 10 项、背景入口（当前未注册）、真实 Explorer 菜单截图与 Win10 22H2 未覆盖。MSI 前两次 1603/1721 已定位与本机 360 主动防御（`ZhuDongFangYu` + `360FsFlt`/`360Box64`/`360AntiSteal`）拦截有关，退出 360 后安装成功；安装前请退出主动防御或加信任区，干净环境仍需复测。安装包需在管理员终端执行；安装/卸载后请核对服务 `RenameHubAgent`、右键注册表与进程。证据见 `artifacts/release/install-verification/`、`artifacts/release/shell-verification/`。
 
 ### 手工构建与验证
 

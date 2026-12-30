@@ -80,6 +80,12 @@ struct RuleOp {
   // The rearrangement template lives in `text` and uses {0}, {1}, ... {N}.
   std::string delimiter;
   bool trim_fields = false;
+  // script (RULE-017): source of a restricted sandbox script. The script
+  // receives the current name through whitelisted functions (name(), ext(),
+  // full(), parent(), index(), ...) and must return the complete new file
+  // name as a string. See renamehub/sandbox.hpp for the supported subset and
+  // limits. Scripts never get file, network or process access.
+  std::string script;
 };
 
 struct RuleSet {
@@ -189,5 +195,34 @@ bool MatchesRegexFilters(const std::string& file_name,
                          const std::vector<std::string>& exclude_regex,
                          bool& included, std::string& message,
                          std::string* code = nullptr);
+
+// RULE-017 script sandbox helpers. The sandbox module (sandbox.cpp) does not
+// reach into the rules internals; these helpers reuse the vetted regex
+// guard/worker, date formatter, case conversion and pinyin tables so script
+// functions behave exactly like the equivalent built-in rules.
+//
+// ScriptRegexReplace runs the ECMAScript replacement with the same complexity
+// guard and input-length limit as regex_replace, using timeout_ms as the
+// wall-clock budget. On failure it returns false and fills code with the same
+// error codes as ApplyRuleSet (invalid_rule, regex_too_complex,
+// regex_input_too_long, regex_timeout).
+bool ScriptRegexReplace(const std::string& input, const std::string& pattern,
+                        const std::string& replacement, int timeout_ms,
+                        std::string& output, std::string& code,
+                        std::string& message);
+
+// ScriptFormatDate formats the source modified time using the same
+// yyyy/yy/MM/dd/HH/mm/ss tokens as the date rule.
+bool ScriptFormatDate(const std::filesystem::path& source,
+                      const std::string& format, std::string& output,
+                      std::string& message);
+
+// ScriptCase applies the same Unicode-aware case conversion as the case rule
+// (mode: lower | upper | title | capitalize).
+std::string ScriptCase(const std::string& input, const std::string& mode);
+
+// ScriptPinyin applies the same pinyin conversion as the pinyin rule
+// (mode: full | initials).
+std::string ScriptPinyin(const std::string& input, const std::string& mode);
 
 }  // namespace rh

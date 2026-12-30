@@ -127,6 +127,54 @@ func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"approvals": payload})
 }
 
+// handleApprovalItem implements GET /approvals/{id}. Visibility mirrors the
+// list endpoint: administrators see every approval; operators see global
+// approvals, approvals of organizations they belong to and their own
+// requests; auditors see global and organization approvals. Anything else is
+// reported as 404 to avoid leaking existence across tenants.
+func (s *Server) handleApprovalItem(w http.ResponseWriter, r *http.Request) {
+	actor, _, ok := s.requireRole(w, r, RoleAdmin, RoleOperator, RoleAuditor)
+	if !ok {
+		return
+	}
+	approvalID := pathID(r, "id")
+	if approvalID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "approval id is required")
+		return
+	}
+	record, err := s.store.FindApproval(r.Context(), approvalID)
+	if err != nil {
+		if errors.Is(err, store.ErrApprovalNotFound) {
+			writeError(w, http.StatusNotFound, "approval_not_found", "approval not found")
+			return
+		}
+		slog.Error("approval lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not load approval")
+		return
+	}
+	if actor.Role != RoleAdmin {
+		visible := record.OrganizationID == ""
+		if !visible && record.OrganizationID != "" {
+			orgIDs, orgErr := s.userOrgIDs(r.Context(), actor)
+			if orgErr != nil {
+				slog.Error("listing user organizations failed", "error", orgErr)
+				writeError(w, http.StatusInternalServerError, "internal_error", "could not load approval")
+				return
+			}
+			visible = containsString(orgIDs, record.OrganizationID)
+		}
+		if !visible && actor.Role == RoleOperator {
+			visible = (record.RequestedByID != "" && record.RequestedByID == actor.ID) ||
+				(record.RequestedByID == "" && record.RequestedBy == actor.Name)
+		}
+		if !visible {
+			writeError(w, http.StatusNotFound, "not_found", "approval not found")
+			return
+		}
+	}
+	writeOK(w, map[string]any{"approval": approvalPayload(record, s.nowTime())})
+}
+
 type createApprovalRequest struct {
 	Action          string          `json:"action"`
 	Title           string          `json:"title"`

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -94,12 +95,23 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 			"label must be at most 80 characters")
 		return
 	}
+	record, err := s.performBackup(r.Context(), actor.Name, label, clientIP(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "backup_failed", "could not create backup")
+		return
+	}
+	writeOK(w, map[string]any{"backup": backupPayload(record)})
+}
+
+// performBackup snapshots the metadata tables, writes the backup file
+// atomically, records its metadata and audits backup_created. It is shared by
+// POST /backups and the automatic pre-restore safety backup.
+func (s *Server) performBackup(ctx context.Context, createdBy, label, ip string) (store.BackupRecord, error) {
 	now := s.nowTime()
-	snapshots, err := s.store.SnapshotMetadata(r.Context())
+	snapshots, err := s.store.SnapshotMetadata(ctx)
 	if err != nil {
 		slog.Error("metadata snapshot failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not snapshot metadata")
-		return
+		return store.BackupRecord{}, fmt.Errorf("snapshot metadata: %w", err)
 	}
 	document := backupDocument{
 		FormatVersion: 1,
@@ -116,8 +128,7 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 	encoded, err := json.MarshalIndent(document, "", "  ")
 	if err != nil {
 		slog.Error("encoding backup failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not encode backup")
-		return
+		return store.BackupRecord{}, fmt.Errorf("encode backup: %w", err)
 	}
 	encoded = append(encoded, '\n')
 	digest := sha256.Sum256(encoded)
@@ -125,21 +136,18 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 	id, err := auth.NewPrefixedID("bkp_")
 	if err != nil {
 		slog.Error("backup id generation failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not create backup")
-		return
+		return store.BackupRecord{}, fmt.Errorf("generate backup id: %w", err)
 	}
 	filename := fmt.Sprintf("renamehub-backup-%s-%s.json", now.UTC().Format("20060102-150405"), id)
 	if err := os.MkdirAll(s.backupDir, 0o700); err != nil {
 		slog.Error("creating backup directory failed", "error", err, "dir", s.backupDir)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not create backup directory")
-		return
+		return store.BackupRecord{}, fmt.Errorf("create backup directory: %w", err)
 	}
 	finalPath := filepath.Join(s.backupDir, filename)
 	tempFile, err := os.CreateTemp(s.backupDir, ".renamehub-backup-*.tmp")
 	if err != nil {
 		slog.Error("creating backup temp file failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not write backup file")
-		return
+		return store.BackupRecord{}, fmt.Errorf("create backup temp file: %w", err)
 	}
 	tempPath := tempFile.Name()
 	cleanupTemp := func() {
@@ -149,32 +157,27 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 	if err := tempFile.Chmod(0o600); err != nil {
 		cleanupTemp()
 		slog.Error("setting backup file permissions failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not write backup file")
-		return
+		return store.BackupRecord{}, fmt.Errorf("set backup permissions: %w", err)
 	}
 	if _, err := tempFile.Write(encoded); err != nil {
 		cleanupTemp()
 		slog.Error("writing backup file failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not write backup file")
-		return
+		return store.BackupRecord{}, fmt.Errorf("write backup file: %w", err)
 	}
 	if err := tempFile.Sync(); err != nil {
 		cleanupTemp()
 		slog.Error("syncing backup file failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not write backup file")
-		return
+		return store.BackupRecord{}, fmt.Errorf("sync backup file: %w", err)
 	}
 	if err := tempFile.Close(); err != nil {
 		_ = os.Remove(tempPath)
 		slog.Error("closing backup file failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not write backup file")
-		return
+		return store.BackupRecord{}, fmt.Errorf("close backup file: %w", err)
 	}
 	if err := os.Rename(tempPath, finalPath); err != nil {
 		_ = os.Remove(tempPath)
 		slog.Error("finalizing backup file failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not finalize backup file")
-		return
+		return store.BackupRecord{}, fmt.Errorf("finalize backup file: %w", err)
 	}
 	countsJSON, _ := json.Marshal(document.TableCounts)
 	record := store.BackupRecord{
@@ -185,19 +188,18 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 		SHA256:      checksum,
 		Status:      "completed",
 		TableCounts: countsJSON,
-		CreatedBy:   actor.Name,
+		CreatedBy:   createdBy,
 		CreatedAt:   now,
 	}
-	if err := s.store.CreateBackupRecord(r.Context(), record); err != nil {
+	if err := s.store.CreateBackupRecord(ctx, record); err != nil {
 		_ = os.Remove(finalPath)
 		slog.Error("recording backup metadata failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "backup_failed", "could not record backup metadata")
-		return
+		return store.BackupRecord{}, fmt.Errorf("record backup metadata: %w", err)
 	}
-	s.recordAudit(r.Context(), actor.Name, "backup_created", "backup:"+record.ID, clientIP(r))
+	s.recordAudit(ctx, createdBy, "backup_created", "backup:"+record.ID, ip)
 	slog.Info("metadata backup created", "backup_id", record.ID, "filename", filename,
 		"size_bytes", record.SizeBytes, "sha256", checksum)
-	writeOK(w, map[string]any{"backup": backupPayload(record)})
+	return record, nil
 }
 
 func (s *Server) backupPath(record store.BackupRecord) (string, error) {
@@ -553,8 +555,21 @@ func (s *Server) handleRetentionCleanup(w http.ResponseWriter, r *http.Request) 
 			"approvals_deleted":            counts.ApprovalsDeleted,
 			"backups_deleted":              counts.BackupsDeleted,
 			"backup_files_removed":         filesRemoved,
+			"mfa_challenges_deleted":       counts.MFAChallengesDeleted,
+			"login_attempts_deleted":       counts.LoginAttemptsDeleted,
+			"sso_states_deleted":           counts.SSOStatesDeleted,
 			"audit_events_retained":        true,
 			"audit_events_older_than_days": counts.AuditEventsOlderThanDays,
+			"audit_policy":                 "audit events are append-only and never physically deleted; audit_days is reported for planning and export retention",
+			"policy": map[string]any{
+				"audit_days":        settings.AuditDays,
+				"sessions_days":     settings.SessionsDays,
+				"tasks_days":        settings.TasksDays,
+				"approvals_days":    settings.ApprovalsDays,
+				"backups_days":      settings.BackupsDays,
+				"backup_keep_count": settings.BackupKeepCount,
+			},
+			"executed_by":                  actor.Name,
 			"executed_at":                  formatTime(now),
 		},
 	})

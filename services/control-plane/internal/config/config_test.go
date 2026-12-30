@@ -13,6 +13,9 @@ func TestLoadDefaults(t *testing.T) {
 		"RH_LOGIN_LOCK_MINUTES",
 		"RH_AGENT_REGISTRATION_TTL_HOURS",
 		"RH_ALLOW_SELF_REGISTRATION",
+		"RH_MFA_ENCRYPTION_KEY",
+		"RH_MFA_REQUIRED_ROLES",
+		"RH_SSO_EXCHANGE_TTL_SECONDS",
 	} {
 		t.Setenv(name, "")
 	}
@@ -89,5 +92,52 @@ func TestLoadRequiresDatabaseURL(t *testing.T) {
 	t.Setenv("RH_DATABASE_URL", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected missing database URL to be rejected")
+	}
+}
+
+func TestLoadMFAAndSSOSettings(t *testing.T) {
+	t.Setenv("RH_DATABASE_URL", "postgres://user:pass@127.0.0.1:5432/renamehub?sslmode=disable")
+	for _, name := range []string{"RH_MFA_ENCRYPTION_KEY", "RH_MFA_REQUIRED_ROLES", "RH_SSO_EXCHANGE_TTL_SECONDS"} {
+		t.Setenv(name, "")
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfg.MFAEncryptionKey != "" || len(cfg.MFARequiredRoles) != 0 {
+		t.Fatalf("MFA encryption/enforcement must default to off: %+v", cfg)
+	}
+	if cfg.SSOExchangeTTL != 120*time.Second {
+		t.Fatalf("unexpected default SSO exchange TTL: %v", cfg.SSOExchangeTTL)
+	}
+
+	t.Setenv("RH_MFA_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef")
+	t.Setenv("RH_MFA_REQUIRED_ROLES", "admin, auditor")
+	t.Setenv("RH_SSO_EXCHANGE_TTL_SECONDS", "60")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if cfg.MFAEncryptionKey == "" || len(cfg.MFARequiredRoles) != 2 ||
+		cfg.MFARequiredRoles[0] != "admin" || cfg.MFARequiredRoles[1] != "auditor" {
+		t.Fatalf("unexpected MFA settings: %+v", cfg)
+	}
+	if cfg.SSOExchangeTTL != 60*time.Second {
+		t.Fatalf("unexpected SSO exchange TTL: %v", cfg.SSOExchangeTTL)
+	}
+
+	t.Setenv("RH_MFA_REQUIRED_ROLES", "superuser")
+	if _, err := Load(); err == nil {
+		t.Fatal("unsupported MFA role should be rejected")
+	}
+	t.Setenv("RH_MFA_REQUIRED_ROLES", "all")
+	t.Setenv("RH_MFA_ENCRYPTION_KEY", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("short MFA encryption key should be rejected")
+	}
+	t.Setenv("RH_MFA_ENCRYPTION_KEY", "")
+	t.Setenv("RH_SSO_EXCHANGE_TTL_SECONDS", "5")
+	if _, err := Load(); err == nil {
+		t.Fatal("out-of-range SSO exchange TTL should be rejected")
 	}
 }

@@ -57,6 +57,32 @@ func redactProviderConfig(providerType string, raw []byte) (map[string]any, bool
 	return config, hasSecret
 }
 
+// providerLoginEnabled reports whether a stored provider is ready to serve
+// SSO logins: it must be configured, enabled and carry the minimum fields
+// required by its login flow.
+func providerLoginEnabled(providerType string, provider store.AuthProvider, configured bool) bool {
+	if !configured || !provider.Enabled {
+		return false
+	}
+	config := decodeProviderConfig(provider.Config)
+	str := func(key string) string {
+		value, _ := config[key].(string)
+		return strings.TrimSpace(value)
+	}
+	switch providerType {
+	case "oidc":
+		return str("issuer") != "" && str("client_id") != "" &&
+			(str("redirect_uri") != "" || str("redirect_url") != "")
+	case "saml":
+		hasDirect := str("sso_url") != "" && str("certificate") != ""
+		hasMetadata := str("idp_metadata") != "" || str("idp_metadata_url") != ""
+		return str("entity_id") != "" && (hasDirect || hasMetadata)
+	case "ldap":
+		return str("url") != "" && str("base_dn") != ""
+	}
+	return false
+}
+
 func providerPayload(providerType string, provider store.AuthProvider, configured bool) map[string]any {
 	config := map[string]any{}
 	hasSecret := false
@@ -71,7 +97,7 @@ func providerPayload(providerType string, provider store.AuthProvider, configure
 		"has_secret":    hasSecret,
 		"updated_by":    provider.UpdatedBy,
 		"updated_at":    optionalTime(&provider.UpdatedAt),
-		"login_enabled": false,
+		"login_enabled": providerLoginEnabled(providerType, provider, configured),
 	}
 }
 
@@ -103,6 +129,60 @@ func validateProviderConfig(providerType string, config map[string]any) error {
 			return fmt.Errorf("%s must be an http(s) URL", key)
 		}
 	}
+	optionalString := func(key string) (string, error) {
+		value, exists := config[key]
+		if !exists || value == nil {
+			return "", nil
+		}
+		text, isString := value.(string)
+		if !isString {
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		return strings.TrimSpace(text), nil
+	}
+	optionalBool := func(key string) (bool, error) {
+		value, exists := config[key]
+		if !exists || value == nil {
+			return false, nil
+		}
+		flag, isBool := value.(bool)
+		if !isBool {
+			return false, fmt.Errorf("%s must be a boolean", key)
+		}
+		return flag, nil
+	}
+	validateRole := func(key string) error {
+		role, err := optionalString(key)
+		if err != nil {
+			return err
+		}
+		if role == "" {
+			return nil
+		}
+		switch strings.ToLower(role) {
+		case "operator", "auditor":
+			return nil
+		default:
+			return fmt.Errorf("%s must be operator or auditor", key)
+		}
+	}
+	validateMapping := func(key string) error {
+		mapping, ok := config[key]
+		if !ok || mapping == nil {
+			return nil
+		}
+		object, isMap := mapping.(map[string]any)
+		if !isMap {
+			return fmt.Errorf("%s must be an object", key)
+		}
+		for field, value := range object {
+			text, isString := value.(string)
+			if !isString || strings.TrimSpace(text) == "" {
+				return fmt.Errorf("%s.%s must be a non-empty string", key, field)
+			}
+		}
+		return nil
+	}
 	switch providerType {
 	case "oidc":
 		issuer, err := requireString("issuer")
@@ -115,9 +195,13 @@ func validateProviderConfig(providerType string, config map[string]any) error {
 		if _, err := requireString("client_id"); err != nil {
 			return err
 		}
-		redirectURI, err := requireString("redirect_uri")
-		if err != nil {
-			return err
+		redirectURI, _ := optionalString("redirect_uri")
+		redirectURL, _ := optionalString("redirect_url")
+		if redirectURI == "" && redirectURL == "" {
+			return errors.New("redirect_uri is required")
+		}
+		if redirectURI == "" {
+			redirectURI = redirectURL
 		}
 		if err := validateHTTPURL("redirect_uri", redirectURI, true); err != nil {
 			return err
@@ -138,24 +222,79 @@ func validateProviderConfig(providerType string, config map[string]any) error {
 				}
 			}
 		}
+		for _, key := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri"} {
+			value, err := optionalString(key)
+			if err != nil {
+				return err
+			}
+			if value != "" {
+				if err := validateHTTPURL(key, value, true); err != nil {
+					return err
+				}
+			}
+		}
+		for _, key := range []string{"auto_create", "require_verified_email"} {
+			if _, err := optionalBool(key); err != nil {
+				return err
+			}
+		}
+		if err := validateRole("default_role"); err != nil {
+			return err
+		}
+		for _, key := range []string{"email_claim", "name_claim", "username_claim"} {
+			if _, err := optionalString(key); err != nil {
+				return err
+			}
+		}
 	case "saml":
 		if _, err := requireString("entity_id"); err != nil {
 			return err
 		}
-		ssoURL, err := requireString("sso_url")
-		if err != nil {
-			return err
+		ssoURL, _ := optionalString("sso_url")
+		certificate, _ := optionalString("certificate")
+		metadataInline, _ := optionalString("idp_metadata")
+		metadataURL, _ := optionalString("idp_metadata_url")
+		if ssoURL == "" && certificate == "" && metadataInline == "" && metadataURL == "" {
+			return errors.New("sso_url and certificate (or idp_metadata / idp_metadata_url) are required")
 		}
-		if err := validateHTTPURL("sso_url", ssoURL, true); err != nil {
-			return err
-		}
-		if _, err := requireString("certificate"); err != nil {
-			return err
-		}
-		if mapping, ok := config["attribute_mapping"]; ok && mapping != nil {
-			if _, isMap := mapping.(map[string]any); !isMap {
-				return errors.New("attribute_mapping must be an object")
+		if ssoURL != "" {
+			if err := validateHTTPURL("sso_url", ssoURL, true); err != nil {
+				return err
 			}
+		}
+		if metadataURL != "" {
+			if err := validateHTTPURL("idp_metadata_url", metadataURL, true); err != nil {
+				return err
+			}
+		}
+		if ssoURL == "" && metadataInline == "" && metadataURL == "" {
+			return errors.New("sso_url is required when no IdP metadata is configured")
+		}
+		if certificate == "" && metadataInline == "" && metadataURL == "" {
+			return errors.New("certificate is required when no IdP metadata is configured")
+		}
+		if metadataInline != "" && !strings.Contains(metadataInline, "<") {
+			return errors.New("idp_metadata must be a SAML metadata XML document")
+		}
+		for _, key := range []string{"sp_entity_id", "acs_url", "name_id_format"} {
+			value, err := optionalString(key)
+			if err != nil {
+				return err
+			}
+			if value != "" && (key == "acs_url") {
+				if err := validateHTTPURL(key, value, true); err != nil {
+					return err
+				}
+			}
+		}
+		if err := validateMapping("attribute_mapping"); err != nil {
+			return err
+		}
+		if _, err := optionalBool("auto_create"); err != nil {
+			return err
+		}
+		if err := validateRole("default_role"); err != nil {
+			return err
 		}
 	case "ldap":
 		ldapURL, err := requireString("url")
@@ -167,11 +306,13 @@ func validateProviderConfig(providerType string, config map[string]any) error {
 			(parsed.Scheme != "ldap" && parsed.Scheme != "ldaps") {
 			return errors.New("url must be an ldap:// or ldaps:// URL")
 		}
-		if _, err := requireString("bind_dn"); err != nil {
-			return err
-		}
 		if _, err := requireString("base_dn"); err != nil {
 			return err
+		}
+		bindDN, _ := optionalString("bind_dn")
+		bindPassword, _ := optionalString("bind_password")
+		if bindPassword != "" && bindDN == "" {
+			return errors.New("bind_dn is required when bind_password is set")
 		}
 		if password, ok := config["bind_password"]; ok {
 			if _, isString := password.(string); !isString {
@@ -183,10 +324,22 @@ func validateProviderConfig(providerType string, config map[string]any) error {
 				return errors.New("user_filter must be a string")
 			}
 		}
-		if mapping, ok := config["attribute_mapping"]; ok && mapping != nil {
-			if _, isMap := mapping.(map[string]any); !isMap {
-				return errors.New("attribute_mapping must be an object")
+		if err := validateMapping("attribute_mapping"); err != nil {
+			return err
+		}
+		for _, key := range []string{"start_tls", "tls_skip_verify", "auto_create"} {
+			if _, err := optionalBool(key); err != nil {
+				return err
 			}
+		}
+		if raw, ok := config["timeout_seconds"]; ok && raw != nil {
+			number, isNumber := raw.(float64)
+			if !isNumber || number < 1 || number > 30 || number != float64(int(number)) {
+				return errors.New("timeout_seconds must be an integer between 1 and 30")
+			}
+		}
+		if err := validateRole("default_role"); err != nil {
+			return err
 		}
 	default:
 		return errors.New("unsupported provider type")
@@ -279,6 +432,14 @@ func (s *Server) handleAuthProviderItem(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+	// Accept redirect_url as an alias for redirect_uri so either field works.
+	if providerType == "oidc" {
+		if _, hasRedirect := config["redirect_uri"]; !hasRedirect {
+			if alias, ok := config["redirect_url"]; ok {
+				config["redirect_uri"] = alias
+			}
+		}
+	}
 	if err := validateProviderConfig(providerType, config); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_provider", err.Error())
 		return
@@ -306,10 +467,11 @@ func (s *Server) handleAuthProviderItem(w http.ResponseWriter, r *http.Request) 
 	writeOK(w, map[string]any{"provider": providerPayload(providerType, saved, true)})
 }
 
+// handleSSOStatus is intentionally public: the login page calls it before a
+// session exists to decide which SSO entry points to show. It only exposes
+// booleans (configured / enabled / login_enabled), never configuration or
+// secrets.
 func (s *Server) handleSSOStatus(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireRole(w, r, RoleAdmin, RoleOperator, RoleAuditor); !ok {
-		return
-	}
 	stored, err := s.store.ListAuthProviders(r.Context())
 	if err != nil {
 		slog.Error("listing auth providers failed", "error", err)
@@ -321,17 +483,51 @@ func (s *Server) handleSSOStatus(w http.ResponseWriter, r *http.Request) {
 		byType[provider.Type] = provider
 	}
 	providers := make(map[string]any, len(providerTypes))
+	methods := make([]string, 0, len(providerTypes))
 	for _, providerType := range providerTypes {
 		provider, configured := byType[providerType]
+		loginEnabled := providerLoginEnabled(providerType, provider, configured)
 		providers[providerType] = map[string]any{
 			"configured":    configured,
 			"enabled":       configured && provider.Enabled,
-			"login_enabled": false,
+			"login_enabled": loginEnabled,
+		}
+		if loginEnabled {
+			methods = append(methods, providerType)
 		}
 	}
 	writeOK(w, map[string]any{
-		"providers":     providers,
-		"login_enabled": false,
-		"note":          "OIDC/SAML/LDAP login flows are not implemented in this release; configuration is stored and audited for a future round.",
+		"providers":            providers,
+		"login_enabled":        len(methods) > 0,
+		"methods":              methods,
+		"local_login_enabled":  true,
+		"webauthn_available":   false,
+		"mfa_policy":           s.mfaPolicyPayload(),
+		"note":                 "OIDC, SAML and LDAP login are enabled when a provider is configured and enabled; local administrator login always remains available.",
 	})
+}
+
+// mfaPolicyPayload describes the configured MFA enforcement policy without
+// exposing any user state.
+func (s *Server) mfaPolicyPayload() map[string]any {
+	roles := make([]string, 0, len(s.mfaRequiredRoles))
+	for _, role := range []string{RoleAdmin, RoleOperator, RoleAuditor} {
+		if s.mfaRequiredRoles[role] {
+			roles = append(roles, role)
+		}
+	}
+	enforced := s.mfaRequiredAll || len(roles) > 0
+	note := "MFA enrollment is optional for all accounts."
+	if s.mfaRequiredAll {
+		note = "MFA enrollment is required for all accounts."
+	} else if enforced {
+		note = "MFA enrollment is required for the configured roles."
+	}
+	return map[string]any{
+		"enforced":       enforced,
+		"required_roles": roles,
+		"enforced_for_all": s.mfaRequiredAll,
+		"default_off":    !enforced,
+		"note":           note,
+	}
 }

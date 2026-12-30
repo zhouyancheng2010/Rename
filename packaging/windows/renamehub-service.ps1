@@ -260,12 +260,14 @@ function Set-ContextMenuRegistry {
   $verbs = @(
     'Software\Classes\*\shell\RenameHub',
     'Software\Classes\Directory\shell\RenameHub',
+    'Software\Classes\Directory\Background\shell\RenameHub',
     'Software\Classes\Drive\shell\RenameHub'
   )
   foreach ($verb in $verbs) {
     Set-RegistryString -Hive $Hive -SubKey $verb -Name '' -Value $VerbTitle
     Set-RegistryString -Hive $Hive -SubKey $verb -Name 'MUIVerb' -Value $VerbTitle
     Set-RegistryString -Hive $Hive -SubKey $verb -Name 'ExplorerCommandHandler' -Value $Clsid
+    Set-RegistryString -Hive $Hive -SubKey $verb -Name 'MultiSelectModel' -Value 'Player'
   }
   Set-RegistryString -Hive $Hive -SubKey $AppRegistryKey -Name 'AppPath' -Value $AppPath
   Set-RegistryString -Hive $Hive -SubKey $AppRegistryKey -Name 'InstallDir' -Value $InstallDir
@@ -276,6 +278,7 @@ function Clear-ContextMenuRegistry {
   Remove-RegistryTree -Hive $Hive -SubKey ('Software\Classes\CLSID\' + $Clsid)
   Remove-RegistryTree -Hive $Hive -SubKey 'Software\Classes\*\shell\RenameHub'
   Remove-RegistryTree -Hive $Hive -SubKey 'Software\Classes\Directory\shell\RenameHub'
+  Remove-RegistryTree -Hive $Hive -SubKey 'Software\Classes\Directory\Background\shell\RenameHub'
   Remove-RegistryTree -Hive $Hive -SubKey 'Software\Classes\Drive\shell\RenameHub'
   Remove-RegistryValue -Hive $Hive -SubKey $AppRegistryKey -Name 'AppPath'
   Remove-RegistryValue -Hive $Hive -SubKey $AppRegistryKey -Name 'InstallDir'

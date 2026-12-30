@@ -3,13 +3,16 @@
 
 #include <filesystem>
 #include <fstream>
+#include <chrono>
 #include <iterator>
 #include <regex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nlohmann/json.hpp"
 #include "renamehub/filesystem.hpp"
+#include "renamehub/hub_auth.hpp"
 #include "renamehub/local_hub.hpp"
 #include "renamehub/metadata.hpp"
 #include "renamehub/planner.hpp"
@@ -1786,4 +1789,666 @@ TEST_CASE("LocalHub upgrades a legacy jobs database without queue columns") {
   REQUIRE(applied["ok"].get<bool>());
   CHECK(applied["data"]["priority"].get<int>() == 5);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// LAN access / authentication (WEB-007 / DEP-015) unit tests
+// ---------------------------------------------------------------------------
+
+TEST_CASE("LAN bind and Origin policy") {
+  using namespace rh::hubauth;
+
+  CHECK(IsValidLanBindAddress("0.0.0.0"));
+  CHECK(IsValidLanBindAddress("192.168.1.20"));
+  CHECK(IsValidLanBindAddress("10.0.0.5"));
+  CHECK_FALSE(IsValidLanBindAddress("127.0.0.1"));
+  CHECK_FALSE(IsValidLanBindAddress("localhost"));
+  CHECK_FALSE(IsValidLanBindAddress("224.0.0.1"));
+  CHECK_FALSE(IsValidLanBindAddress("255.255.255.255"));
+  CHECK_FALSE(IsValidLanBindAddress("300.1.1.1"));
+  CHECK_FALSE(IsValidLanBindAddress(""));
+
+  CHECK(IsLoopbackHostName("127.0.0.1"));
+  CHECK(IsLoopbackHostName("localhost"));
+  CHECK(IsLoopbackHostName("::1"));
+  CHECK_FALSE(IsLoopbackHostName("192.168.1.20"));
+  CHECK(IsPrivateIPv4("192.168.1.20"));
+  CHECK(IsPrivateIPv4("10.1.2.3"));
+  CHECK(IsPrivateIPv4("172.16.0.9"));
+  CHECK_FALSE(IsPrivateIPv4("8.8.8.8"));
+
+  CHECK(NormalizeOrigin("HTTP://Example.COM:80/path?x=1") ==
+        "http://example.com");
+  CHECK(NormalizeOrigin("https://RenameHub.Example.com:443") ==
+        "https://renamehub.example.com");
+  CHECK(NormalizeOrigin("https://renamehub.example.com:8443/") ==
+        "https://renamehub.example.com:8443");
+  CHECK(NormalizeOrigin("null").empty());
+  CHECK(NormalizeOrigin("file:///C:/x").empty());
+
+  std::string cookieValue;
+  CHECK(ExtractCookieValue("a=1; rh_session=abc123; b=2", "rh_session",
+                           cookieValue));
+  CHECK(cookieValue == "abc123");
+  CHECK_FALSE(ExtractCookieValue("a=1; b=2", "rh_session", cookieValue));
+
+  OriginPolicy loopback;
+  loopback.lanMode = false;
+  loopback.bindAddress = "127.0.0.1";
+  loopback.port = 18438;
+  CHECK(loopback.IsAllowedHost("127.0.0.1:18438"));
+  CHECK(loopback.IsAllowedHost("localhost:18438"));
+  CHECK_FALSE(loopback.IsAllowedHost("evil.example:18438"));
+  CHECK_FALSE(loopback.IsAllowedHost("127.0.0.1:18439"));
+  CHECK_FALSE(loopback.IsAllowedHost("192.168.1.5:18438"));
+  CHECK(loopback.IsAllowedOrigin("http://127.0.0.1:18438",
+                                 "127.0.0.1:18438"));
+  CHECK(loopback.IsAllowedOrigin("http://localhost:18438",
+                                 "localhost:18438"));
+  CHECK_FALSE(loopback.IsAllowedOrigin("http://evil.example:18438",
+                                       "127.0.0.1:18438"));
+  CHECK_FALSE(loopback.IsAllowedOrigin("null", "127.0.0.1:18438"));
+
+  OriginPolicy lan;
+  lan.lanMode = true;
+  lan.bindAddress = "0.0.0.0";
+  lan.port = 18439;
+  CHECK(lan.IsAllowedHost("192.168.1.5:18439"));
+  CHECK(lan.IsAllowedHost("10.0.0.8:18439"));
+  CHECK(lan.IsAllowedHost("my-workstation:18439"));
+  CHECK_FALSE(lan.IsAllowedHost("evil.example:18439"));
+  CHECK(lan.IsAllowedOrigin("http://192.168.1.5:18439",
+                            "192.168.1.5:18439"));
+  CHECK(lan.IsAllowedOrigin("http://192.168.1.5:18439/#/files",
+                            "192.168.1.5:18439"));
+  CHECK_FALSE(lan.IsAllowedOrigin("http://192.168.1.6:18439",
+                                  "192.168.1.5:18439"));
+  CHECK_FALSE(lan.IsAllowedOrigin("https://192.168.1.5:18439",
+                                  "192.168.1.5:18439"));
+  CHECK(lan.IsAllowedOrigin("http://127.0.0.1:18439", "127.0.0.1:18439"));
+
+  OriginPolicy specific;
+  specific.lanMode = true;
+  specific.bindAddress = "192.168.1.10";
+  specific.port = 18439;
+  CHECK(specific.IsAllowedHost("192.168.1.10:18439"));
+  CHECK_FALSE(specific.IsAllowedHost("192.168.1.11:18439"));
+  CHECK(specific.IsAllowedOrigin("http://192.168.1.10:18439",
+                                 "192.168.1.10:18439"));
+
+  OriginPolicy proxy;
+  proxy.lanMode = true;
+  proxy.bindAddress = "127.0.0.1";
+  proxy.port = 18439;
+  proxy.tlsProxy = true;
+  proxy.allowedOrigins = {"https://renamehub.example.com"};
+  proxy.allowedHosts = {"renamehub.internal"};
+  CHECK(proxy.IsAllowedHost("renamehub.example.com"));
+  CHECK(proxy.IsAllowedHost("renamehub.internal:8443"));
+  CHECK(proxy.IsAllowedOrigin("https://renamehub.example.com",
+                              "renamehub.example.com"));
+  CHECK_FALSE(proxy.IsAllowedOrigin("http://renamehub.example.com",
+                                    "renamehub.example.com"));
+  CHECK_FALSE(proxy.IsAllowedOrigin("https://evil.example.com",
+                                    "renamehub.example.com"));
+}
+
+TEST_CASE("LAN auth bootstrap, login, lockout and sessions") {
+  using namespace rh::hubauth;
+  TempDirectory temp;
+  const std::filesystem::path dataDir = temp.path / L"lan-data";
+
+  AuthManager::Options options;
+  options.dataDir = dataDir;
+  options.sessionTtlSeconds = 2;
+  options.idleTimeoutSeconds = 2;
+  options.maxFailures = 2;
+  options.failureWindowSeconds = 60;
+  options.lockoutSeconds = 1;
+  options.pbkdf2Iterations = 1000;
+
+  AuthManager auth;
+  std::string error;
+  REQUIRE(auth.Init(options, error));
+  CHECK_FALSE(auth.HasCredentials());
+  CHECK_FALSE(auth.SetupPending());
+
+  std::string username;
+  std::string password;
+  bool generated = false;
+  REQUIRE(auth.EnsureBootstrap(username, password, generated, error));
+  CHECK(generated);
+  CHECK(username == "admin");
+  CHECK(password.size() >= 16);
+  CHECK(auth.HasCredentials());
+  CHECK(auth.SetupPending());
+
+  // Only the PBKDF2 hash is persisted; the plaintext lives solely in the
+  // one-time bootstrap file.
+  const std::string credentialsText =
+      ReadFileBytes(auth.CredentialsPath());
+  REQUIRE_FALSE(credentialsText.empty());
+  const json credentials = json::parse(credentialsText, nullptr, false);
+  REQUIRE(credentials.is_object());
+  CHECK(credentials["password_algorithm"] == "pbkdf2-hmac-sha256");
+  CHECK(credentials["hash_hex"].get<std::string>().size() == 64);
+  CHECK(credentialsText.find(password) == std::string::npos);
+  const std::string onceText = ReadFileBytes(auth.OnceCredentialsPath());
+  CHECK(onceText.find(password) != std::string::npos);
+
+  // Two wrong attempts reach the configured lockout threshold.
+  std::string token;
+  int retryAfter = 0;
+  CHECK(auth.Login("admin", "wrong-password", "192.168.1.50", token,
+                   retryAfter, error) == LoginResult::InvalidCredentials);
+  CHECK(token.empty());
+  CHECK(auth.Login("admin", "wrong-password", "192.168.1.50", token,
+                   retryAfter, error) == LoginResult::Locked);
+  CHECK(retryAfter >= 1);
+  CHECK(auth.Login("admin", password, "192.168.1.50", token, retryAfter,
+                   error) == LoginResult::Locked);
+  // Another client IP is not locked by the first client's failures.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  REQUIRE(auth.Login("admin", password, "192.168.1.51", token, retryAfter,
+                     error) == LoginResult::Ok);
+  CHECK_FALSE(token.empty());
+  CHECK_FALSE(auth.SetupPending());
+  CHECK_FALSE(std::filesystem::exists(auth.OnceCredentialsPath()));
+
+  std::string sessionUser;
+  CHECK(auth.ValidateSession(token, sessionUser, error));
+  CHECK(sessionUser == "admin");
+  auth.Logout(token);
+  CHECK_FALSE(auth.ValidateSession(token, sessionUser, error));
+
+  // Sessions expire after the configured TTL.
+  REQUIRE(auth.Login("admin", password, "192.168.1.51", token, retryAfter,
+                     error) == LoginResult::Ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+  CHECK_FALSE(auth.ValidateSession(token, sessionUser, error));
+
+  // Re-initializing an existing credential store does not regenerate it.
+  AuthManager reopened;
+  REQUIRE(reopened.Init(options, error));
+  CHECK(reopened.HasCredentials());
+  std::string reopenedUser;
+  std::string reopenedPassword;
+  bool regenerated = true;
+  REQUIRE(reopened.EnsureBootstrap(reopenedUser, reopenedPassword, regenerated,
+                                   error));
+  CHECK_FALSE(regenerated);
+  CHECK(reopenedUser == "admin");
+  CHECK(reopenedPassword.empty());
+  REQUIRE(reopened.Login("admin", password, "192.168.1.52", token, retryAfter,
+                         error) == LoginResult::Ok);
+
+  // The audit log records security events but never secrets.
+  const std::string audit = ReadFileBytes(auth.AuditPath());
+  CHECK(audit.find("credentials_generated") != std::string::npos);
+  CHECK(audit.find("credentials_consumed") != std::string::npos);
+  CHECK(audit.find("login_failure") != std::string::npos);
+  CHECK(audit.find("login_locked") != std::string::npos);
+  CHECK(audit.find("login_success") != std::string::npos);
+  CHECK(audit.find("logout") != std::string::npos);
+  CHECK(audit.find("session_expired") != std::string::npos);
+  CHECK(audit.find(password) == std::string::npos);
+  CHECK(audit.find(token) == std::string::npos);
+
+  // A corrupt credential file fails closed instead of silently regenerating.
+  TempDirectory brokenTemp;
+  const std::filesystem::path brokenDir = brokenTemp.path / L"broken";
+  std::filesystem::create_directories(brokenDir);
+  {
+    std::ofstream broken(brokenDir / L"lan-auth.json", std::ios::binary);
+    broken << "{ not valid json";
+  }
+  AuthManager broken;
+  AuthManager::Options brokenOptions = options;
+  brokenOptions.dataDir = brokenDir;
+  REQUIRE(broken.Init(brokenOptions, error));
+  CHECK_FALSE(broken.HasCredentials());
+  CHECK_FALSE(broken.EnsureBootstrap(username, password, generated, error));
+  CHECK_FALSE(error.empty());
+}
+
+TEST_CASE("LAN config file persistence") {
+  using namespace rh::hubauth;
+  TempDirectory temp;
+  const std::filesystem::path configPath = temp.path / L"lan-access.json";
+
+  LanConfig config;
+  config.enabled = true;
+  config.confirmed = true;
+  config.bindAddress = "0.0.0.0";
+  config.requireAuthentication = true;
+  config.updatedBy = "unit-test";
+  std::string error;
+  REQUIRE(WriteLanConfigFile(configPath, config, error));
+
+  LanConfig loaded;
+  REQUIRE(ReadLanConfigFile(configPath, loaded, error));
+  CHECK(loaded.enabled);
+  CHECK(loaded.confirmed);
+  CHECK(loaded.bindAddress == "0.0.0.0");
+  CHECK(loaded.requireAuthentication);
+  CHECK(IsLanConfigEffective(loaded));
+
+  LanConfig disabled;
+  disabled.enabled = false;
+  disabled.confirmed = false;
+  disabled.requireAuthentication = true;
+  REQUIRE(WriteLanConfigFile(configPath, disabled, error));
+  REQUIRE(ReadLanConfigFile(configPath, loaded, error));
+  CHECK_FALSE(loaded.enabled);
+  CHECK_FALSE(IsLanConfigEffective(loaded));
+
+  LanConfig loopback;
+  loopback.enabled = true;
+  loopback.confirmed = true;
+  loopback.bindAddress = "127.0.0.1";
+  loopback.requireAuthentication = true;
+  CHECK_FALSE(IsLanConfigEffective(loopback));
+
+  {
+    std::ofstream broken(configPath, std::ios::binary | std::ios::trunc);
+    broken << "{ broken";
+  }
+  CHECK_FALSE(ReadLanConfigFile(configPath, loaded, error));
+  CHECK_FALSE(error.empty());
+}
+
+// ===========================================================================
+// Round-2 performance and crash-recovery coverage (task-25):
+//   * compiled-regex reuse + single-pass planning for large batches,
+//   * item-level WAL NORMAL status writes with filesystem reconciliation,
+//   * copy / replace-backup / rolled-back-item recovery semantics.
+// ===========================================================================
+
+#include <cstdio>
+
+TEST_CASE("crash recovery reconciles lost item status against the filesystem") {
+  TempDirectory temp;
+  const std::filesystem::path dataDir = temp.path / L"recover-lost-data";
+  const std::filesystem::path folder = temp.path / L"recover-lost";
+  std::filesystem::create_directories(folder);
+  const auto sourceA = WriteFile(folder, L"001-alpha.txt", "A");
+  const auto targetA = folder / L"alpha.txt";
+  const auto sourceB = WriteFile(folder, L"002-beta.txt", "B");
+  const auto targetB = folder / L"beta.txt";
+  // Simulate a power loss after item 0 was renamed but before its "done"
+  // status reached the database (item-level writes use WAL synchronous=NORMAL).
+  std::filesystem::rename(sourceA, targetA);
+  const auto doneIdentity = GetFileIdentity(targetA);
+  const auto pendingIdentity = GetFileIdentity(sourceB);
+  REQUIRE(doneIdentity.has_value());
+  REQUIRE(pendingIdentity.has_value());
+
+  // Copy mode: the source is still present, so a pending item must never be
+  // guessed as done even though the copied target already exists.
+  const auto copySource = WriteFile(folder, L"003-copy.txt", "C");
+  const auto copyTarget = folder / L"copy.txt";
+  std::filesystem::copy_file(copySource, copyTarget);
+  const auto copyIdentity = GetFileIdentity(copySource);
+  REQUIRE(copyIdentity.has_value());
+
+  const std::string lostJobId = "11111111111111111111111111111111";
+  const std::string copyJobId = "33333333333333333333333333333333";
+  {
+    JobStore store(dataDir / L"jobs.db");
+    std::string code;
+    std::string message;
+    REQUIRE(store.Open(code, message));
+
+    JobRecord job;
+    job.id = lostJobId;
+    job.created_at = "2026-12-30T00:00:00Z";
+    job.state = "running";
+    job.rules_json = "[]";
+    job.attempt = 1;
+    job.item_count = 2;
+    JobItemRecord item0;
+    item0.index = 0;
+    item0.source = PathToUtf8(sourceA);
+    item0.target = PathToUtf8(targetA);
+    item0.status = "pending";
+    item0.size = doneIdentity->size;
+    item0.last_write_filetime = doneIdentity->last_write_filetime;
+    item0.volume_serial = doneIdentity->volume_serial;
+    item0.file_index = doneIdentity->file_index;
+    JobItemRecord item1;
+    item1.index = 1;
+    item1.source = PathToUtf8(sourceB);
+    item1.target = PathToUtf8(targetB);
+    item1.status = "pending";
+    item1.size = pendingIdentity->size;
+    item1.last_write_filetime = pendingIdentity->last_write_filetime;
+    item1.volume_serial = pendingIdentity->volume_serial;
+    item1.file_index = pendingIdentity->file_index;
+    job.items = {item0, item1};
+    REQUIRE(store.CreateJob(job, code, message));
+
+    JobRecord copyJob;
+    copyJob.id = copyJobId;
+    copyJob.created_at = "2026-12-30T00:00:01Z";
+    copyJob.state = "running";
+    copyJob.rules_json = "[]";
+    copyJob.output_mode = "copy";
+    copyJob.attempt = 1;
+    copyJob.item_count = 1;
+    JobItemRecord copyItem;
+    copyItem.index = 0;
+    copyItem.source = PathToUtf8(copySource);
+    copyItem.target = PathToUtf8(copyTarget);
+    copyItem.status = "pending";
+    copyItem.size = copyIdentity->size;
+    copyItem.last_write_filetime = copyIdentity->last_write_filetime;
+    copyItem.volume_serial = copyIdentity->volume_serial;
+    copyItem.file_index = copyIdentity->file_index;
+    copyJob.items = {copyItem};
+    REQUIRE(store.CreateJob(copyJob, code, message));
+  }
+
+  LocalHub hub(PathToUtf8(dataDir));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  int status = 200;
+  const json recovered = hub.Job(lostJobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(recovered["ok"].get<bool>());
+  CHECK(recovered["data"]["state"] == "partial");
+  CHECK(recovered["data"]["items"][0]["status"] == "done");
+  CHECK(recovered["data"]["items"][1]["status"] == "failed");
+  CHECK(recovered["data"]["items"][1]["code"] == "interrupted");
+  CHECK(recovered["data"]["can_undo"].get<bool>());
+  // The reconciled item is undoable: undo restores the renamed file.
+  const json undone = hub.Undo(lostJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(undone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(sourceA));
+  CHECK_FALSE(std::filesystem::exists(targetA));
+  CHECK(std::filesystem::exists(sourceB));
+  CHECK_FALSE(std::filesystem::exists(targetB));
+
+  const json copyRecovered = hub.Job(copyJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(copyRecovered["data"]["state"] == "failed");
+  CHECK(copyRecovered["data"]["items"][0]["status"] == "failed");
+  CHECK(copyRecovered["data"]["items"][0]["code"] == "interrupted");
+  CHECK_FALSE(copyRecovered["data"]["can_undo"].get<bool>());
+  CHECK(std::filesystem::exists(copySource));
+  CHECK(std::filesystem::exists(copyTarget));
+}
+
+TEST_CASE("crash recovery keeps replace backups and rolled-back items recoverable") {
+  TempDirectory temp;
+  const std::filesystem::path dataDir = temp.path / L"recover-replace-data";
+  const std::filesystem::path folder = temp.path / L"recover-replace";
+  const std::filesystem::path noBackupFolder = temp.path / L"recover-replace-nobackup";
+  const std::filesystem::path rollbackFolder = temp.path / L"recover-rollback";
+  std::filesystem::create_directories(folder);
+  std::filesystem::create_directories(noBackupFolder);
+  std::filesystem::create_directories(rollbackFolder);
+
+  // Replace job: the original target was moved to the backup directory and the
+  // source was renamed onto the target; only the item status row was lost.
+  const auto original = WriteFile(folder, L"alpha.txt", "OLD");
+  const auto source = WriteFile(folder, L"001-alpha.txt", "NEW");
+  const auto target = folder / L"alpha.txt";
+  const std::string replaceJobId = "44444444444444444444444444444444";
+  const std::filesystem::path backupPath =
+      dataDir / L"backups" / Utf8ToPath(replaceJobId) / L"0-alpha.txt";
+  std::filesystem::create_directories(backupPath.parent_path());
+  std::filesystem::rename(original, backupPath);
+  std::filesystem::rename(source, target);
+  const auto targetIdentity = GetFileIdentity(target);
+  REQUIRE(targetIdentity.has_value());
+
+  // Replace job without a durable backup record: the rename is present but the
+  // replaced original cannot be restored, so recovery must not mark it done.
+  const auto old2 = WriteFile(noBackupFolder, L"gamma.txt", "OLD2");
+  const auto source2 = WriteFile(noBackupFolder, L"004-gamma.txt", "NEW2");
+  const auto target2 = noBackupFolder / L"gamma.txt";
+  std::filesystem::remove(old2);
+  std::filesystem::rename(source2, target2);
+  const auto target2Identity = GetFileIdentity(target2);
+  REQUIRE(target2Identity.has_value());
+  const std::string noBackupJobId = "55555555555555555555555555555555";
+
+  // A durable "done" row whose rename was rolled back (power loss) must be
+  // downgraded so retry can run the item again.
+  const auto source3 = WriteFile(rollbackFolder, L"005-delta.txt", "D");
+  const auto target3 = rollbackFolder / L"delta.txt";
+  const auto source3Identity = GetFileIdentity(source3);
+  REQUIRE(source3Identity.has_value());
+  const std::string rollbackJobId = "66666666666666666666666666666666";
+
+  auto fillIdentity = [](JobItemRecord& item, const FileIdentity& identity) {
+    item.size = identity.size;
+    item.last_write_filetime = identity.last_write_filetime;
+    item.volume_serial = identity.volume_serial;
+    item.file_index = identity.file_index;
+  };
+
+  {
+    JobStore store(dataDir / L"jobs.db");
+    std::string code;
+    std::string message;
+    REQUIRE(store.Open(code, message));
+
+    JobRecord replaceJob;
+    replaceJob.id = replaceJobId;
+    replaceJob.created_at = "2026-12-30T00:00:00Z";
+    replaceJob.state = "running";
+    replaceJob.rules_json = "[]";
+    replaceJob.conflict_policy = "replace";
+    replaceJob.attempt = 1;
+    replaceJob.item_count = 1;
+    JobItemRecord replaceItem;
+    replaceItem.index = 0;
+    replaceItem.source = PathToUtf8(source);
+    replaceItem.target = PathToUtf8(target);
+    replaceItem.status = "pending";
+    replaceItem.backup = PathToUtf8(backupPath);
+    fillIdentity(replaceItem, *targetIdentity);
+    replaceJob.items = {replaceItem};
+    REQUIRE(store.CreateJob(replaceJob, code, message));
+
+    JobRecord noBackupJob;
+    noBackupJob.id = noBackupJobId;
+    noBackupJob.created_at = "2026-12-30T00:00:01Z";
+    noBackupJob.state = "running";
+    noBackupJob.rules_json = "[]";
+    noBackupJob.conflict_policy = "replace";
+    noBackupJob.attempt = 1;
+    noBackupJob.item_count = 1;
+    JobItemRecord noBackupItem;
+    noBackupItem.index = 0;
+    noBackupItem.source = PathToUtf8(source2);
+    noBackupItem.target = PathToUtf8(target2);
+    noBackupItem.status = "pending";
+    fillIdentity(noBackupItem, *target2Identity);
+    noBackupJob.items = {noBackupItem};
+    REQUIRE(store.CreateJob(noBackupJob, code, message));
+
+    JobRecord rollbackJob;
+    rollbackJob.id = rollbackJobId;
+    rollbackJob.created_at = "2026-12-30T00:00:02Z";
+    rollbackJob.state = "running";
+    rollbackJob.rules_json = "[]";
+    rollbackJob.attempt = 1;
+    rollbackJob.item_count = 1;
+    JobItemRecord rollbackItem;
+    rollbackItem.index = 0;
+    rollbackItem.source = PathToUtf8(source3);
+    rollbackItem.target = PathToUtf8(target3);
+    rollbackItem.status = "done";
+    fillIdentity(rollbackItem, *source3Identity);
+    rollbackJob.items = {rollbackItem};
+    REQUIRE(store.CreateJob(rollbackJob, code, message));
+  }
+
+  LocalHub hub(PathToUtf8(dataDir));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+  int status = 200;
+
+  const json replaceRecovered = hub.Job(replaceJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(replaceRecovered["data"]["state"] == "partial");
+  CHECK(replaceRecovered["data"]["items"][0]["status"] == "done");
+  const json replaceUndone = hub.Undo(replaceJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(replaceUndone["data"]["state"] == "undone");
+  CHECK(std::filesystem::exists(source));
+  CHECK(std::filesystem::exists(target));
+  CHECK(ReadFileBytes(source) == "NEW");
+  CHECK(ReadFileBytes(target) == "OLD");
+  CHECK_FALSE(std::filesystem::exists(backupPath));
+
+  const json noBackupRecovered = hub.Job(noBackupJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(noBackupRecovered["data"]["state"] == "failed");
+  CHECK(noBackupRecovered["data"]["items"][0]["status"] == "failed");
+  CHECK(noBackupRecovered["data"]["items"][0]["code"] == "interrupted");
+
+  const json rollbackRecovered = hub.Job(rollbackJobId, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(rollbackRecovered["data"]["state"] == "failed");
+  CHECK(rollbackRecovered["data"]["items"][0]["status"] == "failed");
+  CHECK(rollbackRecovered["data"]["items"][0]["code"] == "interrupted");
+  // Retry re-runs the downgraded item with the normal identity checks.
+  const json retried = hub.RetryJob(rollbackJobId, status, code, message);
+  REQUIRE(status == 200);
+  const json finished = PollJob(hub, rollbackJobId, IsTerminalJob);
+  REQUIRE(finished["ok"].get<bool>());
+  CHECK(finished["data"]["state"] == "succeeded");
+  CHECK(std::filesystem::exists(target3));
+  CHECK_FALSE(std::filesystem::exists(source3));
+}
+
+TEST_CASE("regex rules reuse compiled patterns across large batches") {
+  RuleSet stripRules;
+  RuleSet replaceRules;
+  std::string code;
+  std::string message;
+  REQUIRE(ParseRuleSet(
+      json::parse(R"([{"type":"strip_prefix","pattern":"^[0-9]{5}-"}])"),
+      stripRules, code, message));
+  REQUIRE(ParseRuleSet(
+      json::parse(
+          R"json([{"type":"regex_replace","pattern":"^[0-9]{5}-","replacement":"n-"}])json"),
+      replaceRules, code, message));
+
+  const auto start = std::chrono::steady_clock::now();
+  int mismatches = 0;
+  for (int i = 0; i < 5000; ++i) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "C:\\work\\%05d-item-%05d.txt", i, i);
+    const NameOutcome outcome =
+        ApplyRuleSet(Utf8ToPath(name), stripRules, static_cast<std::size_t>(i));
+    char expected[64];
+    std::snprintf(expected, sizeof(expected), "item-%05d.txt", i);
+    if (!outcome.ok || outcome.new_name != expected) {
+      ++mismatches;
+    }
+  }
+  for (int i = 0; i < 2000; ++i) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "C:\\work\\%05d-item-%05d.txt", i, i);
+    const NameOutcome outcome =
+        ApplyRuleSet(Utf8ToPath(name), replaceRules, static_cast<std::size_t>(i));
+    char expected[64];
+    std::snprintf(expected, sizeof(expected), "n-item-%05d.txt", i);
+    if (!outcome.ok || outcome.new_name != expected) {
+      ++mismatches;
+    }
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  MESSAGE("7000 regex rule applications took " << elapsed << " ms");
+  CHECK(mismatches == 0);
+  CHECK(elapsed < 5000);
+}
+
+TEST_CASE("item status writes stay fast without per-item fsync") {
+  TempDirectory temp;
+  JobStore store(temp.path / L"perf-store" / L"jobs.db");
+  std::string code;
+  std::string message;
+  REQUIRE(store.Open(code, message));
+  JobRecord job;
+  job.id = "77777777777777777777777777777777";
+  job.created_at = "2026-12-30T00:00:00Z";
+  job.state = "running";
+  job.rules_json = "[]";
+  job.item_count = 2000;
+  for (int i = 0; i < 2000; ++i) {
+    JobItemRecord item;
+    item.index = i;
+    item.source = "C:\\work\\00001-item-00001.txt";
+    item.target = "C:\\work\\item-00001.txt";
+    item.status = "pending";
+    job.items.push_back(item);
+  }
+  REQUIRE(store.CreateJob(job, code, message));
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 2000; ++i) {
+    REQUIRE(store.SetItemStatus(job.id, i, "done", "", "", code, message));
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  MESSAGE("2000 SetItemStatus calls took " << elapsed << " ms");
+  JobRecord loaded;
+  REQUIRE(store.GetJob(job.id, loaded, code, message));
+  REQUIRE(loaded.items.size() == 2000);
+  CHECK(loaded.items[1999].status == "done");
+  CHECK(elapsed < 3000);
+}
+
+TEST_CASE("large preview batch plans 2000 files consistently") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"perf-preview";
+  std::filesystem::create_directories(folder);
+  std::vector<std::string> paths;
+  paths.reserve(2000);
+  for (int i = 1; i <= 2000; ++i) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%05d-item-%05d.txt", i, i);
+    paths.push_back(
+        PathToUtf8(WriteFile(folder, Utf8ToPath(name).wstring(), "x")));
+  }
+  LocalHub hub(PathToUtf8(temp.path / L"perf-preview-data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+  json request;
+  request["paths"] = paths;
+  request["rules"] = json::parse(R"([{"type":"strip_prefix","pattern":"^[0-9]{5}-"}])");
+  int status = 200;
+  const auto start = std::chrono::steady_clock::now();
+  const json preview = hub.Preview(request, status, code, message);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  MESSAGE("2000-item preview took " << elapsed << " ms");
+  REQUIRE(status == 200);
+  REQUIRE(preview["ok"].get<bool>());
+  CHECK(preview["data"]["summary"]["ready"].get<int>() == 2000);
+  CHECK(preview["data"]["items"][0]["new_name"] == "item-00001.txt");
+  CHECK(preview["data"]["items"][1999]["new_name"] == "item-02000.txt");
+  const auto start2 = std::chrono::steady_clock::now();
+  const json second = hub.Preview(request, status, code, message);
+  const auto elapsed2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start2)
+                            .count();
+  MESSAGE("second 2000-item preview took " << elapsed2 << " ms");
+  CHECK(status == 200);
+  CHECK(second["data"]["summary"]["ready"].get<int>() == 2000);
+  CHECK(elapsed < 20000);
+  CHECK(elapsed2 < 20000);
 }

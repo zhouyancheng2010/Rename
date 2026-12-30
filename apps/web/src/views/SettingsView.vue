@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, h, onMounted, ref } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
 import {
   CircleCheck,
   Connection,
@@ -9,6 +10,7 @@ import {
   Setting,
   Warning,
 } from "@element-plus/icons-vue";
+import { ApiError, request } from "../api";
 import {
   formatDateTime,
   formatUptime,
@@ -26,12 +28,69 @@ import {
 } from "../health";
 import { theme, toggleTheme } from "../theme";
 
+interface LanStatus {
+  mode: "loopback" | "lan";
+  bind_address: string;
+  port: number;
+  auth_required: boolean;
+  tls: string;
+  tls_proxy: boolean;
+  setup_pending: boolean;
+  username?: string;
+  credentials_file?: string;
+}
+
+interface LanEnableResult {
+  mode: "lan";
+  bind_address: string;
+  port: number;
+  auth_required: boolean;
+  tls: string;
+  credentials?: {
+    username: string;
+    password: string;
+    once_file: string;
+    note?: string;
+  } | null;
+}
+
+const LAN_CONFIRM_PHRASE = "ENABLE LAN ACCESS";
+
 // Default locations only; the Hub accepts --data-dir and the Windows service
 // keeps its own log at C:\ProgramData\RenameHub\service\service.log.
 const DATA_DIR = "%LOCALAPPDATA%\\RenameHub\\data";
 const SERVICE_LOG = "C:\\ProgramData\\RenameHub\\service\\service.log";
 
 const refreshing = ref(false);
+const lanStatus = ref<LanStatus | null>(null);
+const lanError = ref("");
+const lanLoading = ref(false);
+const lanBusy = ref(false);
+const showEnableForm = ref(false);
+const lanBindAddress = ref("0.0.0.0");
+const lanConfirmPhrase = ref("");
+
+/** Inline bilingual helper for the LAN section (kept local to avoid touching i18n.ts). */
+function L(zh: string, en: string): string {
+  return locale.value === "en" ? en : zh;
+}
+
+const lanEnabled = computed(() => lanStatus.value?.mode === "lan");
+const lanModeLabel = computed(() =>
+  lanEnabled.value
+    ? L("已开启（需登录）", "Enabled (login required)")
+    : L("已关闭（仅本机回环）", "Off (loopback only)"),
+);
+const lanBindText = computed(() => {
+  if (!lanStatus.value || lanStatus.value.mode !== "lan") return "127.0.0.1";
+  return lanStatus.value.bind_address;
+});
+const lanPortText = computed(() => lanStatus.value?.port ?? 18420);
+const lanTlsText = computed(() =>
+  lanStatus.value?.tls_proxy
+    ? L("由前置反向代理终止 TLS（Hub 自身仍为 HTTP）", "TLS terminated by a reverse proxy (Hub itself is HTTP)")
+    : L("无（HTTP，仅限可信网络）", "None (HTTP; trusted networks only)"),
+);
 
 const isOffline = computed(() => healthState.value === "offline");
 
@@ -84,9 +143,170 @@ async function refresh() {
   }
   refreshing.value = true;
   try {
-    await refreshHealth();
+    await Promise.all([refreshHealth(), refreshLan()]);
   } finally {
     refreshing.value = false;
+  }
+}
+
+async function refreshLan() {
+  if (lanLoading.value) {
+    return;
+  }
+  lanLoading.value = true;
+  lanError.value = "";
+  try {
+    lanStatus.value = await request<LanStatus>("/lan/status");
+  } catch (error) {
+    lanError.value = error instanceof ApiError ? error.message : String(error);
+  } finally {
+    lanLoading.value = false;
+  }
+}
+
+function openEnableForm() {
+  lanError.value = "";
+  lanConfirmPhrase.value = "";
+  lanBindAddress.value = "0.0.0.0";
+  showEnableForm.value = true;
+}
+
+async function submitEnable() {
+  if (lanBusy.value) {
+    return;
+  }
+  lanError.value = "";
+  if (lanConfirmPhrase.value.trim() !== LAN_CONFIRM_PHRASE) {
+    lanError.value = L(
+      `请输入确认短语 ${LAN_CONFIRM_PHRASE}`,
+      `Type ${LAN_CONFIRM_PHRASE} to confirm`,
+    );
+    return;
+  }
+  const bindAddress = lanBindAddress.value.trim() || "0.0.0.0";
+  if (bindAddress !== "0.0.0.0" && !/^\d{1,3}(\.\d{1,3}){3}$/.test(bindAddress)) {
+    lanError.value = L(
+      "绑定地址必须是 0.0.0.0 或一个本机 IPv4 地址",
+      "Bind address must be 0.0.0.0 or a local IPv4 address",
+    );
+    return;
+  }
+  lanBusy.value = true;
+  try {
+    const result = await request<LanEnableResult>("/lan/enable", {
+      method: "POST",
+      body: JSON.stringify({
+        confirm: lanConfirmPhrase.value.trim(),
+        bind_address: bindAddress,
+      }),
+    });
+    showEnableForm.value = false;
+    lanConfirmPhrase.value = "";
+    const credentials = result.credentials ?? null;
+    const onceFile = credentials?.once_file ?? "lan-credentials-once.txt";
+    const paragraphStyle =
+      "margin: 0 0 6px; font-size: 13px; line-height: 1.65; word-break: break-word;";
+    const credentialStyle =
+      "margin: 0 0 6px; font-size: 13px; line-height: 1.65; font-family: Consolas, monospace; word-break: break-all;";
+    const nodes = [
+      h(
+        "p",
+        { style: paragraphStyle },
+        credentials
+          ? L(
+              "局域网访问已开启。以下凭据只显示这一次，请立即保存：",
+              "LAN access is enabled. These credentials are shown only once — save them now:",
+            )
+          : L(
+              "局域网访问已开启。请使用已有的 LAN 用户名和密码登录。",
+              "LAN access is enabled. Sign in with the existing LAN credentials.",
+            ),
+      ),
+    ];
+    if (credentials) {
+      nodes.push(
+        h("p", { style: credentialStyle }, `${L("用户名", "Username")}: ${credentials.username}`),
+        h("p", { style: credentialStyle }, `${L("密码", "Password")}: ${credentials.password}`),
+      );
+    }
+    nodes.push(
+      h(
+        "p",
+        { style: paragraphStyle },
+        credentials
+          ? L(
+              `凭据同时写入 Hub 数据目录的 ${onceFile}（桌面端通常为 %APPDATA%\\RenameHub\\data，直接启动为 %LOCALAPPDATA%\\RenameHub\\data），首次登录成功后自动删除。`,
+              `The same credentials were written to ${onceFile} in the Hub data directory (desktop-launched: %APPDATA%\\RenameHub\\data; direct Hub/service: %LOCALAPPDATA%\\RenameHub\\data) and are deleted after the first successful login.`,
+            )
+          : L(
+              "凭据保存在 Hub 数据目录的 lan-auth.json（仅存哈希）。",
+              "Credentials are stored in lan-auth.json in the Hub data directory (hash only).",
+            ),
+      ),
+      h(
+        "p",
+        { style: paragraphStyle },
+        L(
+          "点击下方按钮后页面会重新加载并进入登录页。当前局域网访问为 HTTP（无 TLS），请仅在可信网络使用或在前置反向代理终止 TLS。",
+          "After you confirm, the page reloads to the sign-in screen. LAN access uses HTTP (no TLS); use it only on a trusted network or terminate TLS at a reverse proxy.",
+        ),
+      ),
+    );
+    await ElMessageBox.alert(
+      h("div", {}, nodes),
+      L("局域网访问已开启", "LAN access enabled"),
+      {
+        confirmButtonText: L("我已保存，重新加载登录", "Saved — reload to sign in"),
+        showClose: false,
+        closeOnClickModal: false,
+        closeOnPressEscape: false,
+        type: "warning",
+      },
+    ).catch(() => {});
+    window.location.reload();
+  } catch (error) {
+    lanError.value = error instanceof ApiError ? error.message : String(error);
+    ElMessage.error(lanError.value);
+  } finally {
+    lanBusy.value = false;
+  }
+}
+
+async function submitDisable() {
+  if (lanBusy.value) {
+    return;
+  }
+  lanError.value = "";
+  try {
+    await ElMessageBox.confirm(
+      L(
+        "关闭后 Hub 会立即停止非回环监听并回到 127.0.0.1，所有局域网登录会话失效。继续？",
+        "Disabling immediately stops the non-loopback listener, returns to 127.0.0.1 and invalidates all LAN sessions. Continue?",
+      ),
+      L("关闭局域网访问", "Disable LAN access"),
+      {
+        confirmButtonText: L("关闭局域网访问", "Disable"),
+        cancelButtonText: L("取消", "Cancel"),
+        type: "warning",
+      },
+    );
+  } catch {
+    return;
+  }
+  lanBusy.value = true;
+  try {
+    await request("/lan/disable", { method: "POST", body: "{}" });
+    ElMessage.success(
+      L(
+        "已关闭局域网访问，正在恢复本机回环访问…",
+        "LAN access disabled; restoring loopback access…",
+      ),
+    );
+    window.setTimeout(() => window.location.reload(), 900);
+  } catch (error) {
+    lanError.value = error instanceof ApiError ? error.message : String(error);
+    ElMessage.error(lanError.value);
+    lanBusy.value = false;
   }
 }
 
@@ -278,6 +498,133 @@ onMounted(() => {
               </div>
             </div>
           </div>
+        </section>
+
+        <section
+          class="rh-card settings-card settings-lan"
+          aria-labelledby="settings-lan-title"
+        >
+          <div class="rh-card-head is-tight">
+            <div class="settings-card-heading">
+              <span
+                class="settings-card-icon"
+                :class="lanEnabled ? 'is-warning' : ''"
+                aria-hidden="true"
+              ><el-icon><Connection /></el-icon></span>
+              <div>
+                <h3 id="settings-lan-title" class="rh-card-title">
+                  {{ L("局域网访问", "LAN access") }}
+                </h3>
+                <p class="rh-card-sub">
+                  {{ L("默认关闭，仅监听 127.0.0.1；显式开启后需登录", "Off by default (127.0.0.1 only); explicit opt-in requires sign-in") }}
+                </p>
+              </div>
+            </div>
+            <el-button :icon="Refresh" :loading="lanLoading" @click="refreshLan">
+              {{ L("刷新", "Refresh") }}
+            </el-button>
+          </div>
+
+          <div class="settings-status-row">
+            <span
+              class="status-tag"
+              :class="lanEnabled ? 'is-warning' : 'is-success'"
+              role="status"
+              aria-live="polite"
+            >
+              {{ lanModeLabel }}
+            </span>
+            <span class="settings-status-note">
+              {{ L("绑定", "Bind") }}: <code class="mono">{{ lanBindText }}</code>
+              · {{ L("端口", "Port") }} {{ lanPortText }}
+            </span>
+          </div>
+
+          <dl class="kv-grid">
+            <div class="kv-item">
+              <dt>{{ L("认证", "Authentication") }}</dt>
+              <dd>{{ lanEnabled ? L("必须登录（会话 Cookie）", "Required (session cookie)") : L("本机页面令牌", "Local page token") }}</dd>
+            </div>
+            <div class="kv-item">
+              <dt>{{ L("传输加密", "Transport security") }}</dt>
+              <dd>{{ lanTlsText }}</dd>
+            </div>
+            <div class="kv-item">
+              <dt>{{ L("一次性凭据", "One-time credentials") }}</dt>
+              <dd>{{ lanStatus?.setup_pending ? L("待首次登录", "Pending first sign-in") : L("无", "None") }}</dd>
+            </div>
+          </dl>
+
+          <div v-if="lanEnabled" class="lan-actions">
+            <p class="lan-note">
+              {{ L("当前局域网访问使用 HTTP（本版本不含 TLS），仅建议在可信网络使用，或在前置反向代理终止 TLS。关闭后立即停止非回环监听并回到 127.0.0.1。", "LAN access uses HTTP (no TLS in this build). Use it only on a trusted network or terminate TLS at a reverse proxy. Disabling stops the non-loopback listener immediately and returns to 127.0.0.1.") }}
+            </p>
+            <el-button type="danger" plain :loading="lanBusy" @click="submitDisable">
+              {{ L("关闭局域网访问", "Disable LAN access") }}
+            </el-button>
+          </div>
+
+          <template v-else>
+            <div class="lan-risk" role="note">
+              <strong>{{ L("开启前请确认风险", "Confirm the risks before enabling") }}</strong>
+              <ul>
+                <li>
+                  {{ L("开启后本机文件操作 API 会暴露到局域网，任何能访问该端口的人都需要登录；", "File-operation APIs become reachable from the LAN; everyone who can reach the port must sign in.") }}
+                </li>
+                <li>
+                  {{ L("本版本 Hub 不内置 HTTPS/TLS，局域网流量未加密；建议仅绑定具体网卡并用防火墙限制来源，或在前置反向代理终止 TLS。", "This Hub build has no built-in HTTPS/TLS, so LAN traffic is unencrypted. Prefer binding a specific interface and restricting sources with the firewall, or terminate TLS at a reverse proxy.") }}
+                </li>
+                <li>
+                  {{ L("首次开启会生成一次性用户名/密码并写入数据目录；请立即保存，首次登录后该文件自动删除。", "The first enable generates one-time credentials in the data directory; save them immediately — the file is deleted after the first successful login.") }}
+                </li>
+              </ul>
+            </div>
+
+            <div v-if="!showEnableForm" class="lan-actions">
+              <el-button type="primary" @click="openEnableForm">
+                {{ L("开启局域网访问…", "Enable LAN access…") }}
+              </el-button>
+            </div>
+
+            <div v-else class="lan-enable-form">
+              <label class="lan-field">
+                <span>{{ L("绑定地址", "Bind address") }}</span>
+                <el-input
+                  v-model="lanBindAddress"
+                  placeholder="0.0.0.0"
+                  :disabled="lanBusy"
+                />
+                <small>
+                  {{ L("0.0.0.0 表示所有网卡；也可填本机某个局域网 IPv4 地址。", "0.0.0.0 means all interfaces; you can also enter a specific local LAN IPv4 address.") }}
+                </small>
+              </label>
+              <label class="lan-field">
+                <span>{{ L(`输入确认短语 ${LAN_CONFIRM_PHRASE} 以继续`, `Type ${LAN_CONFIRM_PHRASE} to confirm`) }}</span>
+                <el-input
+                  v-model="lanConfirmPhrase"
+                  :placeholder="LAN_CONFIRM_PHRASE"
+                  :disabled="lanBusy"
+                  @keyup.enter="submitEnable"
+                />
+              </label>
+              <p v-if="lanError" class="lan-error" role="alert">{{ lanError }}</p>
+              <div class="lan-form-actions">
+                <el-button
+                  type="primary"
+                  :loading="lanBusy"
+                  :disabled="lanConfirmPhrase.trim() !== LAN_CONFIRM_PHRASE"
+                  @click="submitEnable"
+                >
+                  {{ L("确认开启", "Enable") }}
+                </el-button>
+                <el-button :disabled="lanBusy" @click="showEnableForm = false">
+                  {{ L("取消", "Cancel") }}
+                </el-button>
+              </div>
+            </div>
+          </template>
+
+          <p v-if="lanError && !showEnableForm" class="lan-error" role="alert">{{ lanError }}</p>
         </section>
 
         <section
@@ -764,6 +1111,103 @@ onMounted(() => {
   color: var(--rh-faint);
   font-size: 11.5px;
   line-height: 1.5;
+}
+
+/* LAN access (WEB-007 / DEP-015) */
+
+.lan-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.lan-note {
+  margin: 0;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.lan-risk {
+  margin-top: 12px;
+  padding: 10px 12px;
+  color: var(--rh-warning-ink);
+  background: var(--rh-warning-soft);
+  border: 1px solid var(--rh-warning-border);
+  border-radius: 9px;
+}
+
+.lan-risk strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.lan-risk ul {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 17px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.lan-risk li {
+  overflow-wrap: anywhere;
+}
+
+.lan-enable-form {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 9px;
+}
+
+.lan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lan-field > span {
+  color: var(--rh-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lan-field small {
+  color: var(--rh-muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.lan-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lan-error {
+  margin: 0;
+  padding: 7px 10px;
+  color: var(--rh-danger-ink);
+  font-size: 11.5px;
+  line-height: 1.55;
+  background: var(--rh-danger-soft);
+  border: 1px solid var(--rh-danger-border);
+  border-radius: 8px;
+}
+
+.settings-lan .kv-item dd {
+  font-size: 12px;
 }
 
 @media (max-width: 1080px) {

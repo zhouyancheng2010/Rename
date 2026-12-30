@@ -1,94 +1,94 @@
-﻿ID,功能域,功能项,参考来源,交付说明,版本归属,优先级,验收要点
-RULE-001,命名规则,前缀/后缀与指定位置插入,"WebRename; 金舟; FFRenamePro; AdvancedRenamer","支持在文件名、扩展名或模板结果的指定位置插入前缀/后缀",V1.0,必须,"预览与执行一致；插入位置/长度边界用例通过"
-RULE-002,命名规则,文本查找替换,"WebRename; 金舟; FFRenamePro; PowerRename","明文查找替换，支持大小写敏感、全部/首个匹配",V1.0,必须,"大小写、首次/全部匹配、空查找值的负向用例通过"
-RULE-003,命名规则,正则替换,"PowerRename; WebRename; AdvancedRenamer; FreeReNamer","支持捕获组、命名组、匹配全部、替换模板；限时/复杂度保护",V1.0,必须,"捕获组、贪婪/懒惰、Unicode、超时保护测试通过"
-RULE-004,命名规则,通配符与筛选匹配,"AdvancedRenamer; PowerRename","支持 glob 通配符与正则匹配，筛选和排除可组合",V1.0,必须,"通配符、正则、排除规则组合测试通过"
-RULE-005,命名规则,按位置截取/删除/修剪,"WebRename; 金舟; PowerRename","删除前/后/中间 N 字符，首尾修剪，按字符位置提取",V1.0,必须,"中英文、组合字符、边界位置用例通过"
-RULE-006,命名规则,分隔符拆分与重组,"WebRename; 金舟; FFRenamePro","按指定分隔符拆分为字段，再按模板重排/拼接",V1.0,必须,"空字段、连续分隔符、中文分隔符用例通过"
-RULE-007,命名规则,大小写转换,"全部参考产品","小写、大写、标题式、首字母大写等规则",V1.0,必须,"ASCII、扩展拉丁、中文混合字符串测试通过"
-RULE-008,命名规则,序号与补零,"WebRename; 金舟; PowerRename; AdvancedRenamer","起始值、步长、补零位数、分隔符、多计数器，可按目录/列表重置",V1.0,必须,"计数重置、排序后编号、删除/跳过项后的编号测试通过"
-RULE-009,命名规则,随机字符串与 UUID,"PowerRename; WebRename","随机字母数字串、指定长度、UUID v4；随机值可复现时可设种子",V1.0,应当,"格式、长度、随机性/碰撞检测测试通过"
-RULE-010,命名规则,日期时间变量,"PowerRename; AdvancedRenamer","文件创建/修改/访问时间和照片日期变量，支持格式与排序",V1.0,必须,"时区、无效时间、空值回退用例通过"
-RULE-011,命名规则,模板字段,"AdvancedRenamer; WebRename; 内部PDF整理","文件名、扩展名、父目录、祖先目录、相对路径、深度、大小、元数据、计数器",V1.0,必须,"父目录/祖先目录/深度/缺失字段用例通过"
-RULE-012,命名规则,扩展名修改,"全部参考产品","仅修改扩展名、替换后缀、统一大小写；可关闭扩展名处理",V1.0,必须,"有无扩展名、多段扩展名、大小写、误改扩展名保护测试通过"
-RULE-013,命名规则,中文转拼音/简繁转换,"金舟; FFRenamePro","文件名转拼音、简体/繁体互转，保留原文选项",V1.0,应当,"多音字、简繁、混合文本用例通过并记录限制"
-RULE-014,命名规则,规则组合/排序/启停,"FreeReNamer; AdvancedRenamer; PowerRename","多规则按顺序执行、启用/停用、拖拽重排、冲突校验",V1.0,必须,"顺序变化影响结果、启停、非法组合校验测试通过"
-RULE-015,命名规则,逐项手动修改,"WebRename","预览中逐条修改目标名或排除条目，记录修改人",V1.0,应当,"修改后重算冲突、审计记录、撤销可用"
-RULE-016,命名规则,CSV/XLSX 名称映射与导入,"金舟; FFRenamePro","按行/主键映射新名称；支持 CSV/XLSX/JSON；导出规则与清单",V1.0,必须,"中文、空行、重复主键、缺失行、错误提示测试通过"
-RULE-017,命名规则,JavaScript 沙箱,"FreeReNamer; AdvancedRenamer","运行受控字符串/文件名脚本；禁止文件、网络、进程访问；需管理员授权",V1.0,应当,"恶意脚本隔离、超时、内存上限、禁用 API 测试通过"
-RULE-018,命名规则,AI 规则助手,"WebRename; FreeReNamer","自然语言生成受控规则 DSL；强制预览；支持本地 Ollama 或 OpenAI 兼容接口",V1.0,应当,"非法/越权 DSL 拒绝；不自动执行；无内容上传测试通过"
-RULE-019,命名规则,非法名与长度校验,"全部参考产品","非法字符、保留名、尾随点/空格、组件/路径长度、Windows 大小写冲突",V1.0,必须,"Windows 保留名、长路径、大小写冲突、非法字符测试通过"
-RULE-020,命名规则,文件名编码/内码转换,"FFRenamePro","历史文件名编码转换、内码映射",插件,可选,"作为受控插件提供；不影响核心编码安全"
-RULE-021,命名规则,其他脚本语言,"FFRenamePro","Pascal/Python 等脚本语言，以插件或后续版本提供",插件,可选,"仅管理员授权；通过独立沙箱和签名"
-SEL-001,选择与列表,添加文件/文件夹与递归,"全部参考产品","拖拽、文件对话框、添加目录、递归扫描、去重",V1.0,必须,"单文件、多文件、空目录、深层目录、重复路径用例"
-SEL-002,选择与列表,处理对象开关,"PowerRename; 金舟","处理文件、文件夹、包括子目录可独立开关",V1.0,必须,"文件/文件夹/子目录组合测试"
-SEL-003,选择与列表,多维筛选,"AdvancedRenamer; PowerRename","扩展名、名称、大小、日期、只读/隐藏等属性、深度、排除目录",V1.0,必须,"组合筛选、空结果、错误表达式测试"
-SEL-004,选择与列表,排序,"WebRename; 金舟; PowerRename","按名称、自然顺序、日期、大小和手动拖拽排序，作为编号依据",V1.0,必须,"自然顺序、稳定排序、手动顺序测试"
-SEL-005,选择与列表,抽样与子集,本产品新增,"抽取前 N 条或抽样；支持勾选只处理子集",V1.0,应当,"抽样可解释、可取消、与执行范围一致"
-SEL-006,选择与列表,文件清单导出,"金舟; FFRenamePro","导出文件名/路径/时间到 CSV/XLSX/TXT，复制路径",V1.0,必须,"中文导出、长路径、特殊字符、列完整性测试"
-SEL-007,选择与列表,本机 Web 加载任意本地磁盘,用户明确要求,"列出盘符并浏览当前 Windows 用户有权限访问的目录",V1.0,必须,"C/D/移动盘/映射盘枚举；系统盘可浏览但受保护提示"
-META-001,元数据,图片 EXIF/XMP/IPTC,"AdvancedRenamer; PowerRename; FFRenamePro","读取相机、日期、尺寸、作者、GPS 坐标等字段",V1.0,必须,"JPEG/PNG/TIFF/HEIC 样本；缺失/损坏字段容错"
-META-002,元数据,PDF 属性,"AdvancedRenamer; FFRenamePro","读取标题、作者、创建/修改日期等 PDF 属性",V1.0,必须,"带/不带属性、加密/损坏 PDF 的安全失败"
-META-003,元数据,Office 文档属性,"AdvancedRenamer; FFRenamePro","读取 OOXML 文档属性",V1.0,必须,"docx/xlsx/pptx 样本、缺属性、损坏包测试"
-META-004,元数据,音频 ID3 标签,"AdvancedRenamer; FFRenamePro","读取标题、艺人、专辑、曲目等标签",V1.0,应当,"MP3/FLAC/OGG 样本与损坏文件"
-META-005,元数据,视频技术标签,"AdvancedRenamer","读取分辨率、编码、帧率等常用字段",V1.0,应当,"MP4/MKV 样本；许可证/解码器边界记录"
-META-006,元数据,GPS 地址反查,"AdvancedRenamer","GPS 坐标转城市/国家",V1.1,可选,"离线城市库/插件；隐私与体积评估"
-META-007,元数据,字体名称元数据,"FFRenamePro","读取字体文件内部名称",V1.1,可选,"TTF/OTF 样本；独立插件"
-META-008,元数据,元数据读取失败兜底,本产品新增,"字段缺失、格式不支持、超时时的默认值/跳过/报错策略",V1.0,必须,"不可读文件不产生空名称；错误可定位"
-OPS-001,文件操作,重命名文件,"全部参考产品","同卷原子重命名；支持批量、大小写变更、长路径",V1.0,必须,"真实 NTFS 测试；名称校验；冲突处理"
-OPS-002,文件操作,重命名文件夹,"AdvancedRenamer; 金舟","支持文件夹改名；存在子项时按安全顺序执行",V1.0,必须,"嵌套目录、子项顺序、仅大小写目录改名测试"
-OPS-003,文件操作,移动,"AdvancedRenamer","按模板移动到目标目录；目标范围/权限校验；跨卷时先复制",V1.0,必须,"同卷/跨卷、目标已存在、权限不足、断网测试"
-OPS-004,文件操作,复制,"AdvancedRenamer","按模板复制；可选校验哈希；不破坏源文件",V1.0,必须,"同名冲突、跨卷、校验失败、磁盘满测试"
-OPS-005,文件操作,展平/目录归一,"内部PDF整理","将目录树文件移动到目标根目录或规范层，按冲突策略处理",V1.0,必须,"重名冲突、保留相对路径选项、撤销测试"
-OPS-006,文件操作,按型号/分组收集最新版本,"内部PDF整理","按规则分组、选择最新文件并复制/移动到目标",V1.0,应当,"日期相同/缺失、分组为空、重复版本测试"
-OPS-007,文件操作,时间戳与基础属性,"AdvancedRenamer; 金舟","按规则修改创建/修改/访问时间或基础属性；默认关闭",V1.0,应当,"跨时区、权限、只读属性、审计记录测试"
-OPS-008,文件操作,批量创建目录/文件,"金舟","按清单批量创建目录和空文件，作为辅助工具",V1.1,可选,"冲突、非法名称、权限测试"
-SAFE-001,安全与事务,预览与执行一致,"全部参考产品","同一规则引擎、同一排序/冲突策略生成预览和执行计划",V1.0,必须,"随机样本对比预览新名与实际结果；零差异"
-SAFE-002,安全与事务,冲突处理策略,"全部参考产品","默认失败；可跳过、后缀、备份后替换；大小写不敏感平台按平台语义判断",V1.0,必须,"重名、交换名、链式改名、大小写冲突测试"
-SAFE-003,安全与事务,覆盖前备份,"本产品新增/商业要求","覆盖/替换前生成备份，失败可恢复；记录备份位置",V1.0,必须,"覆盖失败、备份失败、磁盘满、恢复测试"
-SAFE-004,安全与事务,事务日志与撤销,"AdvancedRenamer; 金舟; PowerRename","逐项记录原/新路径、文件标识、时间、结果；支持整批撤销",V1.0,必须,"成功/部分失败后撤销；外部改名导致撤销失败的报告"
-SAFE-005,安全与事务,崩溃恢复,"商业可靠性要求","执行中断后从日志恢复可继续项或安全停止，不漏报",V1.0,必须,"各阶段强杀进程、断电模拟、重启恢复测试"
-SAFE-006,安全与事务,暂停/继续/取消,"商业可靠性要求","扫描/预览/执行可取消；可暂停/继续（按事务边界）",V1.0,必须,"取消响应、继续一致性、部分执行报告测试"
-SAFE-007,安全与事务,Windows 文件语义,"商业可靠性要求","长路径、Unicode、ACL/ADS、只读/隐藏、锁文件、 junction/symlink、SMB",V1.0,必须,"真实/虚拟 NTFS、SMB、长路径、ADS/ACL 样本测试"
-SAFE-008,安全与事务,并发与锁,"商业可靠性要求","同一路径互斥、防止两个任务同时改同一文件；计划执行前重校验",V1.0,必须,"并发任务、文件被占用、任务间竞态测试"
-AUTO-001,自动化,命令行批处理,"AdvancedRenamer; WebRename","提供 preview/apply/undo/status 命令，支持 JSON 输出",V1.0,必须,"CI 中无人值守执行；退出码/输出/撤销测试"
-AUTO-002,自动化,定时任务,"企业级需求","按时间/周期执行指定预设，支持时区、错过策略",V1.0,必须,"重复触发、服务重启、时区、错过任务测试"
-AUTO-003,自动化,目录监视与触发,"企业级需求","监视目录变化，防抖、忽略自身写入、防循环、可暂停",V1.0,必须,"自身改名防循环、瞬时文件、断网恢复测试"
-AUTO-004,自动化,REST API/Webhook,"企业级需求","REST API 创建/查询/取消任务，任务事件 Webhook",V1.0,应当,"鉴权、幂等、速率限制、Webhook 重试/签名测试"
-AUTO-005,自动化,中央 Web 向已授权 Agent 派发任务,"企业级需求","Agent 注册、授权根目录、任务下发与回执",V1.0,应当,"mTLS、权限范围、离线排队、撤销/取消测试"
-AUTO-006,自动化,通知,"企业级需求","邮件/IM/站内通知与失败告警",V1.1,可选,"可配置、脱敏、频率限制"
-UI-001,交互与桌面,Web/桌面共用 SPA,"用户明确要求","同一套 Vue 3 + Element Plus 页面，按运行模式适配能力",V1.0,必须,"同一功能用例在浏览器/Electron 通过"
-UI-002,交互与桌面,实时预览与虚拟大列表,"WebRename; PowerRename","分页/增量预览、虚拟滚动、按需加载",V1.0,必须,"1 万/100 万条目下 UI 可滚动；不一次性加载"
-UI-003,交互与桌面,拖拽导入,"WebRename; FreeReNamer","文件/文件夹拖入列表",V1.0,必须,"Electron 与本机 Web 拖拽行为一致"
-UI-004,交互与桌面,经典资源管理器右键,用户明确要求,"右键多选文件/文件夹/背景入口；薄 COM 扩展转发；异常降级",V1.0,必须,"单文件、多选、文件夹、取消；Explorer 不崩溃"
-UI-005,交互与桌面,Windows 11 一级右键菜单,"用户明确要求","通过 MSIX/稀疏包注册现代菜单",V1.1,可选,"打包、签名、安装/卸载、系统版本兼容测试"
-UI-006,交互与桌面,托盘/单实例/关闭到托盘,"商业桌面要求","托盘菜单、显示主窗口、后端状态、退出、单实例聚焦",V1.0,必须,"第二次启动聚焦原窗口；退出无孤儿进程"
-UI-007,交互与桌面,自启/服务状态/日志,"用户明确要求","界面显示服务是否自启，提供启停、日志目录和修复入口",V1.0,必须,"系统实际状态为准；受策略阻止时给出原因"
-UI-008,交互与桌面,中文界面与 i18n 基础,"商业需求","V1.0 中文界面；预留英文/扩展语言资源",V1.0,必须,"中文、空态、错误态、长文本、高 DPI 检查"
-ENT-001,企业能力,中央控制面与多用户,"企业级需求","Go 服务提供 Web/API、任务、权限、审计与多用户访问",V1.0,必须,"多用户并行、服务重启、会话与权限测试"
-ENT-002,企业能力,租户/公司/部门/项目隔离,"企业级需求","分层组织模型；跨组织数据不可见",V1.0,必须,"跨租户/项目返回 404；项目成员变更后重新登录"
-ENT-003,企业能力,RBAC 与路径范围,"企业级需求","角色权限 + 目标路径 scope 强校验",V1.0,必须,"越权、路径穿越、跨项目、只读账号测试"
-ENT-004,企业能力,账号、MFA、OIDC/SAML、LDAP/AD,"企业级需求","本地账号 + MFA；至少 OIDC 与 LDAP/AD，SAML 按 IdP 适配",V1.0,必须,"登录/退出/锁定/改密/SSO 映射/禁用账号测试"
-ENT-005,企业能力,审批与四眼,"企业级需求","高风险任务需要审批；计划变化重新审批；审批人不能自批",V1.0,必须,"绕过审批、重复提交、计划变更后失效测试"
-ENT-006,企业能力,追加式审计,"企业级需求","操作、任务、规则版本、Agent、证据关联；可导出/复核",V1.0,必须,"append-only、哈希完整性、审计查询权限测试"
-ENT-007,企业能力,许可证与激活,"商业需求","离线签名许可证、租户/席位/端点限制、到期策略",V1.0,必须,"过期/篡改/超限/离线宽限测试；不中断已执行任务"
-ENT-008,企业能力,Agent 注册与管理,"企业级需求","一次性注册码、密钥对/mTLS、吊销、在线状态",V1.0,必须,"注册/吊销/多设备/时钟偏差/断网重连测试"
-ENT-009,企业能力,规则与模板中心库,"企业级需求","规则版本、共享、审批、导入导出；预设可审计",V1.0,必须,"版本变化、共享范围、旧版本任务复现测试"
-ENT-010,企业能力,报表与导出,"企业级需求","任务/失败/审计/许可/性能报表；导出 CSV/XLSX/PDF",V1.0,应当,"字段完整性、权限、敏感数据脱敏"
-ENT-011,企业能力,备份、恢复与保留,"企业级需求","PostgreSQL 备份、恢复演练、保留/清理策略",V1.0,必须,"备份恢复演练；恢复后审计/任务一致性"
-ENT-012,企业能力,任务队列/优先级/重试,"企业级需求","排队、优先级、失败重试、取消、幂等",V1.0,必须,"并发、重试、幂等、长任务取消测试"
-DEP-001,部署运维,Docker/Web + PostgreSQL,"用户明确要求","镜像/Compose 部署 Go 服务、SPA、PostgreSQL、Linux Agent；健康检查",V1.0,必须,"compose 启动、健康检查、重启、数据持久化、Web 登录"
-DEP-002,部署运维,MSI,"用户明确要求","WiX 安装包；安装服务、Hub、右键、桌面；支持静默/企业分发",V1.0,必须,"干净机安装/卸载/静默安装/升级；服务与右键清理"
-DEP-003,部署运维,NSIS,"用户明确要求","NSIS 安装包；可选安装组件/服务/右键",V1.0,必须,"安装/卸载/静默/升级；与 MSI 负载一致"
-DEP-004,部署运维,单文件便携 EXE,"用户明确要求","自解压到稳定目录；免安装；可选注册服务/右键",V1.0,必须,"首次启动/重复启动/移动/卸载服务/右键清理"
-DEP-005,部署运维,ZIP 便携版,"用户明确要求","解压即用；完整运行目录与清理脚本",V1.0,必须,"纯路径、非管理员、移动目录、服务路径失效提示"
-DEP-006,部署运维,Windows 服务开机自启/恢复/守护,"用户明确要求","服务自动启动、SCM 恢复、内部心跳、日志/崩溃转储",V1.0,必须,"开机自启、杀进程重启、限次重启、日志可定位"
-DEP-007,部署运维,用户会话 Hub/Agent 自启,"用户明确要求","登录后自启、托盘、右键、用户权限执行",V1.0,必须,"登录/注销/切换用户/授权受限测试"
-DEP-008,部署运维,本机 Web 回环服务,"用户明确要求","本机浏览器通过 Hub 访问；默认 127.0.0.1；认证/Origin 保护",V1.0,必须,"本机可访问；其他主机默认不可；未认证/跨站拒绝"
-DEP-009,部署运维,安装/卸载/升级/降级,"商业需求","移除服务、右键、自启、快捷方式；保留数据需明确选择",V1.0,必须,"各形态升级/降级/卸载后无孤儿服务/注册表/目录"
-DEP-010,部署运维,签名更新,"商业需求","更新包/清单签名；分形态更新策略；失败恢复",V1.0,应当,"签名校验、回滚、离线安装、版本降级限制"
-DEP-011,部署运维,零额外运行环境,"用户明确要求","用户仅运行安装包；无 Go/Java/.NET/Node/Python 安装步骤",V1.0,必须,"干净机依赖检查；运行库安装/静态链接验证"
-DEP-012,部署运维,SHA256/SBOM/代码签名,"商业需求","发布产物哈希、SBOM、许可证清单；最终发布签名",V1.0,必须,"哈希可复算；SBOM 完整；签名验证通过"
-DEP-013,部署运维,离线安装/更新,"企业内网需求","提供离线离线包与校验清单",V1.0,应当,"无外网环境安装、升级、许可证激活"
-DEP-014,部署运维,容器健康与进程守护,"用户明确要求","restart 策略、healthcheck、容器内 supervisor",V1.0,必须,"健康检查失败自动重启；API/Agent 单进程故障恢复"
-DEP-015,部署运维,本机 Web 局域网访问开关,"商业需求","默认关闭；显式开启后认证、HTTPS 提示/防火墙提示",V1.0,应当,"默认只回环；开启后可访问；关闭立即停止监听公网接口"
+﻿ID,功能域,功能项,参考来源,交付说明,版本归属,优先级,验收要点,当前状态,实现位置/证据,备注
+RULE-001,命名规则,前缀/后缀与指定位置插入,WebRename; 金舟; FFRenamePro; AdvancedRenamer,支持在文件名、扩展名或模板结果的指定位置插入前缀/后缀,V1.0,必须,预览与执行一致；插入位置/长度边界用例通过,部分,"engine/src/rules.cpp（add_prefix/add_suffix/delete_position）；engine/tests/test_core.cpp ""case, prefix, suffix and trim rules""",前缀/后缀与按位置删除已实现并测；未提供“指定位置插入”独立规则；插入位置/长度边界用例未专项覆盖。
+RULE-002,命名规则,文本查找替换,WebRename; 金舟; FFRenamePro; PowerRename,明文查找替换，支持大小写敏感、全部/首个匹配,V1.0,必须,大小写、首次/全部匹配、空查找值的负向用例通过,完整,engine/src/rules.cpp（find_replace：match=all/first、case_sensitive）；engine/tests/test_core.cpp（查找替换、空查找值校验）,大小写、首次/全部匹配与空查找值负向用例已测；预览与执行同引擎。
+RULE-003,命名规则,正则替换,PowerRename; WebRename; AdvancedRenamer; FreeReNamer,支持捕获组、命名组、匹配全部、替换模板；限时/复杂度保护,V1.0,必须,捕获组、贪婪/懒惰、Unicode、超时保护测试通过,部分,engine/src/rules.cpp（regex_replace、ValidateRegexPattern、超时/复杂度/输入长度保护）；engine/tests/test_rules_v2.cpp（regex complexity/timeout）,捕获组、替换全部、超时/复杂度/长度保护已测；命名组语法未支持（基于 std::regex ECMAScript）。
+RULE-004,命名规则,通配符与筛选匹配,AdvancedRenamer; PowerRename,支持 glob 通配符与正则匹配，筛选和排除可组合,V1.0,必须,通配符、正则、排除规则组合测试通过,完整,engine/src/rules.cpp（glob 与 include_regex/exclude_regex）；engine/tests/test_core.cpp、test_rules_v2.cpp；apps/web/src/views/ToolWorkbench.vue,通配符/正则/排除组合与筛选已测。
+RULE-005,命名规则,按位置截取/删除/修剪,WebRename; 金舟; PowerRename,删除前/后/中间 N 字符，首尾修剪，按字符位置提取,V1.0,必须,中英文、组合字符、边界位置用例通过,完整,"engine/src/rules.cpp（delete_position、trim）；engine/tests/test_core.cpp ""new rule types...""",按位置删除与首尾修剪已测；组合字符边界未专项覆盖。
+RULE-006,命名规则,分隔符拆分与重组,WebRename; 金舟; FFRenamePro,按指定分隔符拆分为字段，再按模板重排/拼接,V1.0,必须,空字段、连续分隔符、中文分隔符用例通过,完整,engine/src/rules.cpp（split_template、trim_fields）；engine/tests/test_rules_v2.cpp（split_template）,分隔符拆分/模板重排与校验已测。
+RULE-007,命名规则,大小写转换,全部参考产品,小写、大写、标题式、首字母大写等规则,V1.0,必须,ASCII、扩展拉丁、中文混合字符串测试通过,完整,engine/src/rules.cpp（case）；engine/tests/test_rules_v2.cpp（extended Latin）；test_core.cpp,ASCII/扩展拉丁/中文混合大小写已测。
+RULE-008,命名规则,序号与补零,WebRename; 金舟; PowerRename; AdvancedRenamer,起始值、步长、补零位数、分隔符、多计数器，可按目录/列表重置,V1.0,必须,计数重置、排序后编号、删除/跳过项后的编号测试通过,完整,engine/src/rules.cpp（numbering：起始/步长/补零/多计数器/parent 重置）；engine/tests/test_rules_v2.cpp,多计数器、按父目录重置、筛选后编号、排序后编号已测。
+RULE-009,命名规则,随机字符串与 UUID,PowerRename; WebRename,随机字母数字串、指定长度、UUID v4；随机值可复现时可设种子,V1.0,应当,格式、长度、随机性/碰撞检测测试通过,完整,engine/src/rules.cpp（random/uuid v4/seed/random_length）；engine/tests/test_rules_v2.cpp,格式、长度、可复现种子、碰撞与唯一性已测。
+RULE-010,命名规则,日期时间变量,PowerRename; AdvancedRenamer,文件创建/修改/访问时间和照片日期变量，支持格式与排序,V1.0,必须,时区、无效时间、空值回退用例通过,部分,"engine/src/rules.cpp（date 规则取修改时间本地时间；{meta:created/modified/taken}）；engine/tests/test_core.cpp ""date and template rules""",修改时间日期规则与照片日期模板已测；创建/访问时间作为日期规则来源、时区边界未覆盖。
+RULE-011,命名规则,模板字段,AdvancedRenamer; WebRename; 内部PDF整理,文件名、扩展名、父目录、祖先目录、相对路径、深度、大小、元数据、计数器,V1.0,必须,父目录/祖先目录/深度/缺失字段用例通过,完整,engine/src/rules.cpp（template：name/ext/parent/ancestor/relpath/depth/size/meta/counter/uuid）；engine/tests/test_rules_v2.cpp、test_core.cpp,父目录/祖先/深度/相对路径/缺失字段回退已测。
+RULE-012,命名规则,扩展名修改,全部参考产品,仅修改扩展名、替换后缀、统一大小写；可关闭扩展名处理,V1.0,必须,有无扩展名、多段扩展名、大小写、误改扩展名保护测试通过,完整,"engine/src/rules.cpp（extension）；engine/tests/test_core.cpp ""new rule types...""",扩展名修改/保留与规则输出校验已测；误改扩展名保护依赖规则输出校验。
+RULE-013,命名规则,中文转拼音/简繁转换,金舟; FFRenamePro,文件名转拼音、简体/繁体互转，保留原文选项,V1.0,应当,多音字、简繁、混合文本用例通过并记录限制,部分,"engine/src/rules.cpp（pinyin/chinese_convert；pinyin_data.inc 20924 字）；engine/tests/test_core.cpp ""pinyin, name map...""",全拼/首字母与简繁转换已测；多音字仅按字表默认读音，限制未成文。
+RULE-014,命名规则,规则组合/排序/启停,FreeReNamer; AdvancedRenamer; PowerRename,多规则按顺序执行、启用/停用、拖拽重排、冲突校验,V1.0,必须,顺序变化影响结果、启停、非法组合校验测试通过,完整,engine/src/rules.cpp（流水线顺序/启停）；apps/web/src/views/ToolWorkbench.vue；apps/web/scripts/ui-rule-order.mjs、ui-rule-drag.mjs,顺序影响、启停、上移/下移与拖拽重排已测。
+RULE-015,命名规则,逐项手动修改,WebRename,预览中逐条修改目标名或排除条目，记录修改人,V1.0,应当,修改后重算冲突、审计记录、撤销可用,完整,engine/src/planner.cpp（逐项编辑重校验）；apps/web/scripts/ui-edit.mjs；artifacts/ui/ 截图,预览内逐项改目标名并重新校验/冲突阻断已测；审计字段需复核。
+RULE-016,命名规则,CSV/XLSX 名称映射与导入,金舟; FFRenamePro,按行/主键映射新名称；支持 CSV/XLSX/JSON；导出规则与清单,V1.0,必须,中文、空行、重复主键、缺失行、错误提示测试通过,部分,apps/web/src/views/ToolWorkbench.vue（CSV/TXT/XLSX/JSON 导入）；engine/src/rules.cpp（name_list/name_map）；engine/tests/test_core.cpp,中文/旧名映射导入与规则已实现并测；重复主键/缺失行/空行错误提示未专项测试。
+RULE-017,命名规则,JavaScript 沙箱,FreeReNamer; AdvancedRenamer,运行受控字符串/文件名脚本；禁止文件、网络、进程访问；需管理员授权,V1.0,应当,恶意脚本隔离、超时、内存上限、禁用 API 测试通过,部分,engine/include/renamehub/sandbox.hpp、engine/src/sandbox.cpp（受限脚本词法/AST/解释器/白名单/预算）；engine/src/rules.cpp script 分支；engine/tests/test_script_ai.cpp；apps/web/src/rules.ts、ToolWorkbench.vue,沙箱规则已实现并测试（20 用例/681 断言；require/process/fetch/eval/Function/死循环/超长输出全部拒绝或有界；默认 50ms/10000 步）；仍为文档化受限子集（非完整 JS）；“脚本权限由管理员策略控制”未落地（当前本机用户可提交 script 规则）。
+RULE-018,命名规则,AI 规则助手,WebRename; FreeReNamer,自然语言生成受控规则 DSL；强制预览；支持本地 Ollama 或 OpenAI 兼容接口,V1.0,应当,非法/越权 DSL 拒绝；不自动执行；无内容上传测试通过,部分,apps/web/src/assistant.ts（本地确定性 NL→规则 DSL）；engine/include/renamehub/assistant.hpp、engine/src/assistant.cpp（可选远程库+校验，默认关闭）；assistant-selftest.mjs 23/23；ToolWorkbench AI 面板,本地离线性 NL→受控 DSL 已实现并经 UI 验证（不联网/不读文件名/不自动执行，需显式应用）；远程 OpenAI 兼容模块仅库级（mock 测试），未接 Hub HTTP 路由；复杂/歧义指令可能仅部分解析。
+RULE-019,命名规则,非法名与长度校验,全部参考产品,非法字符、保留名、尾随点/空格、组件/路径长度、Windows 大小写冲突,V1.0,必须,Windows 保留名、长路径、大小写冲突、非法字符测试通过,完整,engine/src/planner.cpp、filesystem.cpp、rules.cpp；engine/tests/test_safety.cpp（长路径/保留名/非法字符/大小写冲突）；test_rules_v2.cpp（rule output validated）,Windows 保留名、长路径、大小写冲突、非法字符与规则输出校验已测。
+RULE-020,命名规则,文件名编码/内码转换,FFRenamePro,历史文件名编码转换、内码映射,插件,可选,作为受控插件提供；不影响核心编码安全,未做,无实现,插件/可选；不阻断 V1.0。
+RULE-021,命名规则,其他脚本语言,FFRenamePro,Pascal/Python 等脚本语言，以插件或后续版本提供,插件,可选,仅管理员授权；通过独立沙箱和签名,未做,无实现,插件/可选；不阻断 V1.0。
+SEL-001,选择与列表,添加文件/文件夹与递归,全部参考产品,拖拽、文件对话框、添加目录、递归扫描、去重,V1.0,必须,单文件、多文件、空目录、深层目录、重复路径用例,完整,engine/src/local_hub.cpp（fs/scan 递归/去重）；apps/web/src/views/ToolWorkbench.vue；apps/web/scripts/ui-smoke.mjs、ui-selection.mjs,单文件/多文件/目录/递归/去重与拖拽/对话框已测。
+SEL-002,选择与列表,处理对象开关,PowerRename; 金舟,处理文件、文件夹、包括子目录可独立开关,V1.0,必须,文件/文件夹/子目录组合测试,完整,apps/web/src/views/ToolWorkbench.vue（文件/文件夹/包含子文件夹开关）；engine/src/local_hub.cpp；UI 脚本,文件/文件夹/子目录组合与混合模式已测。
+SEL-003,选择与列表,多维筛选,AdvancedRenamer; PowerRename,扩展名、名称、大小、日期、只读/隐藏等属性、深度、排除目录,V1.0,必须,组合筛选、空结果、错误表达式测试,部分,engine/src/local_hub.cpp（扩展名/大小/修改时间/只读/隐藏/glob/名称正则）；apps/web/scripts/ui-advanced.mjs,组合筛选/空结果/错误表达式已测；按深度筛选与排除目录未实现/未测。
+SEL-004,选择与列表,排序,WebRename; 金舟; PowerRename,按名称、自然顺序、日期、大小和手动拖拽排序，作为编号依据,V1.0,必须,自然顺序、稳定排序、手动顺序测试,完整,apps/web/src/views/ToolWorkbench.vue（手动/名称/自然/修改时间/大小）；apps/web/scripts/ui-rules.mjs 等,自然顺序/稳定排序/手动顺序已测，并作为编号依据。
+SEL-005,选择与列表,抽样与子集,本产品新增,抽取前 N 条或抽样；支持勾选只处理子集,V1.0,应当,抽样可解释、可取消、与执行范围一致,完整,apps/web/src/views/ToolWorkbench.vue（仅前 N 项/勾选子集）；UI 脚本,抽样与执行范围一致；可解释/可取消已测。
+SEL-006,选择与列表,文件清单导出,金舟; FFRenamePro,导出文件名/路径/时间到 CSV/XLSX/TXT，复制路径,V1.0,必须,中文导出、长路径、特殊字符、列完整性测试,完整,engine/src/local_hub.cpp（POST /api/v1/extract，CSV/TXT/XLSX）；engine/tests/test_core.cpp（中文/特殊字符/列完整性）,中文、长路径、特殊字符与列完整性已测；复制路径为界面能力。
+SEL-007,选择与列表,本机 Web 加载任意本地磁盘,用户明确要求,列出盘符并浏览当前 Windows 用户有权限访问的目录,V1.0,必须,C/D/移动盘/映射盘枚举；系统盘可浏览但受保护提示,部分,engine/src/local_hub.cpp（drives/browse）；artifacts/smoke-local-hub/20261228-163329/result.json（drive_count=6）,盘符枚举/目录浏览已实现；系统盘/程序目录强警告或受保护策略未实现；当前候选原始证据待补。
+META-001,元数据,图片 EXIF/XMP/IPTC,AdvancedRenamer; PowerRename; FFRenamePro,读取相机、日期、尺寸、作者、GPS 坐标等字段,V1.0,必须,JPEG/PNG/TIFF/HEIC 样本；缺失/损坏字段容错,部分,engine/src/metadata.cpp（EXIF/GPS、XMP、IPTC、Shell 属性）；engine/tests/test_metadata_v2.cpp,JPEG/PNG/TIFF/WebP 的 EXIF/XMP/IPTC 与 GPS 已测；HEIC/AVIF 未覆盖。
+META-002,元数据,PDF 属性,AdvancedRenamer; FFRenamePro,读取标题、作者、创建/修改日期等 PDF 属性,V1.0,必须,带/不带属性、加密/损坏 PDF 的安全失败,部分,engine/src/metadata.cpp（ReadPdfMetadata）；engine/tests/test_core.cpp（PDF Title/Author）,PDF Info 标题/作者/日期已实现并测；加密/损坏 PDF 的安全失败未专项测试。
+META-003,元数据,Office 文档属性,AdvancedRenamer; FFRenamePro,读取 OOXML 文档属性,V1.0,必须,docx/xlsx/pptx 样本、缺属性、损坏包测试,部分,engine/src/metadata.cpp（OOXML docProps/core.xml，经 tar.exe）；engine/tests/test_core.cpp,OOXML 属性读取已实现；docx/xlsx/pptx 样本、缺属性/损坏包未专项测试。
+META-004,元数据,音频 ID3 标签,AdvancedRenamer; FFRenamePro,读取标题、艺人、专辑、曲目等标签,V1.0,应当,MP3/FLAC/OGG 样本与损坏文件,完整,engine/src/metadata.cpp（MP3 ID3v2/v1 与时长、FLAC/OGG/Opus 标签与时长）；engine/tests/test_metadata_v2.cpp,MP3/FLAC/OGG/Opus 与损坏文件安全失败已测。
+META-005,元数据,视频技术标签,AdvancedRenamer,读取分辨率、编码、帧率等常用字段,V1.0,应当,MP4/MKV 样本；许可证/解码器边界记录,完整,engine/src/metadata.cpp（MP4/M4V/MOV、MKV/WebM 技术标签与 iTunes 标签）；engine/tests/test_metadata_v2.cpp,纯解析不依赖解码器；MP4/MKV/WebM 样本与损坏输入已测。
+META-006,元数据,GPS 地址反查,AdvancedRenamer,GPS 坐标转城市/国家,V1.1,可选,离线城市库/插件；隐私与体积评估,部分,engine/src/metadata.cpp（离线 GPS 城市反查；gps_city/gps_region/gps_country）；engine/tests/test_metadata_v2.cpp,V1.1/可选但已实现基础离线反查；城市/行政区覆盖有限、无中文地名。
+META-007,元数据,字体名称元数据,FFRenamePro,读取字体文件内部名称,V1.1,可选,TTF/OTF 样本；独立插件,完整,engine/src/metadata.cpp（TTF/OTF/TTC）；engine/tests/test_metadata_v2.cpp,V1.1/可选；字体内部名称已测；以内置模块实现而非独立插件。
+META-008,元数据,元数据读取失败兜底,本产品新增,字段缺失、格式不支持、超时时的默认值/跳过/报错策略,V1.0,必须,不可读文件不产生空名称；错误可定位,完整,engine/src/metadata.cpp；engine/tests/test_metadata_v2.cpp（malformed/truncated/unsupported）,缺失/损坏/不支持文件安全返回空字段；不生成空名称。
+OPS-001,文件操作,重命名文件,全部参考产品,同卷原子重命名；支持批量、大小写变更、长路径,V1.0,必须,真实 NTFS 测试；名称校验；冲突处理,完整,engine/src/filesystem.cpp、local_hub.cpp；engine/tests/test_safety.cpp（长路径/Unicode/仅大小写）；test_core.cpp,同卷原子重命名、批量、大小写变更、长路径/Unicode 已测；冲突默认失败。
+OPS-002,文件操作,重命名文件夹,AdvancedRenamer; 金舟,支持文件夹改名；存在子项时按安全顺序执行,V1.0,必须,嵌套目录、子项顺序、仅大小写目录改名测试,部分,engine/src/planner.cpp、local_hub.cpp；engine/tests/test_core.cpp（mixed batches）,文件夹改名与文件/文件夹同名重命名已测；嵌套目录执行顺序与仅大小写目录改名未专项测试。
+OPS-003,文件操作,移动,AdvancedRenamer,按模板移动到目标目录；目标范围/权限校验；跨卷时先复制,V1.0,必须,同卷/跨卷、目标已存在、权限不足、断网测试,部分,engine/src/filesystem.cpp、local_hub.cpp（跨卷先复制后删源/回滚）；engine/tests/test_core.cpp（output modes move）,同卷移动与撤销已测；跨卷/目标已存在/权限不足/断网场景未实测。
+OPS-004,文件操作,复制,AdvancedRenamer,按模板复制；可选校验哈希；不破坏源文件,V1.0,必须,同名冲突、跨卷、校验失败、磁盘满测试,部分,engine/src/local_hub.cpp（复制、可选 SHA-256 校验、失败删副本）；engine/tests/test_core.cpp（copy+undo）,复制/撤销/哈希校验路径已实现；哈希不一致注入与磁盘满未测试。
+OPS-005,文件操作,展平/目录归一,内部PDF整理,将目录树文件移动到目标根目录或规范层，按冲突策略处理,V1.0,必须,重名冲突、保留相对路径选项、撤销测试,完整,engine/src/collector.cpp（展平/保留相对路径/冲突）；apps/web/src/views/FlattenView.vue；engine/tests/test_collector.cpp,重名冲突、保留相对路径、撤销与 UI 已测。
+OPS-006,文件操作,按型号/分组收集最新版本,内部PDF整理,按规则分组、选择最新文件并复制/移动到目标,V1.0,应当,日期相同/缺失、分组为空、重复版本测试,完整,engine/src/collector.cpp；apps/web/src/views/CollectView.vue；engine/tests/test_collector.cpp,日期相同/缺失、分组为空、重复版本与确定性 tie-break 已测。
+OPS-007,文件操作,时间戳与基础属性,AdvancedRenamer; 金舟,按规则修改创建/修改/访问时间或基础属性；默认关闭,V1.0,应当,跨时区、权限、只读属性、审计记录测试,部分,engine/src/local_hub.cpp（创建/访问/修改时间、只读/隐藏）；engine/tests/test_core.cpp（time attributes）；apps/web/src/views/WorkbenchView.vue,时间与只读/隐藏属性修改已实现并测；跨时区/权限边界未测。
+OPS-008,文件操作,批量创建目录/文件,金舟,按清单批量创建目录和空文件，作为辅助工具,V1.1,可选,冲突、非法名称、权限测试,部分,engine/src/local_hub.cpp（批量新建文件夹/空文件）；apps/web/src/views/ToolWorkbench.vue；engine/tests/test_core.cpp（folder creation）,V1.1/可选；已支持按编号批量创建；按清单逐项创建与非法名称/权限边界未测。
+SAFE-001,安全与事务,预览与执行一致,全部参考产品,同一规则引擎、同一排序/冲突策略生成预览和执行计划,V1.0,必须,随机样本对比预览新名与实际结果；零差异,完整,engine/src/planner.cpp、local_hub.cpp（同一规则引擎/排序/冲突策略）；engine/tests/test_rules_v2.cpp（preview/apply agree）；scripts/rule-smoke.mjs,编号/父目录计数等随机样本下预览与执行一致已测。
+SAFE-002,安全与事务,冲突处理策略,全部参考产品,默认失败；可跳过、后缀、备份后替换；大小写不敏感平台按平台语义判断,V1.0,必须,重名、交换名、链式改名、大小写冲突测试,部分,engine/src/planner.cpp、local_hub.cpp（默认失败/跳过/自动序号/备份后替换）；engine/tests/test_core.cpp（conflict policies）,重名/大小写冲突/重复目标/策略已测；交换名与链式改名未专项测试。
+SAFE-003,安全与事务,覆盖前备份,本产品新增/商业要求,覆盖/替换前生成备份，失败可恢复；记录备份位置,V1.0,必须,覆盖失败、备份失败、磁盘满、恢复测试,部分,engine/src/local_hub.cpp（backups/<任务号>、撤销恢复）；engine/tests/test_core.cpp（backup replace）,备份后替换与撤销恢复已测；备份失败/磁盘满/恢复失败场景未注入测试。
+SAFE-004,安全与事务,事务日志与撤销,AdvancedRenamer; 金舟; PowerRename,逐项记录原/新路径、文件标识、时间、结果；支持整批撤销,V1.0,必须,成功/部分失败后撤销；外部改名导致撤销失败的报告,部分,engine/src/job_store.cpp、local_hub.cpp；engine/tests/test_core.cpp（执行/撤销/部分失败/崩溃恢复）,逐项记录、整批/部分撤销、活动任务拒绝撤销已测；外部改名/锁定导致撤销失败的报告未专项测试。
+SAFE-005,安全与事务,崩溃恢复,商业可靠性要求,执行中断后从日志恢复可继续项或安全停止，不漏报,V1.0,必须,各阶段强杀进程、断电模拟、重启恢复测试,完整,engine/src/local_hub.cpp（启动收尾 running→interrupted）、job_store.cpp；engine/tests/test_core.cpp（crash recovery、legacy DB migration）,未完成项标记 interrupted、撤销安全、旧库迁移已测；断电模拟未做（软件中断覆盖）。
+SAFE-006,安全与事务,暂停/继续/取消,商业可靠性要求,扫描/预览/执行可取消；可暂停/继续（按事务边界）,V1.0,必须,取消响应、继续一致性、部分执行报告测试,完整,engine/src/local_hub.cpp（pause/resume/cancel/retry/queue）、job_store.cpp；engine/tests/test_core.cpp；apps/web/src/views/JobsView.vue,暂停/继续/取消/重试/优先级/幂等/自动重试已测；暂停/取消在项边界生效，不中断单文件 I/O。
+SAFE-007,安全与事务,Windows 文件语义,商业可靠性要求,长路径、Unicode、ACL/ADS、只读/隐藏、锁文件、 junction/symlink、SMB,V1.0,必须,真实/虚拟 NTFS、SMB、长路径、ADS/ACL 样本测试,部分,engine/src/filesystem.cpp、planner.cpp；engine/tests/test_safety.cpp,长路径/Unicode/仅大小写/junction/symlink/ADS/ACL/只读/锁/保留名已测；真实 SMB/UNC 共享未实测（仅 UNC 识别）。
+SAFE-008,安全与事务,并发与锁,商业可靠性要求,同一路径互斥、防止两个任务同时改同一文件；计划执行前重校验,V1.0,必须,并发任务、文件被占用、任务间竞态测试,部分,engine/src/local_hub.cpp（跨进程互斥、活动任务保护、执行前重校验）；engine/tests/test_core.cpp（active job、locked file）,活动任务保护/锁文件/撤销拒绝已测；两个并发任务同时改同一路径的竞态未专项测试。
+AUTO-001,自动化,命令行批处理,AdvancedRenamer; WebRename,提供 preview/apply/undo/status 命令，支持 JSON 输出,V1.0,必须,CI 中无人值守执行；退出码/输出/撤销测试,完整,engine/src/main.cpp（--cli preview|apply|undo|list|status、--json）；artifacts/test-runs/round2/cli-smoke.log,本轮实测 preview/apply/list/status/undo 退出码 0、任务 succeeded→undone、文件恢复原名；无人值守长任务/取消仍由 Hub API 覆盖。
+AUTO-002,自动化,定时任务,企业级需求,按时间/周期执行指定预设，支持时区、错过策略,V1.0,必须,重复触发、服务重启、时区、错过任务测试,部分,engine/src/automation.cpp（interval/cron/时区偏移/错过策略）、automation_runtime.cpp；engine/tests/test_automation*.cpp；apps/web/src/views/AutomationView.vue,定时触发、服务重启、错过策略、持久化、UI 已测；IANA 时区名称未支持。
+AUTO-003,自动化,目录监视与触发,企业级需求,监视目录变化，防抖、忽略自身写入、防循环、可暂停,V1.0,必须,自身改名防循环、瞬时文件、断网恢复测试,完整,engine/src/automation.cpp（快照 diff/防抖/忽略自身/防循环）、automation_runtime.cpp；engine/tests/test_automation*.cpp；apps/web/scripts/ui-automation.mjs,自身改名防循环、瞬时文件、目录不可用基线保留、暂停/恢复已测。
+AUTO-004,自动化,REST API/Webhook,企业级需求,REST API 创建/查询/取消任务，任务事件 Webhook,V1.0,应当,鉴权、幂等、速率限制、Webhook 重试/签名测试,部分,engine/src/automation_runtime.cpp（Webhook 签名/重试/事件）；engine/tests/test_automation_runtime.cpp；local_hub.cpp（/api/v1/automation/*）,REST 与 Webhook 签名/重试已测；限速、重放保护与外部鉴权边界未完成。
+AUTO-005,自动化,中央 Web 向已授权 Agent 派发任务,企业级需求,Agent 注册、授权根目录、任务下发与回执,V1.0,应当,mTLS、权限范围、离线排队、撤销/取消测试,部分,services/control-plane/internal/httpapi/task_handlers.go、agents_handlers.go；internal/httpapi/enterprise_task_mfa_test.go,Agent 注册/领取/回执/组织隔离/取消重试已测；mTLS 未实现；离线排队与撤销端到端证据待补。
+AUTO-006,自动化,通知,企业级需求,邮件/IM/站内通知与失败告警,V1.1,可选,可配置、脱敏、频率限制,部分,engine/src/automation_runtime.cpp（事件/站内通知记录）；apps/web/src/views/AutomationView.vue,V1.1/可选；站内事件/通知记录已实现；邮件/IM 通道未实现。
+UI-001,交互与桌面,Web/桌面共用 SPA,用户明确要求,同一套 Vue 3 + Element Plus 页面，按运行模式适配能力,V1.0,必须,同一功能用例在浏览器/Electron 通过,部分,apps/web/（Vue 3 SPA，Web/桌面共用）；apps/web/scripts/ui-*.mjs；apps/desktop/scripts/e2e*.mjs,浏览器 UI 脚本与桌面壳共用 SPA；Electron 打包态 E2E 为本轮前旧基线，当前 2b278be 构建未复跑。
+UI-002,交互与桌面,实时预览与虚拟大列表,WebRename; PowerRename,分页/增量预览、虚拟滚动、按需加载,V1.0,必须,1 万/100 万条目下 UI 可滚动；不一次性加载,部分,apps/web/src/views/ToolWorkbench.vue（虚拟滚动/实时预览）；apps/web/scripts/ui-virtual-list.mjs、ui-live-preview.mjs,10k 行虚拟滚动与内联预览已测；100 万条目、2 秒首批结果与 10k 预览规划性能（约 29s）未达标/未测。
+UI-003,交互与桌面,拖拽导入,WebRename; FreeReNamer,文件/文件夹拖入列表,V1.0,必须,Electron 与本机 Web 拖拽行为一致,部分,apps/web/src/views/ToolWorkbench.vue、apps/web/scripts/ui-drag-fallback.mjs；apps/desktop/src/main.js,浏览器拖拽兜底与桌面端路径转发已测；Electron 拖拽与浏览器行为一致性未复测。
+UI-004,交互与桌面,经典资源管理器右键,用户明确要求,右键多选文件/文件夹/背景入口；薄 COM 扩展转发；异常降级,V1.0,必须,单文件、多选、文件夹、取消；Explorer 不崩溃,部分,engine/shell/、packaging/windows/*；artifacts/release/shell-verification/20261230-183120/summary.md（19 PASS）,默认 HKLM 注册，文件/文件夹/驱动器枚举与调用、Explorer 稳定已验证；多选 10 项、背景入口（未注册）、真实 Explorer 菜单截图与 Win10 未测。
+UI-005,交互与桌面,Windows 11 一级右键菜单,用户明确要求,通过 MSIX/稀疏包注册现代菜单,V1.1,可选,打包、签名、安装/卸载、系统版本兼容测试,部分,"packaging/windows/msix/AppxManifest.xml、packaging/windows/MODERN-MENU.md；engine/shell/RenameHubShellExt.cpp；scripts/shell-modern-{build,register,verify}.ps1；build/shell-modern-verify/20261230-204641",V1.1/可选：稀疏 MSIX 现代菜单已实现并在 Win11 26200 实测 8 PASS/0 FAIL（文件/文件夹/背景/驱动器/多选 15，Explorer 无崩溃）；安装器默认未集成（需受信任签名证书）、Machine 范围未测、冷启动首次 7–15s。
+UI-006,交互与桌面,托盘/单实例/关闭到托盘,商业桌面要求,托盘菜单、显示主窗口、后端状态、退出、单实例聚焦,V1.0,必须,第二次启动聚焦原窗口；退出无孤儿进程,部分,apps/desktop/src/main.js（单实例/托盘/关闭到托盘）；apps/desktop/scripts/e2e.mjs,单实例/托盘/关闭到托盘已实现；当前 2b278be 桌面构建 E2E 未复跑，旧基线见 artifacts/desktop。
+UI-007,交互与桌面,自启/服务状态/日志,用户明确要求,界面显示服务是否自启，提供启停、日志目录和修复入口,V1.0,必须,系统实际状态为准；受策略阻止时给出原因,部分,apps/web/src/views/SettingsView.vue；artifacts/release/install-verification/20261230-183105/summary.md,设置页显示服务状态/日志目录/诊断；当前服务延迟自启与恢复策略已核对；界面启停/修复服务入口未实现。
+UI-008,交互与桌面,中文界面与 i18n 基础,商业需求,V1.0 中文界面；预留英文/扩展语言资源,V1.0,必须,中文、空态、错误态、长文本、高 DPI 检查,部分,apps/web/src/i18n.ts、apps/web/src/views/*；apps/web/scripts/ui-i18n.mjs；services/control-plane/web/,工作台/任务/自动化 i18n 已做；企业控制台与部分任务/自动化文案仍中文硬编码；i18n 脚本 18:02 超时失败，2b278be 修复后复跑日志未归档。
+ENT-001,企业能力,中央控制面与多用户,企业级需求,Go 服务提供 Web/API、任务、权限、审计与多用户访问,V1.0,必须,多用户并行、服务重启、会话与权限测试,完整,services/control-plane/（PostgreSQL/会话/RBAC/审计/用户）；internal/httpapi/server_test.go 等；apps/web/scripts/control-plane-ui.mjs,多用户/会话/服务重启/权限已测；控制台 UI 测试对象为本机 dev 构建（build_id=dev），候选构建需重采。
+ENT-002,企业能力,租户/公司/部门/项目隔离,企业级需求,分层组织模型；跨组织数据不可见,V1.0,必须,跨租户/项目返回 404；项目成员变更后重新登录,完整,services/control-plane/internal/store/organizations.go、httpapi/org_handlers.go；enterprise_api_test.go（OrganizationsIsolationAndMembers）、enterprise_task_mfa_test.go（TaskOrganizationIsolation）,组织/成员/项目隔离、跨组织不可见与成员变更已测。
+ENT-003,企业能力,RBAC 与路径范围,企业级需求,角色权限 + 目标路径 scope 强校验,V1.0,必须,越权、路径穿越、跨项目、只读账号测试,完整,internal/httpapi/rbac.go、scope_handlers.go、internal/pathscope/；enterprise_api_test.go（PathScopesEnforcement）、pathscope_test.go,角色权限、路径 scope 强制、路径穿越/越权与只读账号已测。
+ENT-004,企业能力,账号、MFA、OIDC/SAML、LDAP/AD,企业级需求,本地账号 + MFA；至少 OIDC 与 LDAP/AD，SAML 按 IdP 适配,V1.0,必须,登录/退出/锁定/改密/SSO 映射/禁用账号测试,部分,"internal/oidc、internal/saml、internal/ldapclient、internal/auth/{totp,recovery,cipher}.go；httpapi/{mfa,sso,provider}_handlers.go；service web 登录页/安全设置；API_ENTERPRISE.md",本地账号/锁定、OIDC（PKCE/state/nonce/JWKS 验签）、SAML 最小 XMLDSig、LDAP/AD bind 登录、TOTP MFA、恢复码、MFA 强制策略与 AES-GCM 加密已实现并测试；WebAuthn 仅数据模型/501 未实现；SAML 为最小实现需真实 IdP 回归；未做多用户 MFA 策略/SSO 组映射。
+ENT-005,企业能力,审批与四眼,企业级需求,高风险任务需要审批；计划变化重新审批；审批人不能自批,V1.0,必须,绕过审批、重复提交、计划变更后失效测试,完整,internal/approval/approval.go、httpapi/approval_handlers.go；enterprise_api_test.go（ApprovalsAndFourEyes、ApprovalExpiryWithClock）,计划哈希绑定、一次性消费、自批拦截、过期与计划变更失效已测。
+ENT-006,企业能力,追加式审计,企业级需求,操作、任务、规则版本、Agent、证据关联；可导出/复核,V1.0,必须,append-only、哈希完整性、审计查询权限测试,完整,internal/store/audit.go、httpapi/audit_handlers.go；audit_test.go,追加式触发器、哈希链 verify、查询权限与导出已测。
+ENT-007,企业能力,许可证与激活,商业需求,离线签名许可证、租户/席位/端点限制、到期策略,V1.0,必须,过期/篡改/超限/离线宽限测试；不中断已执行任务,部分,internal/license/license.go、httpapi/license_handlers.go；license_test.go、enterprise_api_test.go（LicenseLifecycle）,离线 HMAC/Ed25519 验签、功能位、过期/篡改已测；席位/端点限制仅展示未强制计数。
+ENT-008,企业能力,Agent 注册与管理,企业级需求,一次性注册码、密钥对/mTLS、吊销、在线状态,V1.0,必须,注册/吊销/多设备/时钟偏差/断网重连测试,部分,internal/store/agents.go、httpapi/agents_handlers.go；Go 测试,注册码/令牌/心跳/吊销/在线状态已实现并测；mTLS 未实现；时钟偏差/断网重连未专项测试。
+ENT-009,企业能力,规则与模板中心库,企业级需求,规则版本、共享、审批、导入导出；预设可审计,V1.0,必须,版本变化、共享范围、旧版本任务复现测试,完整,internal/store/catalog.go、httpapi/catalog_handlers.go；enterprise_api_test.go（RulesAndTemplatesCatalog）,规则/模板 CRUD、版本历史、共享范围与权限已测；旧版本任务复现需结合审批/任务验证。
+ENT-010,企业能力,报表与导出,企业级需求,任务/失败/审计/许可/性能报表；导出 CSV/XLSX/PDF,V1.0,应当,字段完整性、权限、敏感数据脱敏,部分,internal/httpapi/report_handlers.go；enterprise_api_test.go（ReportsExport）,报表 CSV/JSON 导出已测；XLSX/PDF 未实现；敏感字段脱敏需复核。
+ENT-011,企业能力,备份、恢复与保留,企业级需求,PostgreSQL 备份、恢复演练、保留/清理策略,V1.0,必须,备份恢复演练；恢复后审计/任务一致性,部分,internal/store/ops.go、httpapi/ops_handlers.go；enterprise_api_test.go（BackupsRetentionCleanup）、enterprise_integration_test.go,备份生成/校验/下载、保留策略与清理已测；自动恢复/完整恢复演练未做。
+ENT-012,企业能力,任务队列/优先级/重试,企业级需求,排队、优先级、失败重试、取消、幂等,V1.0,必须,并发、重试、幂等、长任务取消测试,完整,internal/store/tasks.go、httpapi/task_handlers.go；enterprise_task_mfa_test.go（TaskQueueAndAgentDispatch）；engine/src/local_hub.cpp（本地队列）,中央任务队列/优先级/重试/取消/幂等与本地任务队列已测。
+DEP-001,部署运维,Docker/Web + PostgreSQL,用户明确要求,镜像/Compose 部署 Go 服务、SPA、PostgreSQL、Linux Agent；健康检查,V1.0,必须,compose 启动、健康检查、重启、数据持久化、Web 登录,部分,packaging/docker/、services/control-plane/Dockerfile、scripts/verify-docker-compose.ps1；artifacts/release/docker-verification/20261230-165745/summary.md（32 PASS）,隔离 Compose 冒烟 32/32（健康/重启/持久化/加固）通过；Docker tar 包仍为 14:18/76432bb，NAS 未重部署；候选需重建并复测。
+DEP-002,部署运维,MSI,用户明确要求,WiX 安装包；安装服务、Hub、右键、桌面；支持静默/企业分发,V1.0,必须,干净机安装/卸载/静默安装/升级；服务与右键清理,部分,packaging/windows/renamehub.wxs；artifacts/release/install-verification/round1-final/msi-install.log、20261230-182820/summary.md（23 PASS）,MSI 静默安装/同版本重装/升级切换在开发机通过（20261230-184712：78 PASS/1 FAIL，失败为 NSIS 卸载残留 1 文件）；MSI 卸载原始日志未归档；干净 Win11/Win10、360 退出前后对照待补。
+DEP-003,部署运维,NSIS,用户明确要求,NSIS 安装包；可选安装组件/服务/右键,V1.0,必须,安装/卸载/静默/升级；与 MSI 负载一致,部分,packaging/windows/installer.nsi；artifacts/release/install-verification/round1-final/nsis-install.log（18:30）,NSIS 安装（2b278be）与原地重装（20261230-184047：67 PASS/0 FAIL）通过；NSIS 卸载 exit 0、服务/右键/AppPath/卸载项清理通过，但安装目录残留 1 个文件（20261230-184712 FAIL）；当前安装已切换为 MSI；干净机/Win10 待测。
+DEP-004,部署运维,单文件便携 EXE,用户明确要求,自解压到稳定目录；免安装；可选注册服务/右键,V1.0,必须,首次启动/重复启动/移动/卸载服务/右键清理,部分,packaging/windows/portable.nsi；artifacts/win/RenameHub-0.1.0-portable.exe（18:15，2b278be）,包已重建；本轮未复跑首次启动/重复启动/移动/服务与右键清理 E2E，旧基线见 README/artifacts/packaged。
+DEP-005,部署运维,ZIP 便携版,用户明确要求,解压即用；完整运行目录与清理脚本,V1.0,必须,纯路径、非管理员、移动目录、服务路径失效提示,部分,artifacts/win/RenameHub-0.1.0-win-x64-portable.zip（18:19，2b278be）,包已重建；本轮未复跑解压运行/不写系统目录/清理 E2E。
+DEP-006,部署运维,Windows 服务开机自启/恢复/守护,用户明确要求,服务自动启动、SCM 恢复、内部心跳、日志/崩溃转储,V1.0,必须,开机自启、杀进程重启、限次重启、日志可定位,部分,engine/service/rh_service.cpp；packaging/windows/README.md；20261230-183105/summary.md（延迟自启/恢复 3 次 5s/10s/30s）,服务当前 Running、延迟自启与 SCM 恢复策略已核对；重启系统自启（SVC-001）、杀进程守护（SVC-002）、关闭自启（SVC-003）未执行。
+DEP-007,部署运维,用户会话 Hub/Agent 自启,用户明确要求,登录后自启、托盘、右键、用户权限执行,V1.0,必须,登录/注销/切换用户/授权受限测试,部分,engine/service/rh_service.cpp（探测 127.0.0.1:18420 并以当前用户拉起 Hub）；20261230-183105/summary.md,服务运行、Hub 由服务/用户会话拉起已核对；登录/注销/切换用户与 LocalSystem 边界（SVC-004）未测。
+DEP-008,部署运维,本机 Web 回环服务,用户明确要求,本机浏览器通过 Hub 访问；默认 127.0.0.1；认证/Origin 保护,V1.0,必须,本机可访问；其他主机默认不可；未认证/跨站拒绝,部分,engine/src/main.cpp（默认 127.0.0.1、token/Origin）；artifacts/release/lan-access-verification/20261230-075025Z/summary.md（5/5）；artifacts/smoke-local-hub/（旧）,默认回环与非回环拒绝已由 LAN 冒烟验证；未认证 401 为旧基线；跨源 Origin/当前候选 netstat 原始证据待补。
+DEP-009,部署运维,安装/卸载/升级/降级,商业需求,移除服务、右键、自启、快捷方式；保留数据需明确选择,V1.0,必须,各形态升级/降级/卸载后无孤儿服务/注册表/目录,部分,"scripts/verify-install-uninstall.ps1、verify-install-upgrade.ps1、verify-install-portable.ps1；artifacts/release/install-verification/{20261230-184047,184712,185558,195631-nsis-uninstall-residue}；portable-verification/20261230-194830",NSIS 原地重装 67 PASS/0 FAIL；NSIS→MSI 升级+MSI 同版本重装 78 PASS/1 FAIL（NSIS 卸载残留 1 文件，复测未复现、未最终定位）；MSI 卸载/回 NSIS 通过；便携/ZIP 46 PASS；真实跨版本升级/降级无旧包 SKIP；便携 /EXTRACT 退出码 2 已在源码用 SetErrorLevel 0 修复待重建。
+DEP-010,部署运维,签名更新,商业需求,更新包/清单签名；分形态更新策略；失败恢复,V1.0,应当,签名校验、回滚、离线安装、版本降级限制,部分,scripts/sign-windows-release.ps1、packaging/windows/SIGNING.md；artifacts/release/signing-verification/20261230-190519,自签名测试证书流程（签名+时间戳+signtool verify）已验证，支持后续生产证书；正式发布未签名，应用内更新签名/版本校验未实现；测试证书不属于发布签名。
+DEP-011,部署运维,零额外运行环境,用户明确要求,用户仅运行安装包；无 Go/Java/.NET/Node/Python 安装步骤,V1.0,必须,干净机依赖检查；运行库安装/静态链接验证,部分,打包产物自带 Electron/C++/Go 组件；artifacts/win/*,安装包自包含 Electron/引擎/服务/扩展；未在无 Go/Node/Python/Java/.NET 的干净机做依赖检查。
+DEP-012,部署运维,SHA256/SBOM/代码签名,商业需求,发布产物哈希、SBOM、许可证清单；最终发布签名,V1.0,必须,哈希可复算；SBOM 完整；签名验证通过,部分,"SBOM/cyclonedx.json（157 组件）、THIRD_PARTY_LICENSES.md、scripts/release-{sbom,manifest,evidence}.ps1；artifacts/release/release-manifest.json（a21a1792…，2b278be/842e0c0）",SHA256SUMS/SBOM/许可证草稿/manifest/证据包脚本已完成；未签名、无项目 LICENSE、法务未复核、素材/拼音衍生数据/容器镜像/Chromium 待复核；manifest 需从最终候选提交重建。
+DEP-013,部署运维,离线安装/更新,企业内网需求,提供离线离线包与校验清单,V1.0,应当,无外网环境安装、升级、许可证激活,部分,artifacts/win/*、artifacts/docker-synology/*、SHA256SUMS.txt、离线许可证,离线安装包与校验清单已提供；无外网环境的安装/升级/许可证激活未实测。
+DEP-014,部署运维,容器健康与进程守护,用户明确要求,restart 策略、healthcheck、容器内 supervisor,V1.0,必须,健康检查失败自动重启；API/Agent 单进程故障恢复,完整,packaging/docker/、scripts/verify-docker-compose.ps1；artifacts/release/docker-verification/20261230-165745/summary.md（32 PASS）,Compose 冒烟含健康检查、SIGTERM 自动重启、DB 重启恢复、卷持久化、非 root/只读根/能力丢弃；候选重建后需复跑。
+DEP-015,部署运维,本机 Web 局域网访问开关,商业需求,默认关闭；显式开启后认证、HTTPS 提示/防火墙提示,V1.0,应当,默认只回环；开启后可访问；关闭立即停止监听公网接口,部分,engine/include/renamehub/hub_auth.hpp、engine/src/main.cpp、apps/web App/Settings、apps/desktop/src/main.js、scripts/toggle-lan-access.ps1、packaging/windows/LAN-ACCESS.md；engine/tests/test_lan_access.ps1 134/134,默认回环不变；显式确认后非回环绑定、Cookie 会话登录、PBKDF2 凭据、Origin/CSRF、IP 锁定、审计、运行期启停已实现并测试（134 检查）；无内置 TLS（需反向代理，反代端到端未测）；LAN 为 HTTP 明文仅限可信网络；单 admin 账号。

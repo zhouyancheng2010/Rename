@@ -15,6 +15,7 @@ $cppReleaseDir = Join-Path $buildRoot "bin\Release"
 $hubExe = Join-Path $cppReleaseDir "rh-hub.exe"
 $serviceExe = Join-Path $cppReleaseDir "rh-service.exe"
 $shellExtDll = Join-Path $cppReleaseDir "RenameHubShellExt.dll"
+$shellExtIcon = Join-Path $repoRoot "engine\shell\RenameHubShellExt.ico"
 $webRoot = Join-Path $buildRoot "web"
 $desktopDir = Join-Path $repoRoot "apps\desktop"
 $electronDist = Join-Path $desktopDir "node_modules\electron\dist"
@@ -96,6 +97,9 @@ Copy-Item -LiteralPath $webRoot -Destination (Join-Path $hubDir "web") -Recurse 
 Write-Step "Copying Windows service and Explorer shell extension"
 Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $resolvedOutput "rh-service.exe") -Force
 Copy-Item -LiteralPath $shellExtDll -Destination (Join-Path $resolvedOutput "RenameHubShellExt.dll") -Force
+if (Test-Path -LiteralPath $shellExtIcon -PathType Leaf) {
+  Copy-Item -LiteralPath $shellExtIcon -Destination (Join-Path $resolvedOutput "RenameHubShellExt.ico") -Force
+}
 $scriptsDir = Join-Path $resolvedOutput "scripts"
 New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
 Copy-Item -LiteralPath $serviceHelper -Destination (Join-Path $scriptsDir "renamehub-service.ps1") -Force
@@ -131,6 +135,7 @@ $expectedFiles = @(
   "RenameHub.exe",
   "rh-service.exe",
   "RenameHubShellExt.dll",
+  "RenameHubShellExt.ico",
   "README.txt",
   "scripts\renamehub-service.ps1",
   "resources\app\package.json",

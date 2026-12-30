@@ -35,6 +35,7 @@ import { t } from "../i18n";
 import {
   describeCode,
   errorText,
+  formatClock,
   formatDate,
   getParentPath,
   shortenId,
@@ -54,21 +55,21 @@ type PriorityFilter = "all" | "high" | "normal" | "low";
 
 const FILTERS = computed<Array<{ key: FilterKey; label: string }>>(() => [
   { key: "all", label: t("jobs.filter.all") },
-  { key: "active", label: "进行中" },
-  { key: "paused", label: "已暂停" },
+  { key: "active", label: t("jobs.filter.active") },
+  { key: "paused", label: t("jobs.filter.paused") },
   { key: "success", label: t("jobs.filter.success") },
   { key: "partial", label: t("jobs.filter.partial") },
   { key: "failed", label: t("jobs.filter.failed") },
-  { key: "cancelled", label: "已取消" },
+  { key: "cancelled", label: t("jobs.filter.cancelled") },
   { key: "undone", label: t("jobs.filter.undone") },
 ]);
 
-const PRIORITY_FILTERS: Array<{ key: PriorityFilter; label: string }> = [
-  { key: "all", label: "全部优先级" },
-  { key: "high", label: "高优先（≥1）" },
-  { key: "normal", label: "普通（0）" },
-  { key: "low", label: "低优先（<0）" },
-];
+const PRIORITY_FILTERS = computed<Array<{ key: PriorityFilter; label: string }>>(() => [
+  { key: "all", label: t("jobs.priority.all") },
+  { key: "high", label: t("jobs.priority.high") },
+  { key: "normal", label: t("jobs.priority.normal") },
+  { key: "low", label: t("jobs.priority.low") },
+]);
 
 const route = useRoute();
 const router = useRouter();
@@ -104,11 +105,11 @@ function stateLabelFor(state: string): string {
     case "running":
       return t("jobs.state.running");
     case "paused":
-      return "已暂停";
+      return t("jobs.state.paused");
     case "cancelling":
-      return "取消中";
+      return t("jobs.state.cancelling");
     case "cancelled":
-      return "已取消";
+      return t("jobs.state.cancelled");
     case "succeeded":
       return t("jobs.state.succeeded");
     case "partial":
@@ -164,7 +165,7 @@ function itemStatusLabel(status: string): string {
     case "skipped":
       return t("jobs.item.skipped");
     case "cancelled":
-      return "已取消";
+      return t("jobs.item.cancelled");
     default:
       return t("jobs.item.unknown");
   }
@@ -210,23 +211,22 @@ function canRetry(job: { state: string }): boolean {
 
 function priorityLabel(priority?: number): string {
   const value = priority ?? 0;
-  if (value > 0) return `高 ${value}`;
-  if (value < 0) return `低 ${value}`;
-  return "普通";
+  if (value > 0) return t("jobs.priority.highValue", { n: value });
+  if (value < 0) return t("jobs.priority.lowValue", { n: value });
+  return t("jobs.priority.normalValue");
 }
 
 function itemNote(row: { code: string; message: string }): string {
-  // Queue-specific codes are rendered in Chinese here because utils.ts owns
-  // the shared code dictionary and is outside this workstream's scope.
-  if (row.code === "job_cancelled") return "任务取消前该项未执行";
-  if (row.code === "interrupted") return "进程中断，该项未完成";
+  // Queue-specific wording overrides the shared dictionary for job items.
+  if (row.code === "job_cancelled") return t("jobs.note.jobCancelled");
+  if (row.code === "interrupted") return t("jobs.note.interrupted");
   return describeCode(row.code, row.message);
 }
 
 function originLabel(origin?: string): string {
   if (!origin || origin === "manual") return "";
-  if (origin.startsWith("task:")) return `自动化任务 ${origin.slice(5)}`;
-  if (origin.startsWith("watch:")) return `目录监视 ${origin.slice(6)}`;
+  if (origin.startsWith("task:")) return t("jobs.origin.task", { id: origin.slice(5) });
+  if (origin.startsWith("watch:")) return t("jobs.origin.watch", { id: origin.slice(6) });
   return origin;
 }
 
@@ -263,8 +263,8 @@ const detailStats = computed(() => {
     { key: "done", label: t("jobs.detail.stat.done"), value: summary.done ?? 0 },
     { key: "unchanged", label: t("jobs.detail.stat.unchanged"), value: summary.unchanged ?? 0 },
     { key: "failed", label: t("jobs.detail.stat.failed"), value: summary.failed ?? 0 },
-    { key: "cancelled", label: "已取消", value: summary.cancelled ?? 0 },
-    { key: "pending", label: "待处理", value: summary.pending ?? 0 },
+    { key: "cancelled", label: t("jobs.detail.stat.cancelled"), value: summary.cancelled ?? 0 },
+    { key: "pending", label: t("jobs.detail.stat.pending"), value: summary.pending ?? 0 },
     { key: "undone", label: t("jobs.detail.stat.undone"), value: summary.undone ?? 0 },
     { key: "undo_failed", label: t("jobs.detail.stat.undo_failed"), value: summary.undo_failed ?? 0 },
     { key: "skipped", label: t("jobs.detail.stat.skipped"), value: summary.skipped ?? 0 },
@@ -304,16 +304,16 @@ const detailMeta = computed(() => {
   const job = detail.value;
   if (!job) return [];
   const entries: Array<{ label: string; value: string }> = [];
-  entries.push({ label: "优先级", value: priorityLabel(job.priority) });
+  entries.push({ label: t("jobs.meta.priority"), value: priorityLabel(job.priority) });
   if (job.origin && job.origin !== "manual") {
-    entries.push({ label: "来源", value: originLabel(job.origin) });
+    entries.push({ label: t("jobs.meta.origin"), value: originLabel(job.origin) });
   }
   entries.push({
-    label: "尝试次数",
+    label: t("jobs.meta.attempts"),
     value: `${job.attempt ?? 0} / ${job.max_attempts ?? 1}`,
   });
   if (job.updated_at) {
-    entries.push({ label: "更新时间", value: formatDate(job.updated_at) });
+    entries.push({ label: t("jobs.meta.updated"), value: formatDate(job.updated_at) });
   }
   return entries;
 });
@@ -394,7 +394,10 @@ async function clearAllJobs() {
     }
     if ((result.skipped_active ?? 0) > 0) {
       ElMessage.warning(
-        `已清空 ${result.deleted} 条任务记录；${result.skipped_active} 条进行中的任务已保留`,
+        t("jobs.clearedWithActive", {
+          deleted: result.deleted,
+          skipped: result.skipped_active ?? 0,
+        }),
       );
     } else {
       ElMessage.success(t("jobs.cleared", { n: result.deleted }));
@@ -516,9 +519,9 @@ async function pauseCurrent(job: JobSummary | Job) {
   try {
     const updated = await pauseJob(job.id);
     if (updated.state === "paused") {
-      await afterJobAction(updated, "任务已暂停（在当前项完成后停止）");
+      await afterJobAction(updated, t("jobs.pause.done"));
     } else {
-      await afterJobAction(updated, "已请求暂停，将在当前项完成后暂停", "info");
+      await afterJobAction(updated, t("jobs.pause.requested"), "info");
     }
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -531,7 +534,7 @@ async function resumeCurrent(job: JobSummary | Job) {
   setActionLoading(job.id, true);
   try {
     const updated = await resumeJob(job.id);
-    await afterJobAction(updated, "任务已继续执行");
+    await afterJobAction(updated, t("jobs.resume.done"));
   } catch (error) {
     ElMessage.error(errorText(error));
   } finally {
@@ -542,9 +545,13 @@ async function resumeCurrent(job: JobSummary | Job) {
 async function cancelCurrent(job: JobSummary | Job) {
   try {
     await ElMessageBox.confirm(
-      "将取消该任务：已完成的项保留，未执行的项不会再执行；之后可重试未完成项或撤销已完成项。是否继续？",
-      "取消任务",
-      { confirmButtonText: "取消任务", cancelButtonText: "继续执行", type: "warning" },
+      t("jobs.cancel.message"),
+      t("jobs.cancel.title"),
+      {
+        confirmButtonText: t("jobs.cancel.ok"),
+        cancelButtonText: t("jobs.cancel.keep"),
+        type: "warning",
+      },
     );
   } catch {
     return;
@@ -553,11 +560,15 @@ async function cancelCurrent(job: JobSummary | Job) {
   try {
     const updated = await cancelJob(job.id);
     if (updated.state === "cancelled") {
-      await afterJobAction(updated, "任务已取消，未执行项已标记为已取消");
+      await afterJobAction(updated, t("jobs.cancel.done"));
     } else if (updated.state === "cancelling") {
-      await afterJobAction(updated, "正在取消：将在当前项完成后停止", "info");
+      await afterJobAction(updated, t("jobs.cancel.requested"), "info");
     } else {
-      await afterJobAction(updated, `任务已结束（${stateLabelFor(updated.state)}）`, "warning");
+      await afterJobAction(
+        updated,
+        t("jobs.cancel.finished", { state: stateLabelFor(updated.state) }),
+        "warning",
+      );
     }
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -570,7 +581,7 @@ async function retryCurrent(job: JobSummary | Job) {
   setActionLoading(job.id, true);
   try {
     const updated = await retryJob(job.id);
-    await afterJobAction(updated, "已重新排队执行失败/取消的项");
+    await afterJobAction(updated, t("jobs.retry.done"));
   } catch (error) {
     ElMessage.error(errorText(error));
   } finally {
@@ -658,15 +669,15 @@ onBeforeUnmount(() => {
           <p class="rh-card-sub">
             {{
               loadedAt
-                ? t("jobs.refreshed", { time: loadedAt.toLocaleTimeString("zh-CN", { hour12: false }) })
+                ? t("jobs.refreshed", { time: formatClock(loadedAt) })
                 : t("jobs.refreshing")
             }}
             · {{ t("jobs.listHint") }}
             <span v-if="hasActive" class="live-hint">
-              · 进行中 {{ counts.active }} 个，自动刷新
+              · {{ t("jobs.live.active", { n: counts.active }) }}
             </span>
             <span v-else-if="counts.paused > 0" class="live-hint">
-              · 已暂停 {{ counts.paused }} 个，可继续或取消
+              · {{ t("jobs.live.paused", { n: counts.paused }) }}
             </span>
           </p>
         </div>
@@ -678,7 +689,11 @@ onBeforeUnmount(() => {
             clearable
             :prefix-icon="Search"
           />
-          <el-select v-model="priorityFilter" class="priority-select" aria-label="优先级筛选">
+          <el-select
+            v-model="priorityFilter"
+            class="priority-select"
+            :aria-label="t('jobs.aria.priorityFilter')"
+          >
             <el-option
               v-for="item in PRIORITY_FILTERS"
               :key="item.key"
@@ -778,7 +793,7 @@ onBeforeUnmount(() => {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="优先级" width="88">
+          <el-table-column :label="t('jobs.col.priority')" width="88">
             <template #default="{ row }">
               <span class="priority-text" :class="{ 'is-high': (row.priority ?? 0) > 0 }">
                 {{ priorityLabel(row.priority) }}
@@ -790,7 +805,7 @@ onBeforeUnmount(() => {
               <span class="muted">{{ formatDate(row.created_at) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="196" align="right">
+          <el-table-column :label="t('jobs.col.actions')" width="196" align="right">
             <template #default="{ row }">
               <div class="row-actions" @click.stop>
                 <el-button
@@ -799,8 +814,8 @@ onBeforeUnmount(() => {
                   circle
                   :icon="VideoPause"
                   :loading="actionLoading[row.id] === true"
-                  title="暂停任务"
-                  aria-label="暂停任务"
+                  :title="t('jobs.action.pause')"
+                  :aria-label="t('jobs.action.pause')"
                   @click="pauseCurrent(row)"
                 />
                 <el-button
@@ -810,8 +825,8 @@ onBeforeUnmount(() => {
                   type="primary"
                   :icon="VideoPlay"
                   :loading="actionLoading[row.id] === true"
-                  title="继续任务"
-                  aria-label="继续任务"
+                  :title="t('jobs.action.resume')"
+                  :aria-label="t('jobs.action.resume')"
                   @click="resumeCurrent(row)"
                 />
                 <el-button
@@ -821,8 +836,8 @@ onBeforeUnmount(() => {
                   type="danger"
                   :icon="CircleClose"
                   :loading="actionLoading[row.id] === true || isCancellingState(row.state)"
-                  title="取消任务"
-                  aria-label="取消任务"
+                  :title="t('jobs.action.cancel')"
+                  :aria-label="t('jobs.action.cancel')"
                   @click="cancelCurrent(row)"
                 />
                 <el-button
@@ -832,8 +847,8 @@ onBeforeUnmount(() => {
                   type="warning"
                   :icon="RefreshRight"
                   :loading="actionLoading[row.id] === true"
-                  title="重试失败/取消项"
-                  aria-label="重试"
+                  :title="t('jobs.action.retry')"
+                  :aria-label="t('jobs.action.retryAria')"
                   @click="retryCurrent(row)"
                 />
                 <el-button text type="primary" @click="openDetail(row)">
@@ -857,7 +872,9 @@ onBeforeUnmount(() => {
                 <el-button v-if="jobs.length === 0" type="primary" plain @click="goWorkbench">
                   {{ t("jobs.empty.action") }}
                 </el-button>
-                <el-button v-if="jobs.length === 0" plain @click="goAutomation">前往自动化</el-button>
+                <el-button v-if="jobs.length === 0" plain @click="goAutomation">
+                  {{ t("jobs.empty.actionAutomation") }}
+                </el-button>
               </div>
             </div>
           </template>
@@ -882,7 +899,13 @@ onBeforeUnmount(() => {
               {{ stateLabelFor(detail.state) }}
             </span>
             <span v-if="detail && detail.control" class="control-hint">
-              {{ detail.control === "pause" ? "等待暂停" : detail.control === "cancel" ? "等待取消" : detail.control }}
+              {{
+                detail.control === "pause"
+                  ? t("jobs.control.pause")
+                  : detail.control === "cancel"
+                    ? t("jobs.control.cancel")
+                    : detail.control
+              }}
             </span>
           </div>
           <p v-if="detail" class="drawer-sub">
@@ -920,15 +943,20 @@ onBeforeUnmount(() => {
             <span class="drawer-path-value">
               {{
                 detail.conflict_policy === "skip"
-                  ? "目标已存在时跳过"
+                  ? t("jobs.conflict.skip")
                   : detail.conflict_policy === "suffix"
-                    ? "目标已存在时自动加序号"
-                    : "目标已存在时备份后替换"
+                    ? t("jobs.conflict.suffix")
+                    : t("jobs.conflict.replace")
               }}
             </span>
           </p>
         </div>
-        <button type="button" class="icon-button" aria-label="关闭" @click="drawerOpen = false">
+        <button
+          type="button"
+          class="icon-button"
+          :aria-label="t('jobs.aria.close')"
+          @click="drawerOpen = false"
+        >
           <el-icon><CircleClose /></el-icon>
         </button>
       </div>
@@ -946,7 +974,13 @@ onBeforeUnmount(() => {
         <div v-if="isActiveState(detail.state)" class="progress-panel">
           <div class="progress-head">
             <span class="progress-label">
-              {{ detail.state === "paused" ? "任务已暂停，等待继续" : detail.state === "cancelling" ? "正在取消，等待当前项完成" : "任务执行中" }}
+              {{
+                detail.state === "paused"
+                  ? t("jobs.progress.paused")
+                  : detail.state === "cancelling"
+                    ? t("jobs.progress.cancelling")
+                    : t("jobs.progress.running")
+              }}
             </span>
             <span class="progress-value">{{ detailProgress.processed }} / {{ detailProgress.total }}</span>
           </div>
@@ -1014,7 +1048,7 @@ onBeforeUnmount(() => {
               :loading="actionLoading[detail.id] === true"
               @click="pauseCurrent(detail)"
             >
-              暂停
+              {{ t("jobs.action.pauseShort") }}
             </el-button>
             <el-button
               v-if="canResume(detail)"
@@ -1024,7 +1058,7 @@ onBeforeUnmount(() => {
               :loading="actionLoading[detail.id] === true"
               @click="resumeCurrent(detail)"
             >
-              继续
+              {{ t("jobs.action.resumeShort") }}
             </el-button>
             <el-button
               v-if="canCancel(detail)"
@@ -1034,7 +1068,7 @@ onBeforeUnmount(() => {
               :loading="actionLoading[detail.id] === true || isCancellingState(detail.state)"
               @click="cancelCurrent(detail)"
             >
-              取消任务
+              {{ t("jobs.action.cancelShort") }}
             </el-button>
           </template>
           <el-button
@@ -1045,7 +1079,7 @@ onBeforeUnmount(() => {
             :loading="actionLoading[detail.id] === true"
             @click="retryCurrent(detail)"
           >
-            重试未完成项
+            {{ t("jobs.action.retryUnfinished") }}
           </el-button>
           <el-button
             v-if="detail.can_undo"

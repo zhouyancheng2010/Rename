@@ -62,8 +62,10 @@ Section "Extract"
     File /r "${STAGE_DIR}\*.*"
   launch:
     ${If} $ExtractOnly == "1"
+      SetErrorLevel 0
       Quit
     ${EndIf}
     Exec '"$TargetDir\RenameHub.exe"'
+    SetErrorLevel 0
     Quit
 SectionEnd

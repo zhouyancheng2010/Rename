@@ -33,7 +33,8 @@ import {
   type AutomationWatch,
   type AutomationWebhook,
 } from "../automation-api";
-import { errorText } from "../utils";
+import { t } from "../i18n";
+import { errorText, formatClock, formatDateTime } from "../utils";
 
 type TabKey = "tasks" | "watches" | "webhooks" | "events";
 
@@ -179,10 +180,10 @@ const counts = computed(() => {
 });
 
 const tabs = computed(() => [
-  { key: "tasks" as TabKey, label: "定时任务", count: counts.value.tasks },
-  { key: "watches" as TabKey, label: "目录监视", count: counts.value.watches },
-  { key: "webhooks" as TabKey, label: "Webhook", count: counts.value.webhooks },
-  { key: "events" as TabKey, label: "事件记录", count: events.value.length },
+  { key: "tasks" as TabKey, label: t("auto.tab.tasks"), count: counts.value.tasks },
+  { key: "watches" as TabKey, label: t("auto.tab.watches"), count: counts.value.watches },
+  { key: "webhooks" as TabKey, label: t("auto.tab.webhooks"), count: counts.value.webhooks },
+  { key: "events" as TabKey, label: t("auto.tab.events"), count: events.value.length },
 ]);
 
 const runtimeError = computed(() => {
@@ -206,14 +207,7 @@ function cloneJson<T>(value: T): T {
 
 function formatMs(value?: number): string {
   if (!value || value <= 0) return "—";
-  return new Date(value).toLocaleString("zh-CN", { hour12: false });
-}
-
-function formatDateTime(value?: string): string {
-  if (!value) return "—";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value;
-  return parsed.toLocaleString("zh-CN", { hour12: false });
+  return formatDateTime(new Date(value));
 }
 
 function scheduleText(task: AutomationTask): string {
@@ -222,14 +216,14 @@ function scheduleText(task: AutomationTask): string {
   if (schedule.kind === "cron") {
     return `Cron ${schedule.cron || "—"}${schedule.timezone ? ` · ${schedule.timezone}` : ""}`;
   }
-  return `每 ${schedule.interval_seconds ?? 0} 秒`;
+  return t("auto.schedule.everySeconds", { n: schedule.interval_seconds ?? 0 });
 }
 
 function pathsSummary(paths?: string[]): string {
   const list = paths ?? [];
   if (list.length === 0) return "—";
   if (list.length === 1) return list[0];
-  return `${list[0]} 等 ${list.length} 项`;
+  return t("auto.schedule.moreItems", { first: list[0], count: list.length });
 }
 
 function rulesCount(task: AutomationTask): number {
@@ -240,41 +234,41 @@ function rulesCount(task: AutomationTask): number {
 function eventTypeLabel(type: string): string {
   switch (type) {
     case "task.fired":
-      return "任务触发";
+      return t("auto.event.task.fired");
     case "task.succeeded":
-      return "任务成功";
+      return t("auto.event.task.succeeded");
     case "task.failed":
-      return "任务失败";
+      return t("auto.event.task.failed");
     case "task.cancelled":
-      return "任务取消";
+      return t("auto.event.task.cancelled");
     case "task.skipped":
-      return "任务跳过";
+      return t("auto.event.task.skipped");
     case "task.missed":
-      return "任务补跑";
+      return t("auto.event.task.missed");
     case "task.error":
-      return "任务错误";
+      return t("auto.event.task.error");
     case "watch.triggered":
-      return "监视触发";
+      return t("auto.event.watch.triggered");
     case "watch.error":
-      return "监视错误";
+      return t("auto.event.watch.error");
     case "watch.skipped":
-      return "监视跳过";
+      return t("auto.event.watch.skipped");
     case "watch.paused":
-      return "监视暂停";
+      return t("auto.event.watch.paused");
     case "watch.resumed":
-      return "监视恢复";
+      return t("auto.event.watch.resumed");
     case "job.succeeded":
-      return "任务成功";
+      return t("auto.event.job.succeeded");
     case "job.failed":
-      return "任务失败";
+      return t("auto.event.job.failed");
     case "job.cancelled":
-      return "任务取消";
+      return t("auto.event.job.cancelled");
     case "runtime.started":
-      return "运行时启动";
+      return t("auto.event.runtime.started");
     case "runtime.stopped":
-      return "运行时停止";
+      return t("auto.event.runtime.stopped");
     case "config.updated":
-      return "配置更新";
+      return t("auto.event.config.updated");
     default:
       return type;
   }
@@ -300,9 +294,9 @@ function watchName(watchId?: string): string {
 
 function eventTarget(event: AutomationEvent): string {
   const parts: string[] = [];
-  if (event.task_id) parts.push(`任务 ${taskName(event.task_id)}`);
-  if (event.watch_id) parts.push(`监视 ${watchName(event.watch_id)}`);
-  if (event.job_id) parts.push(`任务号 ${event.job_id.slice(0, 8)}`);
+  if (event.task_id) parts.push(t("auto.target.task", { name: taskName(event.task_id) }));
+  if (event.watch_id) parts.push(t("auto.target.watch", { name: watchName(event.watch_id) }));
+  if (event.job_id) parts.push(t("auto.target.job", { id: event.job_id.slice(0, 8) }));
   return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
@@ -340,7 +334,7 @@ async function handleStart() {
   busy.value = true;
   try {
     status.value = await startAutomation();
-    ElMessage.success("自动化运行时已启动");
+    ElMessage.success(t("auto.runtime.started"));
     await refresh(true);
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -353,7 +347,7 @@ async function handleStop() {
   busy.value = true;
   try {
     status.value = await stopAutomation();
-    ElMessage.success("自动化运行时已停止");
+    ElMessage.success(t("auto.runtime.stopped"));
     await refresh(true);
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -381,7 +375,12 @@ async function toggleTaskEnabled(task: AutomationTask, enabled: boolean) {
   const target = next.tasks.find((item) => item.id === task.id);
   if (!target) return;
   target.enabled = enabled;
-  await persistConfig(next, enabled ? `已启用任务「${task.name || task.id}」` : `已停用任务「${task.name || task.id}」`);
+  await persistConfig(
+    next,
+    enabled
+      ? t("auto.task.enabled", { name: task.name || task.id })
+      : t("auto.task.disabled", { name: task.name || task.id }),
+  );
 }
 
 async function toggleWatchEnabled(watch: AutomationWatch, enabled: boolean) {
@@ -389,7 +388,12 @@ async function toggleWatchEnabled(watch: AutomationWatch, enabled: boolean) {
   const target = next.watches.find((item) => item.id === watch.id);
   if (!target) return;
   target.enabled = enabled;
-  await persistConfig(next, enabled ? `已启用监视「${watch.name || watch.id}」` : `已停用监视「${watch.name || watch.id}」`);
+  await persistConfig(
+    next,
+    enabled
+      ? t("auto.watch.enabled", { name: watch.name || watch.id })
+      : t("auto.watch.disabled", { name: watch.name || watch.id }),
+  );
 }
 
 async function toggleWebhookEnabled(hook: AutomationWebhook, enabled: boolean) {
@@ -397,7 +401,12 @@ async function toggleWebhookEnabled(hook: AutomationWebhook, enabled: boolean) {
   const target = next.webhooks.find((item) => item.id === hook.id);
   if (!target) return;
   target.enabled = enabled;
-  await persistConfig(next, enabled ? `已启用 Webhook「${hook.id}」` : `已停用 Webhook「${hook.id}」`);
+  await persistConfig(
+    next,
+    enabled
+      ? t("auto.webhook.enabled", { id: hook.id })
+      : t("auto.webhook.disabled", { id: hook.id }),
+  );
 }
 
 async function runTask(task: AutomationTask) {
@@ -408,17 +417,27 @@ async function runTask(task: AutomationTask) {
     const label = task.name || task.id;
     if (result.completed) {
       if (result.state === "succeeded") {
-        ElMessage.success(`任务「${label}」执行成功：成功 ${result.done} 项`);
+        ElMessage.success(t("auto.task.run.success", { name: label, done: result.done }));
       } else if (result.state === "cancelled") {
-        ElMessage.warning(`任务「${label}」已取消：成功 ${result.done} 项，取消 ${result.cancelled} 项`);
+        ElMessage.warning(
+          t("auto.task.run.cancelled", {
+            name: label,
+            done: result.done,
+            cancelled: result.cancelled,
+          }),
+        );
       } else {
         ElMessage.warning(
-          `任务「${label}」部分完成：成功 ${result.done} 项，失败 ${result.failed} 项`,
+          t("auto.task.run.partial", {
+            name: label,
+            done: result.done,
+            failed: result.failed,
+          }),
         );
       }
     } else {
       ElMessage.info(
-        `任务「${label}」已触发，正在后台执行（任务号 ${result.job_id.slice(0, 8)}）`,
+        t("auto.task.run.triggered", { name: label, job: result.job_id.slice(0, 8) }),
       );
     }
     await refresh(true);
@@ -439,7 +458,11 @@ async function toggleWatchPause(watch: AutomationWatch) {
       ? await resumeAutomationWatch(watch.id)
       : await pauseAutomationWatch(watch.id);
     status.value = nextStatus;
-    ElMessage.success(watch.paused ? `已恢复监视「${watch.name || watch.id}」` : `已暂停监视「${watch.name || watch.id}」`);
+    ElMessage.success(
+      watch.paused
+        ? t("auto.watch.resumed", { name: watch.name || watch.id })
+        : t("auto.watch.paused", { name: watch.name || watch.id }),
+    );
     await refresh(true);
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -453,9 +476,13 @@ async function toggleWatchPause(watch: AutomationWatch) {
 async function deleteTask(task: AutomationTask) {
   try {
     await ElMessageBox.confirm(
-      `将删除定时任务「${task.name || task.id}」。已执行的历史任务记录不会被删除。是否继续？`,
-      "删除定时任务",
-      { confirmButtonText: "删除", cancelButtonText: "取消", type: "warning" },
+      t("auto.task.delete.message", { name: task.name || task.id }),
+      t("auto.task.delete.title"),
+      {
+        confirmButtonText: t("auto.confirm.delete"),
+        cancelButtonText: t("auto.confirm.cancel"),
+        type: "warning",
+      },
     );
   } catch {
     return;
@@ -464,40 +491,48 @@ async function deleteTask(task: AutomationTask) {
   next.tasks = next.tasks.filter((item) => item.id !== task.id);
   const usedBy = next.watches.filter((watch) => watch.task_id === task.id);
   if (usedBy.length > 0) {
-    ElMessage.warning(`仍有 ${usedBy.length} 个监视引用该任务，请先调整监视配置`);
+    ElMessage.warning(t("auto.task.delete.usedBy", { n: usedBy.length }));
     return;
   }
-  await persistConfig(next, `已删除定时任务「${task.name || task.id}」`);
+  await persistConfig(next, t("auto.task.deleted", { name: task.name || task.id }));
 }
 
 async function deleteWatch(watch: AutomationWatch) {
   try {
     await ElMessageBox.confirm(
-      `将删除目录监视「${watch.name || watch.id}」（${watch.path}）。是否继续？`,
-      "删除目录监视",
-      { confirmButtonText: "删除", cancelButtonText: "取消", type: "warning" },
+      t("auto.watch.delete.message", { name: watch.name || watch.id, path: watch.path }),
+      t("auto.watch.delete.title"),
+      {
+        confirmButtonText: t("auto.confirm.delete"),
+        cancelButtonText: t("auto.confirm.cancel"),
+        type: "warning",
+      },
     );
   } catch {
     return;
   }
   const next = cloneJson(config.value);
   next.watches = next.watches.filter((item) => item.id !== watch.id);
-  await persistConfig(next, `已删除目录监视「${watch.name || watch.id}」`);
+  await persistConfig(next, t("auto.watch.deleted", { name: watch.name || watch.id }));
 }
 
 async function deleteWebhook(hook: AutomationWebhook) {
   try {
-    await ElMessageBox.confirm(`将删除 Webhook「${hook.id}」（${hook.url}）。是否继续？`, "删除 Webhook", {
-      confirmButtonText: "删除",
-      cancelButtonText: "取消",
-      type: "warning",
-    });
+    await ElMessageBox.confirm(
+      t("auto.webhook.delete.message", { id: hook.id, url: hook.url }),
+      t("auto.webhook.delete.title"),
+      {
+        confirmButtonText: t("auto.confirm.delete"),
+        cancelButtonText: t("auto.confirm.cancel"),
+        type: "warning",
+      },
+    );
   } catch {
     return;
   }
   const next = cloneJson(config.value);
   next.webhooks = next.webhooks.filter((item) => item.id !== hook.id);
-  await persistConfig(next, `已删除 Webhook「${hook.id}」`);
+  await persistConfig(next, t("auto.webhook.deleted", { id: hook.id }));
 }
 
 // ---------------------------------------------------------------------------
@@ -554,11 +589,11 @@ function openEditTask(task: AutomationTask) {
 async function saveTask() {
   const id = taskForm.id.trim();
   if (!id) {
-    ElMessage.warning("请填写任务 ID");
+    ElMessage.warning(t("auto.task.idRequired"));
     return;
   }
   if (!/^[A-Za-z0-9_.-]+$/.test(id)) {
-    ElMessage.warning("任务 ID 只能包含字母、数字、下划线、点和短横线");
+    ElMessage.warning(t("auto.task.idInvalid"));
     return;
   }
   const paths = taskForm.pathsText
@@ -566,32 +601,32 @@ async function saveTask() {
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   if (paths.length === 0) {
-    ElMessage.warning("请至少填写一个绝对路径（每行一个）");
+    ElMessage.warning(t("auto.task.pathsRequired"));
     return;
   }
   let rules: unknown;
   try {
     rules = JSON.parse(taskForm.rulesText || "[]");
   } catch {
-    ElMessage.error("规则 JSON 无法解析，请检查格式");
+    ElMessage.error(t("auto.rules.invalidJson"));
     return;
   }
   if (!Array.isArray(rules)) {
-    ElMessage.error("规则必须是 JSON 数组");
+    ElMessage.error(t("auto.rules.mustBeArray"));
     return;
   }
   if (taskForm.scheduleKind === "interval" && taskForm.intervalSeconds <= 0) {
-    ElMessage.warning("间隔秒数必须大于 0");
+    ElMessage.warning(t("auto.task.intervalInvalid"));
     return;
   }
   if (taskForm.scheduleKind === "cron" && !taskForm.cron.trim()) {
-    ElMessage.warning("请填写 Cron 表达式");
+    ElMessage.warning(t("auto.task.cronRequired"));
     return;
   }
   const next = cloneJson(config.value);
   const existing = next.tasks.find((item) => item.id === id);
   if (taskDialogMode.value === "create" && existing) {
-    ElMessage.warning(`任务 ID「${id}」已存在`);
+    ElMessage.warning(t("auto.task.idExists", { id }));
     return;
   }
   const schedule: AutomationTask["schedule"] =
@@ -623,7 +658,12 @@ async function saveTask() {
     next.tasks = [...next.tasks, updated];
   }
   taskSaving.value = true;
-  const saved = await persistConfig(next, taskDialogMode.value === "create" ? `已创建任务「${updated.name}」` : `已保存任务「${updated.name}」`);
+  const saved = await persistConfig(
+    next,
+    taskDialogMode.value === "create"
+      ? t("auto.task.created", { name: updated.name || id })
+      : t("auto.task.saved", { name: updated.name || id }),
+  );
   taskSaving.value = false;
   if (saved) {
     taskDialogOpen.value = false;
@@ -676,24 +716,24 @@ function openEditWatch(watch: AutomationWatch) {
 async function saveWatch() {
   const id = watchForm.id.trim();
   if (!id) {
-    ElMessage.warning("请填写监视 ID");
+    ElMessage.warning(t("auto.watch.idRequired"));
     return;
   }
   if (!/^[A-Za-z0-9_.-]+$/.test(id)) {
-    ElMessage.warning("监视 ID 只能包含字母、数字、下划线、点和短横线");
+    ElMessage.warning(t("auto.watch.idInvalid"));
     return;
   }
   const path = watchForm.path.trim();
   if (!path) {
-    ElMessage.warning("请填写要监视的目录（绝对路径）");
+    ElMessage.warning(t("auto.watch.pathRequired"));
     return;
   }
   if (!/^[A-Za-z]:[\\/]/.test(path) && !path.startsWith("\\\\")) {
-    ElMessage.warning("监视目录必须是绝对路径");
+    ElMessage.warning(t("auto.watch.pathNotAbsolute"));
     return;
   }
   if (watchForm.eventKinds.length === 0) {
-    ElMessage.warning("请至少选择一种触发事件");
+    ElMessage.warning(t("auto.watch.eventsRequired"));
     return;
   }
   let rules: unknown[] = [];
@@ -705,14 +745,14 @@ async function saveWatch() {
       }
       rules = parsed as unknown[];
     } catch {
-      ElMessage.error("规则 JSON 必须是数组；或选择一个已有定时任务复用其规则");
+      ElMessage.error(t("auto.watch.rulesInvalid"));
       return;
     }
   }
   const next = cloneJson(config.value);
   const existing = next.watches.find((item) => item.id === id);
   if (watchDialogMode.value === "create" && existing) {
-    ElMessage.warning(`监视 ID「${id}」已存在`);
+    ElMessage.warning(t("auto.watch.idExists", { id }));
     return;
   }
   const updated: AutomationWatch = {
@@ -739,7 +779,12 @@ async function saveWatch() {
     next.watches = [...next.watches, updated];
   }
   watchSaving.value = true;
-  const saved = await persistConfig(next, watchDialogMode.value === "create" ? `已创建监视「${updated.name}」` : `已保存监视「${updated.name}」`);
+  const saved = await persistConfig(
+    next,
+    watchDialogMode.value === "create"
+      ? t("auto.watch.created", { name: updated.name || id })
+      : t("auto.watch.saved", { name: updated.name || id }),
+  );
   watchSaving.value = false;
   if (saved) {
     watchDialogOpen.value = false;
@@ -785,16 +830,16 @@ function openEditWebhook(hook: AutomationWebhook) {
 async function saveWebhook() {
   const id = webhookForm.id.trim();
   if (!id) {
-    ElMessage.warning("请填写 Webhook ID");
+    ElMessage.warning(t("auto.webhook.idRequired"));
     return;
   }
   if (!/^[A-Za-z0-9_.-]+$/.test(id)) {
-    ElMessage.warning("Webhook ID 只能包含字母、数字、下划线、点和短横线");
+    ElMessage.warning(t("auto.webhook.idInvalid"));
     return;
   }
   const url = webhookForm.url.trim();
   if (!/^https?:\/\/.+/i.test(url)) {
-    ElMessage.warning("Webhook 地址必须以 http:// 或 https:// 开头");
+    ElMessage.warning(t("auto.webhook.urlInvalid"));
     return;
   }
   const events = webhookForm.eventsText
@@ -804,7 +849,7 @@ async function saveWebhook() {
   const next = cloneJson(config.value);
   const existing = next.webhooks.find((item) => item.id === id);
   if (webhookDialogMode.value === "create" && existing) {
-    ElMessage.warning(`Webhook ID「${id}」已存在`);
+    ElMessage.warning(t("auto.webhook.idExists", { id }));
     return;
   }
   const updated: AutomationWebhook = {
@@ -828,7 +873,12 @@ async function saveWebhook() {
     next.webhooks = [...next.webhooks, updated];
   }
   webhookSaving.value = true;
-  const saved = await persistConfig(next, webhookDialogMode.value === "create" ? `已创建 Webhook「${updated.id}」` : `已保存 Webhook「${updated.id}」`);
+  const saved = await persistConfig(
+    next,
+    webhookDialogMode.value === "create"
+      ? t("auto.webhook.created", { id: updated.id })
+      : t("auto.webhook.saved", { id: updated.id }),
+  );
   webhookSaving.value = false;
   if (saved) {
     webhookDialogOpen.value = false;
@@ -838,18 +888,22 @@ async function saveWebhook() {
 async function clearEvents() {
   if (events.value.length === 0) return;
   try {
-    await ElMessageBox.confirm("将清空全部自动化事件记录（不影响任务与监视配置）。是否继续？", "清空事件记录", {
-      confirmButtonText: "清空记录",
-      cancelButtonText: "取消",
-      type: "warning",
-    });
+    await ElMessageBox.confirm(
+      t("auto.events.clear.message"),
+      t("auto.events.clear.title"),
+      {
+        confirmButtonText: t("auto.events.clear.ok"),
+        cancelButtonText: t("auto.confirm.cancel"),
+        type: "warning",
+      },
+    );
   } catch {
     return;
   }
   try {
     await clearAutomationEvents();
     events.value = [];
-    ElMessage.success("已清空事件记录");
+    ElMessage.success(t("auto.events.cleared"));
     await refresh(true);
   } catch (error) {
     ElMessage.error(errorText(error));
@@ -880,52 +934,81 @@ onBeforeUnmount(() => {
     <div class="stat-grid">
       <div class="stat-card" :class="running ? 'is-green' : 'is-red'">
         <div class="stat-top">
-          <span class="stat-label">运行状态</span>
+          <span class="stat-label">{{ t("auto.stat.runtime") }}</span>
           <span class="stat-icon"><el-icon><Connection /></el-icon></span>
         </div>
-        <div class="stat-value stat-text">{{ running ? "运行中" : "已停止" }}</div>
+        <div class="stat-value stat-text">
+          {{ running ? t("auto.stat.running") : t("auto.stat.stopped") }}
+        </div>
         <div class="stat-foot">
-          {{ running ? `每 ${tickInterval} ms 检查一次 · 已检查 ${status?.tick_count ?? 0} 次` : "后台调度线程未运行" }}
+          {{
+            running
+              ? t("auto.stat.tick", { ms: tickInterval, count: status?.tick_count ?? 0 })
+              : t("auto.stat.stoppedFoot")
+          }}
         </div>
       </div>
       <div class="stat-card is-blue">
         <div class="stat-top">
-          <span class="stat-label">定时任务</span>
+          <span class="stat-label">{{ t("auto.stat.tasks") }}</span>
           <span class="stat-icon"><el-icon><Timer /></el-icon></span>
         </div>
-        <div class="stat-value">{{ counts.tasks }}<small>个</small></div>
-        <div class="stat-foot">已启用 {{ counts.tasksEnabled }} 个 · 累计触发 {{ stats.tasks_fired ?? 0 }} 次</div>
+        <div class="stat-value">{{ counts.tasks }}<small>{{ t("auto.unit") }}</small></div>
+        <div class="stat-foot">
+          {{
+            t("auto.stat.tasksFoot", {
+              enabled: counts.tasksEnabled,
+              fired: stats.tasks_fired ?? 0,
+            })
+          }}
+        </div>
       </div>
       <div class="stat-card is-amber">
         <div class="stat-top">
-          <span class="stat-label">目录监视</span>
+          <span class="stat-label">{{ t("auto.stat.watches") }}</span>
           <span class="stat-icon"><el-icon><Monitor /></el-icon></span>
         </div>
-        <div class="stat-value">{{ counts.watches }}<small>个</small></div>
-        <div class="stat-foot">已暂停 {{ counts.watchesPaused }} 个 · 累计触发 {{ stats.watches_triggered ?? 0 }} 次</div>
+        <div class="stat-value">{{ counts.watches }}<small>{{ t("auto.unit") }}</small></div>
+        <div class="stat-foot">
+          {{
+            t("auto.stat.watchesFoot", {
+              paused: counts.watchesPaused,
+              triggered: stats.watches_triggered ?? 0,
+            })
+          }}
+        </div>
       </div>
       <div class="stat-card is-green">
         <div class="stat-top">
-          <span class="stat-label">Webhook</span>
+          <span class="stat-label">{{ t("auto.stat.webhooks") }}</span>
           <span class="stat-icon"><el-icon><Bell /></el-icon></span>
         </div>
-        <div class="stat-value">{{ counts.webhooks }}<small>个</small></div>
-        <div class="stat-foot">成功 {{ stats.webhook_sent ?? 0 }} 次 · 失败 {{ stats.webhook_failed ?? 0 }} 次</div>
+        <div class="stat-value">{{ counts.webhooks }}<small>{{ t("auto.unit") }}</small></div>
+        <div class="stat-foot">
+          {{
+            t("auto.stat.webhooksFoot", {
+              sent: stats.webhook_sent ?? 0,
+              failed: stats.webhook_failed ?? 0,
+            })
+          }}
+        </div>
       </div>
     </div>
 
     <section class="rh-card automation-card">
       <div class="rh-card-head">
         <div>
-          <div class="rh-eyebrow">自动化运行时</div>
-          <h3 class="rh-card-title">定时任务、目录监视与 Webhook</h3>
+          <div class="rh-eyebrow">{{ t("auto.eyebrow") }}</div>
+          <h3 class="rh-card-title">{{ t("auto.title") }}</h3>
           <p class="rh-card-sub">
-            {{ lastLoaded ? `最近刷新 ${lastLoaded.toLocaleTimeString("zh-CN", { hour12: false })}` : "正在读取自动化配置与状态" }}
-            · 配置保存在数据目录 automation.json，运行状态持久化到 automation-state.json
+            {{ lastLoaded ? t("auto.refreshed", { time: formatClock(lastLoaded) }) : t("auto.loading") }}
+            · {{ t("auto.storageHint") }}
           </p>
         </div>
         <div class="automation-tools">
-          <el-button :icon="Refresh" :loading="refreshing" @click="refresh()">刷新</el-button>
+          <el-button :icon="Refresh" :loading="refreshing" @click="refresh()">
+            {{ t("auto.refresh") }}
+          </el-button>
           <el-button
             v-if="!running"
             type="primary"
@@ -933,10 +1016,10 @@ onBeforeUnmount(() => {
             :loading="busy"
             @click="handleStart"
           >
-            启动
+            {{ t("auto.start") }}
           </el-button>
           <el-button v-else type="danger" plain :icon="VideoPause" :loading="busy" @click="handleStop">
-            停止
+            {{ t("auto.stop") }}
           </el-button>
         </div>
       </div>
@@ -967,7 +1050,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <span class="filter-result">
-          {{ running ? "后台线程运行中，自动刷新每 2 秒" : "运行时已停止，可先启动再等待触发" }}
+          {{ running ? t("auto.hint.running") : t("auto.hint.stopped") }}
         </span>
       </div>
 
@@ -975,9 +1058,11 @@ onBeforeUnmount(() => {
       <template v-if="activeTab === 'tasks'">
         <div class="tab-toolbar">
           <div class="tab-hint">
-            按间隔或 Cron 周期执行已保存的规则；目录路径会按递归开关展开为文件列表，失败项按 max_attempts 自动重试。
+            {{ t("auto.tasks.hint") }}
           </div>
-          <el-button type="primary" :icon="Plus" @click="openCreateTask">新建定时任务</el-button>
+          <el-button type="primary" :icon="Plus" @click="openCreateTask">
+            {{ t("auto.tasks.new") }}
+          </el-button>
         </div>
         <div class="table-shell">
           <el-table
@@ -987,42 +1072,55 @@ onBeforeUnmount(() => {
             class="rh-table automation-table"
             max-height="430"
           >
-            <el-table-column label="任务" min-width="210">
+            <el-table-column :label="t('auto.col.task')" min-width="210">
               <template #default="{ row }">
                 <div class="name-cell">
                   <strong>{{ row.name || row.id }}</strong>
-                  <span class="mono sub-line">{{ row.id }} · 规则 {{ rulesCount(row) }} 条</span>
+                  <span class="mono sub-line">
+                    {{ row.id }} · {{ t("auto.task.rulesCount", { n: rulesCount(row) }) }}
+                  </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="输入路径" min-width="220">
+            <el-table-column :label="t('auto.col.inputPaths')" min-width="220">
               <template #default="{ row }">
                 <span class="path-text" :title="(row.paths || []).join('\n')">{{ pathsSummary(row.paths) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="调度" min-width="150">
+            <el-table-column :label="t('auto.col.schedule')" min-width="150">
               <template #default="{ row }">
                 <div class="name-cell">
                   <span>{{ scheduleText(row) }}</span>
-                  <span class="sub-line">错过策略：{{ row.missed_policy === "misfire_once" ? "补跑一次" : "跳过" }}</span>
+                  <span class="sub-line">
+                    {{
+                      t("auto.missedPolicy.label", {
+                        policy:
+                          row.missed_policy === "misfire_once"
+                            ? t("auto.missedPolicy.misfireOnce")
+                            : t("auto.missedPolicy.skip"),
+                      })
+                    }}
+                  </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="下次执行" width="160">
+            <el-table-column :label="t('auto.col.nextRun')" width="160">
               <template #default="{ row }">
                 <span class="muted">{{ formatMs(row.next_run_ms) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="上次执行" width="160">
+            <el-table-column :label="t('auto.col.lastRun')" width="160">
               <template #default="{ row }">
                 <div class="name-cell">
                   <span class="muted">{{ formatMs(row.last_fired_ms) }}</span>
                   <span v-if="row.last_error" class="error-line" :title="row.last_error">{{ row.last_error }}</span>
-                  <span v-else class="sub-line">累计 {{ row.fire_count ?? 0 }} 次</span>
+                  <span v-else class="sub-line">
+                    {{ t("auto.count.total", { n: row.fire_count ?? 0 }) }}
+                  </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="启用" width="76" align="center">
+            <el-table-column :label="t('auto.col.enabled')" width="76" align="center">
               <template #default="{ row }">
                 <el-switch
                   :model-value="row.enabled !== false"
@@ -1030,7 +1128,7 @@ onBeforeUnmount(() => {
                 />
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="220" align="right">
+            <el-table-column :label="t('auto.col.actions')" width="220" align="right">
               <template #default="{ row }">
                 <el-button
                   text
@@ -1039,18 +1137,24 @@ onBeforeUnmount(() => {
                   :loading="runLoading[row.id] === true"
                   @click="runTask(row)"
                 >
-                  立即运行
+                  {{ t("auto.action.runNow") }}
                 </el-button>
-                <el-button text :icon="Edit" @click="openEditTask(row)">编辑</el-button>
-                <el-button text type="danger" :icon="Delete" @click="deleteTask(row)">删除</el-button>
+                <el-button text :icon="Edit" @click="openEditTask(row)">
+                  {{ t("auto.action.edit") }}
+                </el-button>
+                <el-button text type="danger" :icon="Delete" @click="deleteTask(row)">
+                  {{ t("auto.action.delete") }}
+                </el-button>
               </template>
             </el-table-column>
             <template #empty>
               <div class="empty-state automation-empty">
                 <span class="empty-art"><el-icon><Timer /></el-icon></span>
-                <strong>还没有定时任务</strong>
-                <p>新建一个定时任务，按 Cron 或固定间隔自动执行已保存的改名规则；执行结果会记录在任务记录中。</p>
-                <el-button type="primary" plain :icon="Plus" @click="openCreateTask">新建定时任务</el-button>
+                <strong>{{ t("auto.tasks.empty.title") }}</strong>
+                <p>{{ t("auto.tasks.empty.body") }}</p>
+                <el-button type="primary" plain :icon="Plus" @click="openCreateTask">
+                  {{ t("auto.tasks.new") }}
+                </el-button>
               </div>
             </template>
           </el-table>
@@ -1061,9 +1165,11 @@ onBeforeUnmount(() => {
       <template v-else-if="activeTab === 'watches'">
         <div class="tab-toolbar">
           <div class="tab-hint">
-            目录变化经防抖后触发关联任务；自身改名结果会进入忽略窗口以避免循环触发，暂停期间的变化不会补跑。
+            {{ t("auto.watches.hint") }}
           </div>
-          <el-button type="primary" :icon="Plus" @click="openCreateWatch">新建目录监视</el-button>
+          <el-button type="primary" :icon="Plus" @click="openCreateWatch">
+            {{ t("auto.watches.new") }}
+          </el-button>
         </div>
         <div class="table-shell">
           <el-table
@@ -1073,7 +1179,7 @@ onBeforeUnmount(() => {
             class="rh-table automation-table"
             max-height="430"
           >
-            <el-table-column label="监视" min-width="190">
+            <el-table-column :label="t('auto.col.watch')" min-width="190">
               <template #default="{ row }">
                 <div class="name-cell">
                   <strong>{{ row.name || row.id }}</strong>
@@ -1081,44 +1187,63 @@ onBeforeUnmount(() => {
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="目录" min-width="220">
+            <el-table-column :label="t('auto.col.dir')" min-width="220">
               <template #default="{ row }">
                 <div class="name-cell">
                   <span class="path-text" :title="row.path">{{ row.path }}</span>
                   <span class="sub-line">
-                    {{ row.recursive ? "递归子目录" : "仅当前目录" }} · 防抖 {{ row.debounce_ms ?? 0 }} ms
+                    {{ row.recursive ? t("auto.watch.recursive") : t("auto.watch.currentOnly") }}
+                    · {{ t("auto.watch.debounce", { ms: row.debounce_ms ?? 0 }) }}
                   </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="触发任务" min-width="150">
+            <el-table-column :label="t('auto.col.triggerTask')" min-width="150">
               <template #default="{ row }">
                 <div class="name-cell">
-                  <span>{{ row.task_id ? taskName(row.task_id) : "内联规则" }}</span>
+                  <span>{{ row.task_id ? taskName(row.task_id) : t("auto.watch.inlineRules") }}</span>
                   <span class="sub-line">
-                    {{ (row.event_kinds || ["added", "modified"]).map((kind: string) => kind === "added" ? "新增" : kind === "modified" ? "修改" : "删除").join("/") }}
-                    · {{ row.paths_mode === "task" ? "任务全部路径" : "事件路径" }}
+                    {{
+                      (row.event_kinds || ["added", "modified"])
+                        .map((kind: string) =>
+                          kind === "added"
+                            ? t("auto.kind.added")
+                            : kind === "modified"
+                              ? t("auto.kind.modified")
+                              : t("auto.kind.removed"),
+                        )
+                        .join("/")
+                    }}
+                    · {{ row.paths_mode === "task" ? t("auto.watch.taskAllPaths") : t("auto.watch.eventPaths") }}
                   </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="状态" width="110">
+            <el-table-column :label="t('auto.col.status')" width="110">
               <template #default="{ row }">
-                <span v-if="row.paused" class="status-tag is-warning">已暂停</span>
-                <span v-else-if="row.enabled === false" class="status-tag is-info">已停用</span>
-                <span v-else class="status-tag is-accent">监视中</span>
+                <span v-if="row.paused" class="status-tag is-warning">
+                  {{ t("auto.watch.status.paused") }}
+                </span>
+                <span v-else-if="row.enabled === false" class="status-tag is-info">
+                  {{ t("auto.watch.status.disabled") }}
+                </span>
+                <span v-else class="status-tag is-accent">
+                  {{ t("auto.watch.status.watching") }}
+                </span>
               </template>
             </el-table-column>
-            <el-table-column label="最近触发" width="170">
+            <el-table-column :label="t('auto.col.lastTrigger')" width="170">
               <template #default="{ row }">
                 <div class="name-cell">
                   <span class="muted">{{ formatMs(row.last_trigger_ms) }}</span>
                   <span v-if="row.last_error" class="error-line" :title="row.last_error">{{ row.last_error }}</span>
-                  <span v-else class="sub-line">累计 {{ row.trigger_count ?? 0 }} 次</span>
+                  <span v-else class="sub-line">
+                    {{ t("auto.count.total", { n: row.trigger_count ?? 0 }) }}
+                  </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="启用" width="76" align="center">
+            <el-table-column :label="t('auto.col.enabled')" width="76" align="center">
               <template #default="{ row }">
                 <el-switch
                   :model-value="row.enabled !== false"
@@ -1126,7 +1251,7 @@ onBeforeUnmount(() => {
                 />
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="210" align="right">
+            <el-table-column :label="t('auto.col.actions')" width="210" align="right">
               <template #default="{ row }">
                 <el-button
                   text
@@ -1135,18 +1260,24 @@ onBeforeUnmount(() => {
                   :loading="watchLoading[row.id] === true"
                   @click="toggleWatchPause(row)"
                 >
-                  {{ row.paused ? "恢复" : "暂停" }}
+                  {{ row.paused ? t("auto.action.resume") : t("auto.action.pause") }}
                 </el-button>
-                <el-button text :icon="Edit" @click="openEditWatch(row)">编辑</el-button>
-                <el-button text type="danger" :icon="Delete" @click="deleteWatch(row)">删除</el-button>
+                <el-button text :icon="Edit" @click="openEditWatch(row)">
+                  {{ t("auto.action.edit") }}
+                </el-button>
+                <el-button text type="danger" :icon="Delete" @click="deleteWatch(row)">
+                  {{ t("auto.action.delete") }}
+                </el-button>
               </template>
             </el-table-column>
             <template #empty>
               <div class="empty-state automation-empty">
                 <span class="empty-art"><el-icon><Monitor /></el-icon></span>
-                <strong>还没有目录监视</strong>
-                <p>监视一个目录，在文件新增或修改并稳定后自动触发关联任务，实现入库即改名。</p>
-                <el-button type="primary" plain :icon="Plus" @click="openCreateWatch">新建目录监视</el-button>
+                <strong>{{ t("auto.watches.empty.title") }}</strong>
+                <p>{{ t("auto.watches.empty.body") }}</p>
+                <el-button type="primary" plain :icon="Plus" @click="openCreateWatch">
+                  {{ t("auto.watches.new") }}
+                </el-button>
               </div>
             </template>
           </el-table>
@@ -1157,9 +1288,11 @@ onBeforeUnmount(() => {
       <template v-else-if="activeTab === 'webhooks'">
         <div class="tab-toolbar">
           <div class="tab-hint">
-            任务与监视事件通过 HTTP POST 通知到外部系统；可配置事件过滤、HMAC-SHA256 签名（X-RH-Signature）与失败重试。
+            {{ t("auto.webhooks.hint") }}
           </div>
-          <el-button type="primary" :icon="Plus" @click="openCreateWebhook">新建 Webhook</el-button>
+          <el-button type="primary" :icon="Plus" @click="openCreateWebhook">
+            {{ t("auto.webhooks.new") }}
+          </el-button>
         </div>
         <div class="table-shell">
           <el-table
@@ -1169,7 +1302,7 @@ onBeforeUnmount(() => {
             class="rh-table automation-table"
             max-height="430"
           >
-            <el-table-column label="Webhook" min-width="180">
+            <el-table-column :label="t('auto.stat.webhooks')" min-width="180">
               <template #default="{ row }">
                 <div class="name-cell">
                   <strong>{{ row.id }}</strong>
@@ -1177,31 +1310,44 @@ onBeforeUnmount(() => {
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="订阅事件" min-width="180">
+            <el-table-column :label="t('auto.col.subscribe')" min-width="180">
               <template #default="{ row }">
                 <span class="path-text">{{ (row.events || ["*"]).join(", ") }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="签名/重试" min-width="140">
+            <el-table-column :label="t('auto.col.signRetry')" min-width="140">
               <template #default="{ row }">
                 <div class="name-cell">
-                  <span>{{ row.has_secret ? "已配置 HMAC 签名" : "未配置签名" }}</span>
+                  <span>{{ row.has_secret ? t("auto.webhook.hasSecret") : t("auto.webhook.noSecret") }}</span>
                   <span class="sub-line">
-                    超时 {{ row.timeout_ms ?? 3000 }} ms · 重试 {{ row.max_retries ?? 0 }} 次
+                    {{
+                      t("auto.webhook.timeoutRetry", {
+                        timeout: row.timeout_ms ?? 3000,
+                        retries: row.max_retries ?? 0,
+                      })
+                    }}
                   </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="投递" width="130">
+            <el-table-column :label="t('auto.col.delivery')" width="130">
               <template #default="{ row }">
                 <div class="name-cell">
-                  <span>成功 {{ row.sent ?? 0 }} · 失败 {{ row.failed ?? 0 }}</span>
+                  <span>
+                    {{ t("auto.webhook.delivery", { sent: row.sent ?? 0, failed: row.failed ?? 0 }) }}
+                  </span>
                   <span v-if="row.last_error" class="error-line" :title="row.last_error">{{ row.last_error }}</span>
-                  <span v-else class="sub-line">{{ row.last_status ? `最近 HTTP ${row.last_status}` : "尚未投递" }}</span>
+                  <span v-else class="sub-line">
+                    {{
+                      row.last_status
+                        ? t("auto.webhook.lastStatus", { status: row.last_status })
+                        : t("auto.webhook.neverDelivered")
+                    }}
+                  </span>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="启用" width="76" align="center">
+            <el-table-column :label="t('auto.col.enabled')" width="76" align="center">
               <template #default="{ row }">
                 <el-switch
                   :model-value="row.enabled !== false"
@@ -1209,18 +1355,24 @@ onBeforeUnmount(() => {
                 />
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="140" align="right">
+            <el-table-column :label="t('auto.col.actions')" width="140" align="right">
               <template #default="{ row }">
-                <el-button text :icon="Edit" @click="openEditWebhook(row)">编辑</el-button>
-                <el-button text type="danger" :icon="Delete" @click="deleteWebhook(row)">删除</el-button>
+                <el-button text :icon="Edit" @click="openEditWebhook(row)">
+                  {{ t("auto.action.edit") }}
+                </el-button>
+                <el-button text type="danger" :icon="Delete" @click="deleteWebhook(row)">
+                  {{ t("auto.action.delete") }}
+                </el-button>
               </template>
             </el-table-column>
             <template #empty>
               <div class="empty-state automation-empty">
                 <span class="empty-art"><el-icon><Bell /></el-icon></span>
-                <strong>还没有 Webhook</strong>
-                <p>添加 Webhook 后，任务触发、成功、失败以及目录监视触发等事件会实时推送到你的系统。</p>
-                <el-button type="primary" plain :icon="Plus" @click="openCreateWebhook">新建 Webhook</el-button>
+                <strong>{{ t("auto.webhooks.empty.title") }}</strong>
+                <p>{{ t("auto.webhooks.empty.body") }}</p>
+                <el-button type="primary" plain :icon="Plus" @click="openCreateWebhook">
+                  {{ t("auto.webhooks.new") }}
+                </el-button>
               </div>
             </template>
           </el-table>
@@ -1231,11 +1383,15 @@ onBeforeUnmount(() => {
       <template v-else>
         <div class="tab-toolbar">
           <div class="tab-hint">
-            最近 {{ events.length }} 条自动化事件（通知记录），包括调度触发、监视触发、任务结果与错误；保留条数由 notifications.max_entries 控制。
+            {{ t("auto.events.hint", { n: events.length }) }}
           </div>
           <div class="toolbar-actions">
-            <el-button :icon="Refresh" :loading="refreshing" @click="refresh()">刷新</el-button>
-            <el-button :icon="Delete" :disabled="events.length === 0" @click="clearEvents">清空事件</el-button>
+            <el-button :icon="Refresh" :loading="refreshing" @click="refresh()">
+              {{ t("auto.refresh") }}
+            </el-button>
+            <el-button :icon="Delete" :disabled="events.length === 0" @click="clearEvents">
+              {{ t("auto.events.clear") }}
+            </el-button>
           </div>
         </div>
         <div class="table-shell">
@@ -1246,46 +1402,54 @@ onBeforeUnmount(() => {
             class="rh-table automation-table events-table"
             max-height="430"
           >
-            <el-table-column label="时间" width="170">
+            <el-table-column :label="t('auto.col.time')" width="170">
               <template #default="{ row }">
                 <span class="muted">{{ formatDateTime(row.time) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="级别" width="90">
+            <el-table-column :label="t('auto.col.level')" width="90">
               <template #default="{ row }">
                 <span class="status-tag" :class="`is-${eventLevelType(row.level)}`">
-                  {{ row.level === "error" ? "错误" : row.level === "warning" ? "警告" : "信息" }}
+                  {{
+                    row.level === "error"
+                      ? t("auto.level.error")
+                      : row.level === "warning"
+                        ? t("auto.level.warning")
+                        : t("auto.level.info")
+                  }}
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="事件" width="120">
+            <el-table-column :label="t('auto.col.event')" width="120">
               <template #default="{ row }">
                 <span class="event-type">{{ eventTypeLabel(row.type) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="内容" min-width="260">
+            <el-table-column :label="t('auto.col.content')" min-width="260">
               <template #default="{ row }">
                 <span class="event-message" :title="row.message">{{ row.message }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="关联" min-width="190">
+            <el-table-column :label="t('auto.col.related')" min-width="190">
               <template #default="{ row }">
                 <span class="path-text">{{ eventTarget(row) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="100" align="right">
+            <el-table-column :label="t('auto.col.actions')" width="100" align="right">
               <template #default="{ row }">
-                <el-button v-if="row.job_id" text type="primary" @click="goJobs">任务记录</el-button>
+                <el-button v-if="row.job_id" text type="primary" @click="goJobs">
+                  {{ t("auto.link.jobs") }}
+                </el-button>
                 <span v-else class="faint">—</span>
               </template>
             </el-table-column>
             <template #empty>
               <div class="empty-state automation-empty">
                 <span class="empty-art"><el-icon><Clock /></el-icon></span>
-                <strong>还没有自动化事件</strong>
-                <p>启动运行时或立即运行一次任务后，触发、成功、失败与错误事件会出现在这里。</p>
+                <strong>{{ t("auto.events.empty.title") }}</strong>
+                <p>{{ t("auto.events.empty.body") }}</p>
                 <el-button type="primary" plain :icon="VideoPlay" :disabled="running" @click="handleStart">
-                  启动运行时
+                  {{ t("auto.events.start") }}
                 </el-button>
               </div>
             </template>
@@ -1297,7 +1461,7 @@ onBeforeUnmount(() => {
     <!-- 定时任务对话框 -->
     <el-dialog
       v-model="taskDialogOpen"
-      :title="taskDialogMode === 'create' ? '新建定时任务' : '编辑定时任务'"
+      :title="taskDialogMode === 'create' ? t('auto.taskDialog.create') : t('auto.taskDialog.edit')"
       width="720px"
       class="automation-dialog"
       append-to-body
@@ -1306,17 +1470,21 @@ onBeforeUnmount(() => {
       <div class="dialog-form">
         <div class="form-grid two">
           <label class="form-field">
-            <span class="form-label">任务 ID</span>
-            <el-input v-model="taskForm.id" :disabled="taskDialogMode === 'edit'" placeholder="例如 daily-inbox" />
-            <span class="form-hint">字母、数字、下划线、点、短横线；用于任务记录来源与事件关联。</span>
+            <span class="form-label">{{ t("auto.field.taskId") }}</span>
+            <el-input
+              v-model="taskForm.id"
+              :disabled="taskDialogMode === 'edit'"
+              :placeholder="t('auto.placeholder.taskId')"
+            />
+            <span class="form-hint">{{ t("auto.hint.taskId") }}</span>
           </label>
           <label class="form-field">
-            <span class="form-label">名称</span>
-            <el-input v-model="taskForm.name" placeholder="例如 每日入库去前缀" />
+            <span class="form-label">{{ t("auto.field.name") }}</span>
+            <el-input v-model="taskForm.name" :placeholder="t('auto.placeholder.taskName')" />
           </label>
         </div>
         <label class="form-field">
-          <span class="form-label">输入路径（每行一个绝对路径；目录按递归开关展开为文件）</span>
+          <span class="form-label">{{ t("auto.field.paths") }}</span>
           <el-input
             v-model="taskForm.pathsText"
             type="textarea"
@@ -1325,7 +1493,7 @@ onBeforeUnmount(() => {
           />
         </label>
         <label class="form-field">
-          <span class="form-label">规则 JSON（与工作台“应用规则”结构一致）</span>
+          <span class="form-label">{{ t("auto.field.rulesJson") }}</span>
           <el-input
             v-model="taskForm.rulesText"
             type="textarea"
@@ -1333,81 +1501,83 @@ onBeforeUnmount(() => {
             class="mono-input"
             placeholder='[{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}]'
           />
-          <span class="form-hint">支持工作台的全部 19 类规则；执行前会重新校验文件身份，冲突默认失败。</span>
+          <span class="form-hint">{{ t("auto.hint.rulesJson") }}</span>
         </label>
         <div class="form-grid three">
           <label class="form-field">
-            <span class="form-label">调度方式</span>
+            <span class="form-label">{{ t("auto.field.scheduleKind") }}</span>
             <el-select v-model="taskForm.scheduleKind" class="full-width">
-              <el-option label="固定间隔" value="interval" />
-              <el-option label="Cron 表达式" value="cron" />
+              <el-option :label="t('auto.option.interval')" value="interval" />
+              <el-option :label="t('auto.option.cron')" value="cron" />
             </el-select>
           </label>
           <label v-if="taskForm.scheduleKind === 'interval'" class="form-field">
-            <span class="form-label">间隔（秒）</span>
+            <span class="form-label">{{ t("auto.field.interval") }}</span>
             <el-input-number v-model="taskForm.intervalSeconds" :min="1" :max="31536000" controls-position="right" class="full-width" />
           </label>
           <label v-else class="form-field">
-            <span class="form-label">Cron（分 时 日 月 周）</span>
+            <span class="form-label">{{ t("auto.field.cron") }}</span>
             <el-input v-model="taskForm.cron" placeholder="0 2 * * *" />
           </label>
           <label class="form-field">
-            <span class="form-label">时区</span>
+            <span class="form-label">{{ t("auto.field.timezone") }}</span>
             <el-input v-model="taskForm.timezone" placeholder="local / UTC / UTC+8" />
           </label>
         </div>
         <div class="form-grid three">
           <label class="form-field">
-            <span class="form-label">错过策略</span>
+            <span class="form-label">{{ t("auto.field.missedPolicy") }}</span>
             <el-select v-model="taskForm.missedPolicy" class="full-width">
-              <el-option label="跳过（不补跑）" value="skip" />
-              <el-option label="补跑一次" value="misfire_once" />
+              <el-option :label="t('auto.option.skip')" value="skip" />
+              <el-option :label="t('auto.option.misfireOnce')" value="misfire_once" />
             </el-select>
           </label>
           <label class="form-field">
-            <span class="form-label">宽限秒数</span>
+            <span class="form-label">{{ t("auto.field.grace") }}</span>
             <el-input-number v-model="taskForm.graceSeconds" :min="0" :max="86400" controls-position="right" class="full-width" />
           </label>
           <label class="form-field">
-            <span class="form-label">输入类型</span>
+            <span class="form-label">{{ t("auto.field.kind") }}</span>
             <el-select v-model="taskForm.kind" class="full-width">
-              <el-option label="仅文件" value="file" />
-              <el-option label="仅文件夹" value="directory" />
-              <el-option label="文件+文件夹" value="mixed" />
+              <el-option :label="t('auto.option.fileOnly')" value="file" />
+              <el-option :label="t('auto.option.dirOnly')" value="directory" />
+              <el-option :label="t('auto.option.mixed')" value="mixed" />
             </el-select>
           </label>
         </div>
         <div class="form-grid three">
           <label class="form-field">
-            <span class="form-label">队列优先级（高优先先执行）</span>
+            <span class="form-label">{{ t("auto.field.priority") }}</span>
             <el-input-number v-model="taskForm.priority" :min="-100000" :max="100000" controls-position="right" class="full-width" />
           </label>
           <label class="form-field">
-            <span class="form-label">失败自动重试次数（1-10）</span>
+            <span class="form-label">{{ t("auto.field.maxAttempts") }}</span>
             <el-input-number v-model="taskForm.maxAttempts" :min="1" :max="10" controls-position="right" class="full-width" />
           </label>
           <div class="form-field form-switches">
             <label class="switch-line">
               <el-switch v-model="taskForm.enabled" />
-              <span>启用该任务</span>
+              <span>{{ t("auto.field.enableTask") }}</span>
             </label>
             <label class="switch-line">
               <el-switch v-model="taskForm.recursive" />
-              <span>目录递归展开</span>
+              <span>{{ t("auto.field.recursiveExpand") }}</span>
             </label>
           </div>
         </div>
       </div>
       <template #footer>
-        <el-button @click="taskDialogOpen = false">取消</el-button>
-        <el-button type="primary" :loading="taskSaving" @click="saveTask">保存任务</el-button>
+        <el-button @click="taskDialogOpen = false">{{ t("auto.action.cancel") }}</el-button>
+        <el-button type="primary" :loading="taskSaving" @click="saveTask">
+          {{ t("auto.action.saveTask") }}
+        </el-button>
       </template>
     </el-dialog>
 
     <!-- 目录监视对话框 -->
     <el-dialog
       v-model="watchDialogOpen"
-      :title="watchDialogMode === 'create' ? '新建目录监视' : '编辑目录监视'"
+      :title="watchDialogMode === 'create' ? t('auto.watchDialog.create') : t('auto.watchDialog.edit')"
       width="720px"
       class="automation-dialog"
       append-to-body
@@ -1416,55 +1586,73 @@ onBeforeUnmount(() => {
       <div class="dialog-form">
         <div class="form-grid two">
           <label class="form-field">
-            <span class="form-label">监视 ID</span>
-            <el-input v-model="watchForm.id" :disabled="watchDialogMode === 'edit'" placeholder="例如 inbox-watch" />
+            <span class="form-label">{{ t("auto.field.watchId") }}</span>
+            <el-input
+              v-model="watchForm.id"
+              :disabled="watchDialogMode === 'edit'"
+              :placeholder="t('auto.placeholder.watchId')"
+            />
           </label>
           <label class="form-field">
-            <span class="form-label">名称</span>
-            <el-input v-model="watchForm.name" placeholder="例如 入库目录" />
+            <span class="form-label">{{ t("auto.field.name") }}</span>
+            <el-input v-model="watchForm.name" :placeholder="t('auto.placeholder.watchName')" />
           </label>
         </div>
         <label class="form-field">
-          <span class="form-label">监视目录（绝对路径）</span>
+          <span class="form-label">{{ t("auto.field.watchPath") }}</span>
           <el-input v-model="watchForm.path" placeholder="D:\data\inbox" />
         </label>
         <div class="form-grid three">
           <label class="form-field">
-            <span class="form-label">触发任务</span>
-            <el-select v-model="watchForm.taskId" class="full-width" clearable placeholder="不选则使用下方内联规则">
-              <el-option label="内联规则（不关联任务）" value="" />
-              <el-option v-for="task in tasks" :key="task.id" :label="`${task.name || task.id}（${task.id}）`" :value="task.id" />
+            <span class="form-label">{{ t("auto.field.triggerTask") }}</span>
+            <el-select
+              v-model="watchForm.taskId"
+              class="full-width"
+              clearable
+              :placeholder="t('auto.placeholder.triggerTask')"
+            >
+              <el-option :label="t('auto.option.inlineRules')" value="" />
+              <el-option
+                v-for="task in tasks"
+                :key="task.id"
+                :label="t('auto.option.taskLabel', { name: task.name || task.id, id: task.id })"
+                :value="task.id"
+              />
             </el-select>
           </label>
           <label class="form-field">
-            <span class="form-label">防抖（毫秒）</span>
+            <span class="form-label">{{ t("auto.field.debounce") }}</span>
             <el-input-number v-model="watchForm.debounceMs" :min="0" :max="600000" controls-position="right" class="full-width" />
           </label>
           <label class="form-field">
-            <span class="form-label">自身写入忽略窗口（毫秒）</span>
+            <span class="form-label">{{ t("auto.field.selfWriteGrace") }}</span>
             <el-input-number v-model="watchForm.selfWriteGraceMs" :min="0" :max="600000" controls-position="right" class="full-width" />
           </label>
         </div>
         <div class="form-grid two">
           <div class="form-field">
-            <span class="form-label">触发事件</span>
+            <span class="form-label">{{ t("auto.field.eventKinds") }}</span>
             <div class="check-row">
-              <el-checkbox v-model="watchForm.eventKinds" value="added">新增</el-checkbox>
-              <el-checkbox v-model="watchForm.eventKinds" value="modified">修改</el-checkbox>
+              <el-checkbox v-model="watchForm.eventKinds" value="added">
+                {{ t("auto.kind.added") }}
+              </el-checkbox>
+              <el-checkbox v-model="watchForm.eventKinds" value="modified">
+                {{ t("auto.kind.modified") }}
+              </el-checkbox>
             </div>
-            <span class="form-hint">删除事件不会触发改名（没有可处理的文件）。</span>
+            <span class="form-hint">{{ t("auto.hint.eventKinds") }}</span>
           </div>
           <div class="form-field">
-            <span class="form-label">路径来源</span>
+            <span class="form-label">{{ t("auto.field.pathsMode") }}</span>
             <el-select v-model="watchForm.pathsMode" class="full-width">
-              <el-option label="仅本次变化的文件（推荐）" value="events" />
-              <el-option label="关联任务的全部输入路径" value="task" />
+              <el-option :label="t('auto.option.pathsEvents')" value="events" />
+              <el-option :label="t('auto.option.pathsTask')" value="task" />
             </el-select>
-            <span class="form-hint">选择“全部输入路径”时，任一变化都会重跑任务的全部路径。</span>
+            <span class="form-hint">{{ t("auto.hint.pathsMode") }}</span>
           </div>
         </div>
         <label v-if="!watchForm.taskId" class="form-field">
-          <span class="form-label">内联规则 JSON（未关联任务时生效）</span>
+          <span class="form-label">{{ t("auto.field.inlineRules") }}</span>
           <el-input
             v-model="watchForm.rulesText"
             type="textarea"
@@ -1476,24 +1664,28 @@ onBeforeUnmount(() => {
         <div class="form-field form-switches">
           <label class="switch-line">
             <el-switch v-model="watchForm.enabled" />
-            <span>启用该监视</span>
+            <span>{{ t("auto.field.enableWatch") }}</span>
           </label>
           <label class="switch-line">
             <el-switch v-model="watchForm.recursive" />
-            <span>递归监视子目录</span>
+            <span>{{ t("auto.field.recursiveWatch") }}</span>
           </label>
         </div>
       </div>
       <template #footer>
-        <el-button @click="watchDialogOpen = false">取消</el-button>
-        <el-button type="primary" :loading="watchSaving" @click="saveWatch">保存监视</el-button>
+        <el-button @click="watchDialogOpen = false">{{ t("auto.action.cancel") }}</el-button>
+        <el-button type="primary" :loading="watchSaving" @click="saveWatch">
+          {{ t("auto.action.saveWatch") }}
+        </el-button>
       </template>
     </el-dialog>
 
     <!-- Webhook 对话框 -->
     <el-dialog
       v-model="webhookDialogOpen"
-      :title="webhookDialogMode === 'create' ? '新建 Webhook' : '编辑 Webhook'"
+      :title="
+        webhookDialogMode === 'create' ? t('auto.webhookDialog.create') : t('auto.webhookDialog.edit')
+      "
       width="680px"
       class="automation-dialog"
       append-to-body
@@ -1502,49 +1694,60 @@ onBeforeUnmount(() => {
       <div class="dialog-form">
         <div class="form-grid two">
           <label class="form-field">
-            <span class="form-label">Webhook ID</span>
-            <el-input v-model="webhookForm.id" :disabled="webhookDialogMode === 'edit'" placeholder="例如 notify-oa" />
+            <span class="form-label">{{ t("auto.field.webhookId") }}</span>
+            <el-input
+              v-model="webhookForm.id"
+              :disabled="webhookDialogMode === 'edit'"
+              :placeholder="t('auto.placeholder.webhookId')"
+            />
           </label>
           <label class="form-field">
-            <span class="form-label">订阅事件（逗号分隔，* 表示全部）</span>
+            <span class="form-label">{{ t("auto.field.subscribe") }}</span>
             <el-input v-model="webhookForm.eventsText" placeholder="task.fired, task.failed, watch.triggered" />
-            <span class="form-hint">支持 task.* / watch.* 前缀通配，例如 task.fired、task.succeeded、task.failed、watch.triggered。</span>
+            <span class="form-hint">{{ t("auto.hint.subscribe") }}</span>
           </label>
         </div>
         <label class="form-field">
-          <span class="form-label">目标地址（http:// 或 https://）</span>
+          <span class="form-label">{{ t("auto.field.webhookUrl") }}</span>
           <el-input v-model="webhookForm.url" placeholder="http://127.0.0.1:9000/hooks/renamehub" />
-          <span class="form-hint">HTTPS 由系统 WinHTTP 校验证书；内网自签证书可能被拒绝。</span>
+          <span class="form-hint">{{ t("auto.hint.webhookUrl") }}</span>
         </label>
         <label class="form-field">
-          <span class="form-label">签名密钥（可选）</span>
-          <el-input v-model="webhookForm.secret" type="password" show-password placeholder="留空则不发送 X-RH-Signature" />
-          <span class="form-hint">签名算法：HMAC-SHA256(secret, X-RH-Timestamp + "." + 请求体)，头部 X-RH-Signature: sha256=&lt;hex&gt;。</span>
+          <span class="form-label">{{ t("auto.field.secret") }}</span>
+          <el-input
+            v-model="webhookForm.secret"
+            type="password"
+            show-password
+            :placeholder="t('auto.placeholder.secret')"
+          />
+          <span class="form-hint">{{ t("auto.hint.secret") }}</span>
         </label>
         <div class="form-grid three">
           <label class="form-field">
-            <span class="form-label">超时（毫秒）</span>
+            <span class="form-label">{{ t("auto.field.timeout") }}</span>
             <el-input-number v-model="webhookForm.timeoutMs" :min="100" :max="30000" controls-position="right" class="full-width" />
           </label>
           <label class="form-field">
-            <span class="form-label">失败重试次数（0-5）</span>
+            <span class="form-label">{{ t("auto.field.maxRetries") }}</span>
             <el-input-number v-model="webhookForm.maxRetries" :min="0" :max="5" controls-position="right" class="full-width" />
           </label>
           <label class="form-field">
-            <span class="form-label">重试间隔（毫秒）</span>
+            <span class="form-label">{{ t("auto.field.retryDelay") }}</span>
             <el-input-number v-model="webhookForm.retryDelayMs" :min="0" :max="10000" controls-position="right" class="full-width" />
           </label>
         </div>
         <div class="form-field form-switches">
           <label class="switch-line">
             <el-switch v-model="webhookForm.enabled" />
-            <span>启用该 Webhook</span>
+            <span>{{ t("auto.field.enableWebhook") }}</span>
           </label>
         </div>
       </div>
       <template #footer>
-        <el-button @click="webhookDialogOpen = false">取消</el-button>
-        <el-button type="primary" :loading="webhookSaving" @click="saveWebhook">保存 Webhook</el-button>
+        <el-button @click="webhookDialogOpen = false">{{ t("auto.action.cancel") }}</el-button>
+        <el-button type="primary" :loading="webhookSaving" @click="saveWebhook">
+          {{ t("auto.action.saveWebhook") }}
+        </el-button>
       </template>
     </el-dialog>
   </div>

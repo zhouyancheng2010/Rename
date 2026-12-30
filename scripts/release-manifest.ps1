@@ -902,18 +902,21 @@ if (Test-Path -LiteralPath $installDir -PathType Container) {
     $instList.Add([ordered]@{ file = (Get-RelativePath -Base $installDir -Full $f.FullName); sha256 = $m.sha256; size = $m.size; modified_at = $m.modified_at })
     if (-not $latestInstallMtime -or $f.LastWriteTime -gt $latestInstallMtime) { $latestInstallMtime = $f.LastWriteTime }
     $name = $f.Name
-    if (($name -like "msi-install*.log" -or $name -like "nsis-install*.log" -or $name -like "nsis-uninstall*.log" -or $name -like "msi-uninstall*.log")) {
+    if (($name -like "msi-install*.log" -or $name -like "install-msi*.log" -or $name -like "reinstall-msi*.log" -or $name -like "restore-msi*.log" -or $name -like "initial-uninstall-msi*.log" -or $name -like "nsis-install*.log" -or $name -like "nsis-uninstall*.log" -or $name -like "msi-uninstall*.log")) {
       if (-not $latestInstallActionMtime -or $f.LastWriteTime -gt $latestInstallActionMtime) { $latestInstallActionMtime = $f.LastWriteTime }
     }
     $txt = Read-TextAuto -Path $f.FullName
     if (-not $txt) { continue }
     $rel = Get-RelativePath -Base $installDir -Full $f.FullName
     $isLegacy = -not ($rel -match '^(final-|20261230-)')
-    if ($name -like "msi-install*.log") {
+    if ($name -like "msi-install*.log" -or $name -like "install-msi*.log" -or $name -like "reinstall-msi*.log" -or $name -like "restore-msi*.log") {
       $codes = @([regex]::Matches($txt, 'MainEngineThread is returning (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
-      if ($codes.Count -eq 0) { $codes = @([regex]::Matches($txt, 'MainEngineThread is returning (\d+)') | ForEach-Object { [int]$_.Groups[1].Value }) }
       $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
-      $obs.Add([ordered]@{ kind = "msi-install"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = "Observed from MSI verbose log (MainEngineThread return code)." })
+      $obsKind = "msi-install"
+      $obsNote = "Observed from MSI verbose log (MainEngineThread return code)."
+      if ($name -like "reinstall-msi*.log") { $obsKind = "msi-reinstall"; $obsNote = "MSI same-version maintenance install (REINSTALL=ALL REINSTALLMODE=vomus)." }
+      elseif ($name -like "restore-msi*.log") { $obsKind = "msi-restore"; $obsNote = "MSI reinstall of the current package after a downgrade attempt." }
+      $obs.Add([ordered]@{ kind = $obsKind; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = $obsNote })
     } elseif ($name -like "nsis-install*.log") {
       $codes = @([regex]::Matches($txt, 'install_exit=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
       $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
@@ -924,8 +927,11 @@ if (Test-Path -LiteralPath $installDir -PathType Container) {
       $codes = @([regex]::Matches($txt, 'uninstall_exit=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
       $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
       $obs.Add([ordered]@{ kind = "nsis-uninstall"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = "Uninstall transcript; see log for registry/service/process checks." })
-    } elseif ($name -like "msi-uninstall*.log") {
+    } elseif ($name -like "msi-uninstall*.log" -or $name -like "initial-uninstall-msi*.log") {
       $installInfo.msi_uninstall_log_found = $true
+      $codes = @([regex]::Matches($txt, 'MainEngineThread is returning (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+      $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
+      $obs.Add([ordered]@{ kind = "msi-uninstall"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = "Observed from MSI verbose uninstall log (MainEngineThread return code)." })
     }
   }
   $installInfo.files = @($instList.ToArray())
@@ -969,11 +975,263 @@ if (Test-Path -LiteralPath $installDir -PathType Container) {
 }
 $tests.install_verification = $installInfo
 
+# --- Round-2 verification evidence (upgrade/downgrade, portable, docker, shell, LAN, signing) ---
+
+function Get-LatestEvidenceRun {
+  param([string]$RootRel)
+  $dir = Join-Path $repoRoot $RootRel
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+  return (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1)
+}
+
+function Get-EvidenceRunSummary {
+  param([object]$RunDir)
+  $info = [ordered]@{ exists = $false; overall = $null; mode = $null; checks = $null; summary_file = $null; result_file = $null }
+  if (-not $RunDir) { return $info }
+  $sf = Join-Path $RunDir.FullName 'summary.md'
+  if (Test-Path -LiteralPath $sf -PathType Leaf) {
+    $info.exists = $true
+    $info.summary_file = (Get-RelativePath -Base $repoRoot -Full $sf)
+    $st = Read-TextAuto -Path $sf
+    if ($st) {
+      if ($st -match '\|\s*Overall\s*\|\s*\*\*(.+?)\*\*') { $info.overall = $Matches[1].Trim() }
+      if ($st -match '\|\s*Mode\s*\|\s*(.+?)\s*\|') { $info.mode = $Matches[1].Trim() }
+      if ($st -match '## Checks \((\d+) PASS / (\d+) FAIL / (\d+) WARN / (\d+) SKIP / (\d+) INFO\)') { $info.checks = [ordered]@{ pass = [int]$Matches[1]; fail = [int]$Matches[2]; warn = [int]$Matches[3]; skip = [int]$Matches[4]; info = [int]$Matches[5] } }
+    }
+  }
+  $rf = Join-Path $RunDir.FullName 'result.json'
+  if (Test-Path -LiteralPath $rf -PathType Leaf) { $info.result_file = (Get-RelativePath -Base $repoRoot -Full $rf) }
+  return $info
+}
+
+# Upgrade / downgrade runs (from install-verification)
+$upgradeRuns = New-Object System.Collections.Generic.List[object]
+foreach ($ur in @($installInfo.runs | Where-Object { $_.mode -eq 'UpgradeDowngrade' })) {
+  $runDir = Join-Path $repoRoot ($ur.path.Replace('/', '\'))
+  $st = Read-TextAuto -Path (Join-Path $runDir 'summary.md')
+  $targetKind = ''
+  $targetPkg = ''
+  $downgradeStatus = ''
+  $targetSha = ''
+  if ($st) {
+    if ($st -match 'Target package: (.+?) \(kind=(Msi|Nsis), version=([^,]+), sha256=([0-9a-fA-F]+)') {
+      $targetPkg = $Matches[1]
+      $targetKind = $Matches[2]
+      $targetSha = $Matches[4]
+    } elseif ($st -match 'Target package:.*\(kind=(Msi|Nsis),') {
+      $targetKind = $Matches[1]
+    }
+    if ($st -match '\| DOWNGRADE \|[^|]*\|[^|]*\| (SKIP|PASS|FAIL|WARN) \|') { $downgradeStatus = $Matches[1] }
+  }
+  $upgradeRuns.Add([ordered]@{
+    run_id = $ur.run_id
+    path = $ur.path
+    overall = $ur.overall
+    checks = $ur.checks
+    target_package = $targetPkg
+    target_kind = $targetKind
+    target_sha256 = $targetSha
+    downgrade_status = $downgradeStatus
+    downgrade_exercised = ($downgradeStatus -in @('PASS', 'FAIL', 'WARN'))
+  })
+}
+$tests.upgrade_downgrade = [ordered]@{
+  runs = @($upgradeRuns.ToArray())
+  same_version_reinstall_exercised = (@($upgradeRuns | Where-Object { $_.overall -eq 'PASS' }).Count -gt 0)
+  downgrade_exercised = (@($upgradeRuns | Where-Object { $_.downgrade_exercised }).Count -gt 0)
+  downgrade_status = $(if (@($upgradeRuns | Where-Object { $_.downgrade_exercised }).Count -gt 0) { 'see runs' } else { 'SKIP' })
+  note = "Same-version reinstall/repair was executed on the current installation (MSI REINSTALL=ALL REINSTALLMODE=vomus and NSIS /S overwrite). Downgrade was NOT exercised: only 0.1.0 exists under artifacts/win (no older package) and no package was fabricated; the downgrade step is recorded as SKIP, not PASS. A true cross-version upgrade also requires a higher-version package."
+}
+
+# Portable / ZIP verification
+$portableRun = Get-LatestEvidenceRun -RootRel 'artifacts/release/portable-verification'
+$portableSummary = Get-EvidenceRunSummary -RunDir $portableRun
+$portableInfo = [ordered]@{
+  path = 'artifacts/release/portable-verification'
+  exists = [bool]($portableRun)
+  run_id = $(if ($portableRun) { $portableRun.Name } else { $null })
+  overall = $portableSummary.overall
+  checks = $portableSummary.checks
+  summary_file = $portableSummary.summary_file
+  result_file = $portableSummary.result_file
+  launch_port = $null
+  single = $null
+  zip = $null
+  cleanup = $null
+  note = 'Single-file portable /EXTRACT and ZIP portable are launched on an isolated Local Hub port with an isolated Electron profile; the installed app/service/context menu/18420/18081 must stay unchanged. Extraction and profiles are cleaned up after the run.'
+}
+if ($portableRun) {
+  $prf = Join-Path $portableRun.FullName 'result.json'
+  if (Test-Path -LiteralPath $prf -PathType Leaf) {
+    try {
+      $pr = Get-Content -LiteralPath $prf -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($pr.Data) {
+        if ($pr.Data.Single) {
+          $s = $pr.Data.Single
+          if ($s.launch -and $s.launch.Result -and $s.launch.Result.port) { $portableInfo.launch_port = $s.launch.Result.port }
+          $portableInfo.single = [ordered]@{
+            package = [string]$s.package
+            extract_exit = $s.extract_exit
+            extract_duration_s = $s.extract_duration_s
+            extract_dir = [string]$s.extract_dir
+            launch_exit = $(if ($s.launch) { $s.launch.ExitCode } else { $null })
+            page_loaded = $(if ($s.launch -and $s.launch.Result) { [bool]$s.launch.Result.page_loaded } else { $null })
+            app_pid = $(if ($s.launch -and $s.launch.Result) { $s.launch.Result.app_pid } else { $null })
+          }
+        }
+        if ($pr.Data.Zip) {
+          $z = $pr.Data.Zip
+          $portableInfo.zip = [ordered]@{
+            package = [string]$z.package
+            extract_dir = [string]$z.extract_dir
+            extract_duration_s = $z.extract_duration_s
+            launch_exit = $(if ($z.launch) { $z.launch.ExitCode } else { $null })
+            page_loaded = $(if ($z.launch -and $z.launch.Result) { [bool]$z.launch.Result.page_loaded } else { $null })
+            app_pid = $(if ($z.launch -and $z.launch.Result) { $z.launch.Result.app_pid } else { $null })
+          }
+        }
+        if ($pr.Data.Cleanup) {
+          $portableInfo.cleanup = [ordered]@{
+            single_removed = [bool]$pr.Data.Cleanup.single_removed
+            zip_removed = [bool]$pr.Data.Cleanup.zip_removed
+            profiles_removed = [bool]$pr.Data.Cleanup.profiles_removed
+          }
+        }
+      }
+    } catch { }
+  }
+}
+$tests.portable_verification = $portableInfo
+
+# Docker Compose verification
+$dockerRun = Get-LatestEvidenceRun -RootRel 'artifacts/release/docker-verification'
+$dockerSummary = Get-EvidenceRunSummary -RunDir $dockerRun
+$dockerVerifyInfo = [ordered]@{
+  path = 'artifacts/release/docker-verification'
+  exists = [bool]($dockerRun)
+  run_id = $(if ($dockerRun) { $dockerRun.Name } else { $null })
+  overall = $dockerSummary.overall
+  checks = $dockerSummary.checks
+  summary_file = $dockerSummary.summary_file
+  result_file = $dockerSummary.result_file
+  image_tag = $null
+  image_id = $null
+  project_name = $null
+  api_port = $null
+  note = 'Isolated Docker Compose smoke test: throwaway project name (renamehub-dep014-*), loopback port (default 18083), dedicated volumes, down -v afterwards; the real 18081 control plane and renamehub-m0-db-1 are untouched. The verified image tag may differ from the 0.1.0 image in the Docker bundle; rebuild the bundle from the final commit before candidate freeze.'
+}
+if ($dockerRun) {
+  $dst = Read-TextAuto -Path (Join-Path $dockerRun.FullName 'summary.md')
+  if ($dst) {
+    if ($dst -match '\|\s*ImageTag\s*\|\s*(.+?)\s*\|') { $dockerVerifyInfo.image_tag = $Matches[1].Trim() }
+    if ($dst -match '\|\s*ImageId\s*\|\s*(.+?)\s*\|') { $dockerVerifyInfo.image_id = $Matches[1].Trim() }
+    if ($dst -match '\|\s*ProjectName\s*\|\s*(.+?)\s*\|') { $dockerVerifyInfo.project_name = $Matches[1].Trim() }
+    if ($dst -match '\|\s*ApiPort\s*\|\s*(.+?)\s*\|') { $dockerVerifyInfo.api_port = $Matches[1].Trim() }
+  }
+}
+$tests.docker_verification = $dockerVerifyInfo
+
+# Shell context-menu verification
+$shellRun = Get-LatestEvidenceRun -RootRel 'artifacts/release/shell-verification'
+$shellSummary = Get-EvidenceRunSummary -RunDir $shellRun
+$tests.shell_verification = [ordered]@{
+  path = 'artifacts/release/shell-verification'
+  exists = [bool]($shellRun)
+  run_id = $(if ($shellRun) { $shellRun.Name } else { $null })
+  overall = $shellSummary.overall
+  checks = $shellSummary.checks
+  summary_file = $shellSummary.summary_file
+  note = 'Classic Explorer context-menu registration / enumeration / invoke verification; see M0-D11 K-12 and the shell verification summary for the remaining multi-select/background/Win10 gaps.'
+}
+
+# LAN access switch verification (desktop/config layer)
+$lanRun = Get-LatestEvidenceRun -RootRel 'artifacts/release/lan-access-verification'
+$lanInfo = [ordered]@{
+  path = 'artifacts/release/lan-access-verification'
+  exists = [bool]($lanRun)
+  run_id = $(if ($lanRun) { $lanRun.Name } else { $null })
+  overall = $null
+  cases = $null
+  summary_file = $null
+  note = 'Desktop/config LAN switch smoke test only; non-loopback Hub binding with auth/HTTPS is a round-2 workstream and was not part of this run.'
+}
+if ($lanRun) {
+  $lsf = Join-Path $lanRun.FullName 'summary.md'
+  if (Test-Path -LiteralPath $lsf -PathType Leaf) {
+    $lanInfo.summary_file = (Get-RelativePath -Base $repoRoot -Full $lsf)
+    $lst = Read-TextAuto -Path $lsf
+    if ($lst) {
+      if ($lst -match 'Result:\s*\*\*(PASS|FAIL)\*\*') { $lanInfo.overall = $Matches[1] }
+      if ($lst -match '\((\d+)/(\d+) cases passed\)') { $lanInfo.cases = $Matches[1] + '/' + $Matches[2] }
+    }
+  }
+}
+$tests.lan_access_verification = $lanInfo
+
+# Signing readiness (self-signed TEST certificate workflow; not a release signature)
+$signingRun = Get-LatestEvidenceRun -RootRel 'artifacts/release/signing-verification'
+$signingInfo = [ordered]@{
+  path = 'artifacts/release/signing-verification'
+  exists = [bool]($signingRun)
+  run_id = $(if ($signingRun) { $signingRun.Name } else { $null })
+  script = 'scripts/sign-windows-release.ps1'
+  guide = 'packaging/windows/SIGNING.md'
+  test_only = $null
+  release_signature = $null
+  certificate_subject = $null
+  certificate_thumbprint = $null
+  files_signed = $null
+  files_timestamped = $null
+  originals_unchanged = $null
+  trust_test_authenticode = $null
+  overall = $null
+  record_file = $null
+  note = 'Self-signed TEST certificate workflow validation only (test_only=true, release_signature=false); the current packages remain unsigned-test. A real code-signing certificate is still required for release.'
+}
+if ($signingRun) {
+  $srf = Join-Path $signingRun.FullName 'signing-record.json'
+  if (Test-Path -LiteralPath $srf -PathType Leaf) {
+    $signingInfo.record_file = (Get-RelativePath -Base $repoRoot -Full $srf)
+    try {
+      $sr = Get-Content -LiteralPath $srf -Raw -Encoding UTF8 | ConvertFrom-Json
+      $signingInfo.test_only = [bool]$sr.test_only
+      $signingInfo.release_signature = [bool]$sr.release_signature
+      if ($sr.certificate) {
+        $signingInfo.certificate_subject = [string]$sr.certificate.subject
+        $signingInfo.certificate_thumbprint = [string]$sr.certificate.thumbprint
+      }
+      $signedFiles = @($sr.files | Where-Object { $_.sign.signed -eq $true })
+      $tsFiles = @($sr.files | Where-Object { $_.sign.timestamped -eq $true })
+      $signingInfo.files_signed = [string]$signedFiles.Count + '/' + [string]@($sr.files).Count
+      $signingInfo.files_timestamped = [string]$tsFiles.Count + '/' + [string]@($sr.files).Count
+      $originalsOk = $true
+      foreach ($o in @($sr.originals)) { if ($o.unchanged -ne $true) { $originalsOk = $false } }
+      $signingInfo.originals_unchanged = $originalsOk
+      if ($sr.trust_test) { $signingInfo.trust_test_authenticode = [string]$sr.trust_test.authenticode_with_trust }
+      $signingInfo.overall = $(if (($signedFiles.Count -eq @($sr.files).Count) -and $originalsOk) { 'PASS' } else { 'FAIL' })
+    } catch { }
+  }
+}
+$tests.signing_verification = $signingInfo
+
 # Derived provenance flags
 $artifactCommit = $null
 $artifactVersion = $null
 foreach ($o in @($installInfo.observations)) {
   if ($o.hub -and $o.hub.commit) { $artifactCommit = [string]$o.hub.commit; $artifactVersion = [string]$o.hub.version }
+}
+$binaryCommit = if ($artifactCommit) { $artifactCommit } elseif ($cmakeCommit) { $cmakeCommit } else { $null }
+$binaryCommitSource = if ($artifactCommit) { 'install-verification hub logs + Hub /health' } elseif ($cmakeCommit) { 'build/CMakeCache.txt RH_GIT_COMMIT' } else { 'unknown' }
+$effectiveBuildId = if ($binaryCommit) { $Version + '-' + $binaryCommit } else { $buildId }
+$commitsAfterBinary = @()
+if ($binaryCommit) {
+  $gitExeForLog = Find-Exe -Name "git.exe"
+  if ($gitExeForLog) {
+    try {
+      $rawLog = & $gitExeForLog -C $repoRoot log --format='%h %s' ($binaryCommit + '..HEAD') 2>$null
+      $commitsAfterBinary = @($rawLog | Where-Object { $_ -and $_.Trim().Length -gt 0 } | ForEach-Object { $_.Trim() })
+    } catch { $commitsAfterBinary = @() }
+  }
 }
 $tests.test_runs_predate_head = $null
 $tests.install_logs_predate_head = $null
@@ -991,7 +1249,7 @@ $knownIssues = [ordered]@{
   exists = $false
   sha256 = $null
   v1_gap_list = [ordered]@{ path = "artifacts/release/V1.0-gap-list.md"; exists = $false; sha256 = $null }
-  note = "M0-D11 known issues / failures / untested items and V1.0 gap list; interim version, Lead updates after round-1 workstreams finish."
+  note = "M0-D11 known issues / failures / untested items and V1.0 gap list; interim version updated by round-2 release ops (task-26), Lead finalizes after round-2 workstreams finish."
 }
 if (Test-Path -LiteralPath $knownIssuesPath -PathType Leaf) {
   $m = Get-FileMeta -RepoRoot $repoRoot -Path $knownIssuesPath
@@ -1046,7 +1304,8 @@ if ($cmakeCommit -and $git.commit_short -and ($cmakeCommit -ne $git.commit_short
   $warnings.Add("CMake cache RH_GIT_COMMIT=" + $cmakeCommit + " differs from HEAD " + $git.commit_short + "; rebuild C++ after final commit.")
 }
 if ($artifactCommit -and $git.commit_short -and ($artifactCommit -ne $git.commit_short)) {
-  $warnings.Add("Install-verification hub reports commit " + $artifactCommit + ", which differs from HEAD " + $git.commit_short + "; packages are not from the current HEAD.")
+  $afterText = if ($commitsAfterBinary.Count -gt 0) { ($commitsAfterBinary -join ' | ') } else { 'none' }
+  $warnings.Add("Binary/build provenance: packages were built at binary commit " + $binaryCommit + " while HEAD is " + $git.commit_short + ". Commits after the binary: " + $afterText + ". The MSI (built 18:26) already included the AllowSameVersionUpgrades wxs change that was committed later as 842e0c0; the workspace also contains uncommitted round-2 work. Rebuild all artifacts from the final clean commit before candidate freeze.")
 }
 if ($tests.test_runs_predate_head -eq $true) { $warnings.Add("Archived test run predates the current HEAD commit; rerun tests after final commit.") }
 if ($tests.install_logs_predate_head -eq $true) { $warnings.Add("Install-verification logs predate the current HEAD commit; rerun install verification after final commit.") }
@@ -1054,7 +1313,7 @@ if ($tests.install_logs_predate_head -eq $true) { $warnings.Add("Install-verific
 $msiObs = @($installInfo.observations | Where-Object { $_.kind -eq "msi-install" })
 $msiFailed = @($msiObs | Where-Object { $_.result -eq "failed" })
 if ($msiFailed.Count -gt 0) {
-  $warnings.Add("MSI install log(s) show failed attempts (exit " + (($msiFailed | ForEach-Object { $_.exit_code }) -join ",") + "); see M0-D11 known issues and artifacts/release/install-verification/.")
+  $warnings.Add("MSI install log(s) show historical failed attempts (exit " + (($msiFailed | ForEach-Object { $_.exit_code }) -join ",") + "); root cause was local 360 active-defense interference (see M0-D11 F-01). Later MSI install/reinstall/uninstall runs succeeded; keep the historical failures on record.")
 }
 
 $provenance = [ordered]@{
@@ -1065,13 +1324,27 @@ $provenance = [ordered]@{
   cmake_git_commit = $cmakeCommit
   artifact_commit_from_install_logs = $artifactCommit
   artifact_version_from_install_logs = $artifactVersion
+  binary_commit = $binaryCommit
+  binary_commit_source = $binaryCommitSource
+  head_build_id = $buildId
+  binary_build_id = $effectiveBuildId
+  binary_commit_matches_head = $(if ($binaryCommit -and $git.commit_short) { ($binaryCommit -eq $git.commit_short) } else { $null })
+  commits_after_binary = @($commitsAfterBinary)
   artifact_commit_matches_head = $(if ($artifactCommit -and $git.commit_short) { ($artifactCommit -eq $git.commit_short) } else { $null })
   packages_built_at_min = $(if ($minPkg) { $minPkg.ToString("yyyy-MM-ddTHH:mm:ssK") } else { $null })
   packages_built_at_max = $(if ($maxPkg) { $maxPkg.ToString("yyyy-MM-ddTHH:mm:ssK") } else { $null })
   packages_predate_head = $packagesPredateHead
   tests_predate_head = $tests.test_runs_predate_head
   install_logs_predate_head = $tests.install_logs_predate_head
-  note = "如实记录本地产物与当前 HEAD 的时间/提交关系；候选冻结前必须从最终提交一次性重建全部产物并重跑测试/安装验证。"
+  note = "如实记录本地产物与当前 HEAD 的时间/提交关系：Windows 包于 18:11-18:27 在二进制提交 2b278be 上构建（MSI 18:26 已含当时工作区的 AllowSameVersionUpgrades 修复，该修复于 18:40 提交为 842e0c0；HEAD 另含文档提交 936756d）；二进制提交之后没有业务代码变更进入 HEAD，但工作区 dirty（第 2 轮并行开发）。候选冻结前必须从最终干净提交一次性重建全部产物并重跑测试/安装验证。"
+}
+
+$signing['readiness'] = [ordered]@{
+  script = 'scripts/sign-windows-release.ps1'
+  guide = 'packaging/windows/SIGNING.md'
+  formal_certificate_available = $false
+  test_certificate_flow = $signingInfo
+  note = '未签名测试包（unsigned-test）：当前无正式代码签名证书。自签名测试证书流程已用 scripts/sign-windows-release.ps1 -Action TestFlow 验证（7/7 签名+时间戳、临时信任后 Valid、原包哈希未变），但 test_only=true / release_signature=false，不是正式发布签名。证书到位后按 SIGNING.md 签副本/正式包并重生成 SHA256SUMS、SBOM、manifest、证据。'
 }
 
 # --- Assemble manifest ------------------------------------------------------
@@ -1091,7 +1364,9 @@ $manifest = [ordered]@{
     dirty_files = @($git.dirty_files)
     available = $git.available
   }
-  build_id = $buildId
+  build_id = $effectiveBuildId
+  head_build_id = $buildId
+  binary_build_id = $effectiveBuildId
   generated_at = $timestamp
   generated_by = "scripts/release-manifest.ps1"
   release_channel = "m0-test"
@@ -1113,7 +1388,10 @@ $manifest = [ordered]@{
     "docker-compose.yml 与 DEPLOY-NOTES.txt 含部署口令：仅记录 SHA256/大小/时间，不读取/复制内容；仅本地留存，不随候选上传，建议脱敏后交付。",
     "SBOM 与 THIRD_PARTY_LICENSES.md 为草稿，需法务复核；未审查的许可证项已单列。",
     "本 manifest 不创建候选、不上传、不签字；verify/close/sign 由平台 qs/admin 完成。",
-    "若工作区 dirty 或包体早于 HEAD，本清单如实记录；冻结候选前必须从最终提交重建并重跑。"
+    "若工作区 dirty 或包体早于 HEAD，本清单如实记录；冻结候选前必须从最终提交重建并重跑。",
+    "升级/降级：已执行 NSIS 原地覆盖重装、MSI 同版本 REINSTALL=ALL REINSTALLMODE=vomus、MSI 卸载与 NSIS 恢复；降级因无旧版本包记 SKIP，未伪造旧包；真实跨版本升级未测。",
+    "Docker/Web：隔离 Compose 冒烟使用从 HEAD 源码重建的 renamehub-control-plane:0.1.0-r2；artifacts/docker-synology 中的 0.1.0 镜像 tar 仍为 14:18/76432bb 旧镜像，候选冻结前必须重建。",
+    "便携/ZIP 验证脚本：scripts/verify-install-portable.ps1；签名就绪脚本：scripts/sign-windows-release.ps1；证据目录：artifacts/release/{install,portable,docker,shell,signing}-verification/。"
   )
 }
 
@@ -1136,7 +1414,7 @@ Write-Utf8NoBom -Path $shaPath -Text ($manifestSha + "  release-manifest.json`n"
 Write-Host ""
 Write-Host "RELEASE_MANIFEST_OK" -ForegroundColor Green
 Write-Host ("  Candidate      : " + $CandidateId)
-Write-Host ("  Version        : " + $Version + "  build_id=" + $buildId)
+Write-Host ("  Version        : " + $Version + "  build_id=" + $effectiveBuildId + "  (HEAD build_id=" + $buildId + ")")
 Write-Host ("  Git            : " + $(if ($git.commit) { $git.commit_short + " (" + $git.commit_time + ")" } else { "unknown" }) + $(if ($git.dirty) { "  DIRTY(" + $git.dirty_file_count + ")" } else { "  clean" }))
 Write-Host ("  Packages       : " + $packages.Count + " (win present=" + $(if ($allWinPresent) { "yes" } else { "no" }) + ", docker skipped=" + $SkipDocker + ")")
 Write-Host ("  Signing        : " + $signing.status)

@@ -865,9 +865,49 @@ func (s *fakeStore) FindBackup(_ context.Context, id string) (store.BackupRecord
 }
 
 func (s *fakeStore) SnapshotMetadata(context.Context) ([]store.TableSnapshot, error) {
+	// Emit realistic JSON rows for the tables the handler tests inspect; the
+	// PostgreSQL store produces the authoritative snapshot.
+	userNames := make([]string, 0, len(s.users))
+	for name := range s.users {
+		userNames = append(userNames, name)
+	}
+	sort.Strings(userNames)
+	userRows := make([]map[string]any, 0, len(userNames))
+	for _, name := range userNames {
+		user := s.users[name]
+		userRows = append(userRows, map[string]any{
+			"id":            user.ID,
+			"name":          user.Name,
+			"display_name":  user.DisplayName,
+			"role":          user.Role,
+			"password_hash": user.PasswordHash,
+			"created_at":    user.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	usersJSON, _ := json.Marshal(userRows)
+	taskIDs := make([]string, 0, len(s.tasks))
+	for id := range s.tasks {
+		taskIDs = append(taskIDs, id)
+	}
+	sort.Strings(taskIDs)
+	taskRows := make([]map[string]any, 0, len(taskIDs))
+	for _, id := range taskIDs {
+		task := s.tasks[id]
+		taskRows = append(taskRows, map[string]any{
+			"id":              task.ID,
+			"title":           task.Title,
+			"type":            task.Type,
+			"status":          task.Status,
+			"organization_id": task.OrganizationID,
+			"requested_by":    task.RequestedBy,
+			"created_at":      task.CreatedAt.UTC().Format(time.RFC3339),
+			"updated_at":      task.UpdatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	tasksJSON, _ := json.Marshal(taskRows)
 	return []store.TableSnapshot{
-		{Name: "users", Rows: []byte("[]"), Count: len(s.users)},
-		{Name: "tasks", Rows: []byte("[]"), Count: len(s.tasks)},
+		{Name: "users", Rows: usersJSON, Count: len(userRows)},
+		{Name: "tasks", Rows: tasksJSON, Count: len(taskRows)},
 	}, nil
 }
 

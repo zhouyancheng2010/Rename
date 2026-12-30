@@ -108,6 +108,7 @@ export async function startIsolatedHub({
   port = Number(process.env.RENAMEHUB_TEST_PORT || 18436),
   dataDir = "",
   timeoutMs = 30000,
+  env = {},
 } = {}) {
   if (!webRoot) {
     throw new Error(
@@ -130,7 +131,7 @@ export async function startIsolatedHub({
   const child = spawn(
     resolvedHubExe,
     ["--port", String(chosenPort), "--data-dir", resolvedDataDir, "--web-root", resolvedWebRoot],
-    { stdio: "ignore", windowsHide: true },
+    { stdio: "ignore", windowsHide: true, env: { ...process.env, ...env } },
   );
   const baseUrl = `http://127.0.0.1:${chosenPort}`;
   let token = "";
@@ -183,11 +184,11 @@ export async function startIsolatedHub({
  * Convenience wrapper for new scripts: use argv[2] when supplied, otherwise
  * start an isolated Hub. Returns `{ baseUrl, hub, stop }`.
  */
-export async function ensureHub(baseUrlArg) {
+export async function ensureHub(baseUrlArg, options = {}) {
   const provided = String(baseUrlArg || "").replace(/\/+$/, "");
   if (provided) {
     return { baseUrl: provided, hub: null, stop: async () => {} };
   }
-  const hub = await startIsolatedHub();
+  const hub = await startIsolatedHub(options);
   return { baseUrl: hub.baseUrl, hub, stop: hub.stop };
 }

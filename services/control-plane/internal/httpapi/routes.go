@@ -13,6 +13,8 @@ func (s *Server) registerEnterpriseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/organizations", s.handleOrganizations)
 	mux.HandleFunc("POST /api/v1/organizations", s.handleOrganizations)
 	mux.HandleFunc("GET /api/v1/organizations/{id}", s.handleOrganization)
+	mux.HandleFunc("PUT /api/v1/organizations/{id}", s.handleOrganization)
+	mux.HandleFunc("DELETE /api/v1/organizations/{id}", s.handleOrganization)
 	mux.HandleFunc("GET /api/v1/organizations/{id}/members", s.handleOrganizationMembers)
 	mux.HandleFunc("POST /api/v1/organizations/{id}/members", s.handleOrganizationMembers)
 	mux.HandleFunc("DELETE /api/v1/organizations/{id}/members/{userId}", s.handleRemoveOrganizationMember)
@@ -24,6 +26,7 @@ func (s *Server) registerEnterpriseRoutes(mux *http.ServeMux) {
 	// Approvals / four-eyes (ENT-005).
 	mux.HandleFunc("GET /api/v1/approvals", s.handleApprovals)
 	mux.HandleFunc("POST /api/v1/approvals", s.handleApprovals)
+	mux.HandleFunc("GET /api/v1/approvals/{id}", s.handleApprovalItem)
 	mux.HandleFunc("POST /api/v1/approvals/{id}/decide", s.handleDecideApproval)
 
 	// License (ENT-007).
@@ -53,6 +56,7 @@ func (s *Server) registerEnterpriseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/backups/{id}", s.handleBackupItem)
 	mux.HandleFunc("GET /api/v1/backups/{id}/verify", s.handleBackupVerify)
 	mux.HandleFunc("GET /api/v1/backups/{id}/download", s.handleBackupDownload)
+	mux.HandleFunc("POST /api/v1/backups/{id}/restore", s.handleBackupRestore)
 	mux.HandleFunc("GET /api/v1/retention", s.handleRetention)
 	mux.HandleFunc("PUT /api/v1/retention", s.handleRetention)
 	mux.HandleFunc("POST /api/v1/retention/cleanup", s.handleRetentionCleanup)
@@ -74,11 +78,23 @@ func (s *Server) registerEnterpriseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/mfa/enable", s.handleMFAEnable)
 	mux.HandleFunc("POST /api/v1/auth/mfa/disable", s.handleMFADisable)
 	mux.HandleFunc("POST /api/v1/auth/mfa/verify", s.handleMFAVerify)
+	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-codes", s.handleMFARecoveryCodes)
 	mux.HandleFunc("POST /api/v1/users/{id}/mfa/reset", s.handleMFAReset)
 
-	// Identity provider configuration (ENT-004, config only).
+	// WebAuthn / passkey interface (model + read-only API in this release).
+	mux.HandleFunc("GET /api/v1/auth/webauthn", s.handleWebAuthn)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/register", s.handleWebAuthnRegister)
+
+	// Identity provider configuration and SSO login flows (ENT-004).
 	mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
 	mux.HandleFunc("PUT /api/v1/auth/providers/{type}", s.handleAuthProviderItem)
 	mux.HandleFunc("DELETE /api/v1/auth/providers/{type}", s.handleAuthProviderItem)
 	mux.HandleFunc("GET /api/v1/auth/sso/status", s.handleSSOStatus)
+	mux.HandleFunc("POST /api/v1/auth/sso/exchange", s.handleSSOExchange)
+	mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
+	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	mux.HandleFunc("GET /api/v1/auth/saml/login", s.handleSAMLLogin)
+	mux.HandleFunc("POST /api/v1/auth/saml/callback", s.handleSAMLCallback)
+	mux.HandleFunc("GET /api/v1/auth/saml/metadata", s.handleSAMLMetadata)
+	mux.HandleFunc("POST /api/v1/auth/ldap/login", s.handleLDAPLogin)
 }

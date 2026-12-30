@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"renamehub.local/control-plane/internal/auth"
 )
 
 // Config contains the environment-driven server configuration.
@@ -33,6 +35,14 @@ type Config struct {
 	MFAIssuer string
 	// MFAChallengeTTL is how long a password-verified MFA challenge stays valid.
 	MFAChallengeTTL time.Duration
+	// MFAEncryptionKey encrypts TOTP seeds at rest (RH_MFA_ENCRYPTION_KEY).
+	// Empty means plaintext storage, reported through the MFA API.
+	MFAEncryptionKey string
+	// MFARequiredRoles lists roles that must enroll MFA (RH_MFA_REQUIRED_ROLES;
+	// "all" enforces it for every account). Empty disables enforcement.
+	MFARequiredRoles []string
+	// SSOExchangeTTL bounds the one-time SSO exchange code lifetime.
+	SSOExchangeTTL time.Duration
 }
 
 func envOrDefault(name, fallback string) string {
@@ -56,6 +66,7 @@ func Load() (Config, error) {
 		LicenseHMACSecret:      strings.TrimSpace(os.Getenv("RH_LICENSE_HMAC_SECRET")),
 		LicenseEd25519PublicKey: strings.TrimSpace(os.Getenv("RH_LICENSE_ED25519_PUBLIC_KEY")),
 		MFAIssuer:              envOrDefault("RH_MFA_ISSUER", "RenameHub"),
+		MFAEncryptionKey:       strings.TrimSpace(os.Getenv("RH_MFA_ENCRYPTION_KEY")),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("RH_DATABASE_URL is required")
@@ -91,6 +102,32 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.MFAChallengeTTL = time.Duration(mfaChallengeSeconds) * time.Second
+
+	ssoExchangeSeconds, err := envInt("RH_SSO_EXCHANGE_TTL_SECONDS", 120, 30, 600)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SSOExchangeTTL = time.Duration(ssoExchangeSeconds) * time.Second
+
+	if rawRoles := strings.TrimSpace(os.Getenv("RH_MFA_REQUIRED_ROLES")); rawRoles != "" {
+		for _, item := range strings.Split(rawRoles, ",") {
+			role := strings.ToLower(strings.TrimSpace(item))
+			if role == "" {
+				continue
+			}
+			switch role {
+			case "all", "*", "admin", "operator", "auditor", "none", "off":
+				cfg.MFARequiredRoles = append(cfg.MFARequiredRoles, role)
+			default:
+				return Config{}, fmt.Errorf("RH_MFA_REQUIRED_ROLES contains unsupported role %q (use all, admin, operator or auditor)", role)
+			}
+		}
+	}
+	if cfg.MFAEncryptionKey != "" {
+		if _, keyErr := auth.NewSecretCipher(cfg.MFAEncryptionKey); keyErr != nil {
+			return Config{}, fmt.Errorf("RH_MFA_ENCRYPTION_KEY is invalid: %w", keyErr)
+		}
+	}
 	return cfg, nil
 }
 

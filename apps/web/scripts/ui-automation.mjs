@@ -186,8 +186,7 @@ try {
   console.log(`AUTOMATION_CLICK_HASH=${clickedHash}`);
   if (!clickedHash.startsWith("#/automation")) throw new Error(`nav click did not reach /automation: ${clickedHash}`);
 
-  // English i18n for the nav and subpage heading; AutomationView body remains
-  // intentionally Chinese (owned by the runtime workstream).
+  // English i18n for the nav, subpage heading and the full AutomationView body.
   await page.evaluate(() => localStorage.setItem("renamehub.locale", "en"));
   await page.reload({ waitUntil: "load", timeout: 60000 });
   await waitForAutomationReady();
@@ -206,6 +205,28 @@ try {
   if (!enNav.includes("File Rename") || !enNav.includes("Job History") || !enNav.includes("Settings")) {
     throw new Error(`existing English nav labels changed: ${enNav.join(" | ")}`);
   }
+  const enTabs = (await page.locator(".filter-tab").allInnerTexts()).map(normalizeText);
+  console.log(`AUTOMATION_EN_TABS=${enTabs.join(" | ")}`);
+  for (const tab of ["Scheduled tasks", "Directory watch", "Webhook", "Event log"]) {
+    if (!enTabs.some((text) => text.startsWith(tab))) {
+      throw new Error(`English automation tab missing: ${tab} (${enTabs.join(" | ")})`);
+    }
+  }
+  const enStatLabels = (await page.locator(".stat-label").allInnerTexts()).map(normalizeText);
+  console.log(`AUTOMATION_EN_STATS=${enStatLabels.join(" | ")}`);
+  if (enStatLabels.join("|") !== "Runtime status|Scheduled tasks|Directory watch|Webhook") {
+    throw new Error(`English automation stat labels unexpected: ${enStatLabels.join(" | ")}`);
+  }
+  await page.getByText("No scheduled tasks yet").waitFor({ timeout: 15000 });
+  await page.getByRole("button", { name: "New scheduled task" }).first().waitFor({ timeout: 10000 });
+  await page.locator(".filter-tab").filter({ hasText: "Directory watch" }).click();
+  await page.getByText("No directory watches yet").waitFor({ timeout: 15000 });
+  await page.locator(".filter-tab").filter({ hasText: "Webhook" }).click();
+  await page.getByText("No Webhooks yet").waitFor({ timeout: 15000 });
+  await page.locator(".filter-tab").filter({ hasText: "Event log" }).click();
+  await page.getByText("No automation events yet").waitFor({ timeout: 15000 });
+  await page.locator(".filter-tab").filter({ hasText: "Scheduled tasks" }).click();
+  await page.getByText("No scheduled tasks yet").waitFor({ timeout: 15000 });
   await page.screenshot({ path: path.resolve(outputDir, "jz-automation-en.png") });
 
   console.log(`PAGE_ERRORS=${errors.length}`);

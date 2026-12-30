@@ -1933,29 +1933,42 @@ LocalHub::JobExecutionResult LocalHub::RunJobItems(
       std::string failureMessage;
       const FsPath sourcePath = Utf8ToPath(record.source);
       const FsPath targetPath = Utf8ToPath(record.target);
-      if (!PathExists(sourcePath)) {
+      FileIdentity expected;
+      expected.valid = record.file_index != 0;
+      expected.size = record.size;
+      expected.last_write_filetime = record.last_write_filetime;
+      expected.volume_serial = record.volume_serial;
+      expected.file_index = record.file_index;
+      // One open supplies existence and identity. The previous code stat'ed
+      // the source first and then opened it again; at 10k items that extra
+      // metadata call per item is measurable under real-time AV filtering.
+      const auto currentIdentity = GetFileIdentity(sourcePath);
+      if (!currentIdentity.has_value() && !PathExists(sourcePath)) {
         failureCode = "source_not_found";
         failureMessage = "source no longer exists";
+      } else if (!currentIdentity.has_value() ||
+                 !SameIdentity(expected, *currentIdentity)) {
+        failureCode = "source_changed";
+        failureMessage = "source changed since preview";
       } else {
-        FileIdentity expected;
-        expected.valid = record.file_index != 0;
-        expected.size = record.size;
-        expected.last_write_filetime = record.last_write_filetime;
-        expected.volume_serial = record.volume_serial;
-        expected.file_index = record.file_index;
-        const auto currentIdentity = GetFileIdentity(sourcePath);
-        if (!currentIdentity.has_value() ||
-            !SameIdentity(expected, *currentIdentity)) {
-          failureCode = "source_changed";
-          failureMessage = "source changed since preview";
-        } else {
-          bool backedUp = false;
-          FsPath backupPath;
-          // A case-only rename targets the same directory entry; treat it as a
-          // real rename instead of an existing-target conflict.
-          const bool caseOnlyTarget =
-              PathExists(sourcePath) && IsSameFile(sourcePath, targetPath);
-          if (PathExists(targetPath) && !caseOnlyTarget) {
+        bool backedUp = false;
+        FsPath backupPath;
+        // Only policies that must inspect or back up an existing target need a
+        // pre-flight stat. For the default "fail" policy the rename/move/copy
+        // primitive itself refuses to overwrite, so let it report
+        // target_exists and save one metadata call per item. A case-only
+        // rename is accepted by MoveFileExW directly.
+        const bool needsTargetInspection =
+            policy == "replace" || policy == "skip" || policy == "suffix";
+        if (needsTargetInspection) {
+          const bool targetExists = PathExists(targetPath);
+          bool caseOnlyTarget = false;
+          if (targetExists) {
+            const auto targetIdentity = GetFileIdentity(targetPath);
+            caseOnlyTarget = targetIdentity.has_value() &&
+                             SameIdentity(*currentIdentity, *targetIdentity);
+          }
+          if (targetExists && !caseOnlyTarget) {
             if (policy == "replace") {
               std::error_code directoryError;
               std::filesystem::create_directories(backupRoot, directoryError);
@@ -1985,7 +1998,8 @@ LocalHub::JobExecutionResult LocalHub::RunJobItems(
               failureMessage = "target already exists";
             }
           }
-          if (failureCode.empty()) {
+        }
+        if (failureCode.empty()) {
             std::string operationCode;
             std::string operationMessage;
             bool operated = false;
@@ -2014,7 +2028,9 @@ LocalHub::JobExecutionResult LocalHub::RunJobItems(
             }
             if (!operated) {
               failureCode = operationCode;
-              failureMessage = operationMessage;
+              failureMessage = operationCode == "target_exists"
+                                   ? "target already exists"
+                                   : operationMessage;
               if (backedUp) {
                 std::string restoreCode;
                 std::string restoreMessage;
@@ -2029,7 +2045,6 @@ LocalHub::JobExecutionResult LocalHub::RunJobItems(
                 }
               }
             }
-          }
         }
       }
       if (failureCode.empty()) {
@@ -2709,11 +2724,11 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
     std::string failureMessage;
     const FsPath sourcePath = Utf8ToPath(item.source);
     const FsPath targetPath = Utf8ToPath(item.target);
-    if (!PathExists(targetPath)) {
+    const auto currentIdentity = GetFileIdentity(targetPath);
+    if (!currentIdentity.has_value() && !PathExists(targetPath)) {
       failureCode = "undo_target_missing";
       failureMessage = "renamed file no longer exists";
     } else {
-      const auto currentIdentity = GetFileIdentity(targetPath);
       const bool identityMatches =
           currentIdentity.has_value() &&
           (undoMode == "copy"
@@ -2729,11 +2744,12 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
           failureCode = removeCode;
           failureMessage = removeMessage;
         }
-      } else if (PathExists(sourcePath) &&
-                 !IsSameFile(sourcePath, targetPath)) {
-        failureCode = "undo_source_exists";
-        failureMessage = "original path is now occupied";
       } else {
+        // Let the no-replace primitive decide whether the original path is
+        // occupied: MoveFileExW without REPLACE_EXISTING refuses an existing
+        // target, and a case-only alias of the same entry is accepted. This
+        // avoids two extra metadata opens per item compared with the previous
+        // PathExists + IsSameFile pre-check.
         std::string renameCode;
         std::string renameMessage;
         const bool restored =
@@ -2743,8 +2759,13 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
                 : RenameNoReplace(targetPath, sourcePath, renameCode,
                                   renameMessage);
         if (!restored) {
-          failureCode = renameCode;
-          failureMessage = renameMessage;
+          if (renameCode == "target_exists") {
+            failureCode = "undo_source_exists";
+            failureMessage = "original path is now occupied";
+          } else {
+            failureCode = renameCode;
+            failureMessage = renameMessage;
+          }
         }
       }
     }

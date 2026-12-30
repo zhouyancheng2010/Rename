@@ -233,6 +233,13 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  // Job-level transitions stay fully durable (WAL fsync). Per-item status
+  // writes opt into synchronous=NORMAL below; a power loss can then roll back
+  // the most recent item statuses, which RecoverInterruptedJobs reconciles
+  // against the filesystem at startup.
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   if (!ExecLocked("BEGIN IMMEDIATE;", code, message)) {
     return false;
   }
@@ -287,16 +294,16 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
     return false;
   }
 
+  Statement insertItem;
+  if (!Prepare(db,
+               "INSERT INTO job_items(job_id, idx, source, target, status, "
+               "code, message, backup, size, mtime, volume_serial, "
+               "file_index) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+               insertItem, code, message)) {
+    rollback();
+    return false;
+  }
   for (const JobItemRecord& item : job.items) {
-    Statement insertItem;
-    if (!Prepare(db,
-                 "INSERT INTO job_items(job_id, idx, source, target, status, "
-                 "code, message, backup, size, mtime, volume_serial, "
-                 "file_index) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                 insertItem, code, message)) {
-      rollback();
-      return false;
-    }
     if (!BindText(insertItem.handle, 1, job.id) ||
         sqlite3_bind_int(insertItem.handle, 2, item.index) != SQLITE_OK ||
         !BindText(insertItem.handle, 3, item.source) ||
@@ -327,6 +334,9 @@ bool JobStore::CreateJob(const JobRecord& job, std::string& code,
       rollback();
       return false;
     }
+    // Reuse the prepared statement for the next row; preparing once per job
+    // instead of once per item matters for 10k+ item jobs.
+    sqlite3_reset(insertItem.handle);
   }
   if (!ExecLocked("COMMIT;", code, message)) {
     rollback();
@@ -349,6 +359,16 @@ bool JobStore::SetItemStatus(const std::string& job_id, int index,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  // Item status is a progress journal, not a commit point: WAL + NORMAL is
+  // crash-safe against process exits and only a power loss can roll back the
+  // most recent statuses. RecoverInterruptedJobs reconciles those against the
+  // filesystem using the stored identity, so a lost "done" row is restored
+  // (and stays undoable) while copy/replace items are never guessed as done.
+  // This removes one fsync per item, which dominated 10k apply/undo (~2.7 ms
+  // per SetItemStatus with synchronous=FULL).
+  if (!ExecLocked("PRAGMA synchronous=NORMAL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE job_items SET status = ?, code = ?, message = ? "
@@ -390,6 +410,9 @@ bool JobStore::SetItemBackup(const std::string& job_id, int index,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE job_items SET backup = ? WHERE job_id = ? AND idx = ?;",
@@ -422,6 +445,9 @@ bool JobStore::SetJobState(const std::string& job_id, const std::string& state,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db, "UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?;",
                statement, code, message)) {
@@ -460,6 +486,9 @@ bool JobStore::SetJobStateAndControl(const std::string& job_id,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE jobs SET state = ?, control = ?, updated_at = ? "
@@ -500,6 +529,9 @@ bool JobStore::SetJobControl(const std::string& job_id,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE jobs SET control = ?, updated_at = ? WHERE id = ?;",
@@ -537,6 +569,9 @@ bool JobStore::SetJobAttempt(const std::string& job_id, int attempt,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE jobs SET attempt = ?, updated_at = ? WHERE id = ?;",
@@ -574,6 +609,9 @@ bool JobStore::SetJobPriority(const std::string& job_id, int priority,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE jobs SET priority = ?, updated_at = ? WHERE id = ?;",
@@ -611,6 +649,9 @@ bool JobStore::SetJobError(const std::string& job_id, const std::string& error,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE jobs SET error = ?, updated_at = ? WHERE id = ?;",
@@ -907,6 +948,9 @@ bool JobStore::ClearJobs(int& deleted, std::string& code,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   if (!ExecLocked("BEGIN IMMEDIATE;", code, message)) {
     return false;
   }
@@ -949,6 +993,9 @@ bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement countStatement;
   if (!Prepare(db,
                "SELECT COUNT(*) FROM jobs WHERE state IN "
@@ -970,27 +1017,201 @@ bool JobStore::RecoverInterruptedJobs(int& recovered, std::string& code,
     std::string ignoredMessage;
     ExecLocked("ROLLBACK;", ignoredCode, ignoredMessage);
   };
-  if (!ExecLocked(
-          "UPDATE job_items SET status = 'failed', code = 'interrupted', "
-          "message = 'process exited before this item completed' "
-          "WHERE status = 'pending' AND job_id IN "
-          "(SELECT id FROM jobs WHERE state IN "
-          "('running','paused','cancelling'));",
-          code, message)) {
+  // Reconcile unfinished items with the filesystem before finalizing the job.
+  // Per-item status writes use WAL synchronous=NORMAL (no fsync per item), so
+  // after a power loss the database can lag the directory entries. A pending
+  // item whose source is gone and whose target exists with the exact recorded
+  // identity (size, mtime, volume serial, file index) is a completed rename
+  // whose status row was lost; it becomes "done" so undo still works. Copy
+  // items (source still present), cross-volume moves (target has a different
+  // file index) and replace items without a durable backup record are NOT
+  // guessed as done: they stay failed/interrupted and can be retried.
+  struct ActiveJob {
+    std::string id;
+    std::string policy;
+  };
+  std::vector<ActiveJob> activeJobs;
+  {
+    Statement jobsStatement;
+    if (!Prepare(db,
+                 "SELECT id, conflict_policy FROM jobs WHERE state IN "
+                 "('running','paused','cancelling');",
+                 jobsStatement, code, message)) {
+      rollback();
+      return false;
+    }
+    while (true) {
+      const int result = sqlite3_step(jobsStatement.handle);
+      if (result == SQLITE_DONE) {
+        break;
+      }
+      if (result != SQLITE_ROW) {
+        code = "db_error";
+        message = sqlite3_errmsg(db);
+        rollback();
+        return false;
+      }
+      activeJobs.push_back(
+          {ColumnText(jobsStatement.handle, 0),
+           ColumnText(jobsStatement.handle, 1)});
+    }
+  }
+  Statement itemsStatement;
+  if (!Prepare(db,
+               "SELECT idx, source, target, status, backup, size, mtime, "
+               "volume_serial, file_index FROM job_items WHERE job_id = ? "
+               "ORDER BY idx ASC;",
+               itemsStatement, code, message)) {
     rollback();
     return false;
   }
-  if (!ExecLocked(
-          "UPDATE jobs SET state = CASE WHEN EXISTS (SELECT 1 FROM job_items "
-          "WHERE job_items.job_id = jobs.id AND job_items.status = 'done') "
-          "THEN 'partial' ELSE 'failed' END, control = '', "
-          "error = 'process exited before the job completed', "
-          "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
-          "WHERE state IN ('running','paused','cancelling');",
-          code, message)) {
+  Statement updateItem;
+  if (!Prepare(db,
+               "UPDATE job_items SET status = ?, code = ?, message = ? "
+               "WHERE job_id = ? AND idx = ?;",
+               updateItem, code, message)) {
     rollback();
     return false;
   }
+  Statement updateJob;
+  if (!Prepare(db,
+               "UPDATE jobs SET state = ?, control = '', "
+               "error = 'process exited before the job completed', "
+               "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+               "WHERE id = ?;",
+               updateJob, code, message)) {
+    rollback();
+    return false;
+  }
+  const auto storedIdentity = [](sqlite3_stmt* statement, int offset) {
+    FileIdentity identity;
+    identity.valid = true;
+    identity.size = static_cast<std::uint64_t>(
+        sqlite3_column_int64(statement, offset));
+    identity.last_write_filetime =
+        static_cast<std::int64_t>(sqlite3_column_int64(statement, offset + 1));
+    identity.volume_serial = static_cast<std::uint32_t>(
+        sqlite3_column_int64(statement, offset + 2));
+    identity.file_index = static_cast<std::uint64_t>(
+        sqlite3_column_int64(statement, offset + 3));
+    return identity;
+  };
+  for (const ActiveJob& active : activeJobs) {
+    sqlite3_reset(itemsStatement.handle);
+    sqlite3_clear_bindings(itemsStatement.handle);
+    if (!BindText(itemsStatement.handle, 1, active.id)) {
+      code = "db_error";
+      message = "cannot bind job id";
+      rollback();
+      return false;
+    }
+    int doneCount = 0;
+    while (true) {
+      const int result = sqlite3_step(itemsStatement.handle);
+      if (result == SQLITE_DONE) {
+        break;
+      }
+      if (result != SQLITE_ROW) {
+        code = "db_error";
+        message = sqlite3_errmsg(db);
+        rollback();
+        return false;
+      }
+      const int idx = sqlite3_column_int(itemsStatement.handle, 0);
+      const std::string source =
+          ColumnText(itemsStatement.handle, 1);
+      const std::string target =
+          ColumnText(itemsStatement.handle, 2);
+      const std::string status =
+          ColumnText(itemsStatement.handle, 3);
+      const std::string backup =
+          ColumnText(itemsStatement.handle, 4);
+      const FileIdentity stored =
+          storedIdentity(itemsStatement.handle, 5);
+      const FsPath sourcePath = Utf8ToPath(source);
+      const FsPath targetPath = Utf8ToPath(target);
+      std::string newStatus = status;
+      std::string newCode;
+      std::string newMessage;
+      if (status == "pending") {
+        const bool sourceExists =
+            !source.empty() && PathExists(sourcePath);
+        const bool targetExists =
+            !target.empty() && PathExists(targetPath);
+        bool completed = false;
+        if (!sourceExists && targetExists && stored.file_index != 0) {
+          const auto targetIdentity = GetFileIdentity(targetPath);
+          const bool identityMatches =
+              targetIdentity.has_value() &&
+              SameIdentity(stored, *targetIdentity);
+          // A replace job overwrote an existing target; only treat the rename
+          // as complete when the backup record is durable and still present,
+          // otherwise undo could not restore the replaced file.
+          const bool backupOk =
+              active.policy != "replace" ||
+              (!backup.empty() && PathExists(Utf8ToPath(backup)));
+          completed = identityMatches && backupOk;
+        }
+        if (completed) {
+          newStatus = "done";
+          newCode.clear();
+          newMessage.clear();
+        } else {
+          newStatus = "failed";
+          newCode = "interrupted";
+          newMessage = "process exited before this item completed";
+        }
+      } else if (status == "done" && stored.file_index != 0) {
+        // A durable "done" row whose rename was rolled back (power loss) would
+        // otherwise make undo fail with undo_target_missing. Downgrade it so
+        // retry can re-run the item instead.
+        const bool sourceExists =
+            !source.empty() && PathExists(sourcePath);
+        const bool targetExists =
+            !target.empty() && PathExists(targetPath);
+        if (!targetExists && sourceExists) {
+          const auto sourceIdentity = GetFileIdentity(sourcePath);
+          if (sourceIdentity.has_value() &&
+              SameIdentity(stored, *sourceIdentity)) {
+            newStatus = "failed";
+            newCode = "interrupted";
+            newMessage =
+                "rename was rolled back before the item was persisted";
+          }
+        }
+      }
+      if (newStatus != status) {
+        sqlite3_reset(updateItem.handle);
+        sqlite3_clear_bindings(updateItem.handle);
+        if (!BindText(updateItem.handle, 1, newStatus) ||
+            !BindText(updateItem.handle, 2, newCode) ||
+            !BindText(updateItem.handle, 3, newMessage) ||
+            !BindText(updateItem.handle, 4, active.id) ||
+            sqlite3_bind_int(updateItem.handle, 5, idx) != SQLITE_OK ||
+            sqlite3_step(updateItem.handle) != SQLITE_DONE) {
+          code = "db_error";
+          message = sqlite3_errmsg(db);
+          rollback();
+          return false;
+        }
+      }
+      if (newStatus == "done") {
+        ++doneCount;
+      }
+    }
+    const std::string finalState = doneCount > 0 ? "partial" : "failed";
+    sqlite3_reset(updateJob.handle);
+    sqlite3_clear_bindings(updateJob.handle);
+    if (!BindText(updateJob.handle, 1, finalState) ||
+        !BindText(updateJob.handle, 2, active.id) ||
+        sqlite3_step(updateJob.handle) != SQLITE_DONE) {
+      code = "db_error";
+      message = sqlite3_errmsg(db);
+      rollback();
+      return false;
+    }
+  }
+  recovered = static_cast<int>(activeJobs.size());
   if (!ExecLocked("COMMIT;", code, message)) {
     rollback();
     return false;
@@ -1010,6 +1231,9 @@ bool JobStore::ResetItemsForRetry(const std::string& job_id, int& reset,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE job_items SET status = 'pending', code = '', "
@@ -1044,6 +1268,9 @@ bool JobStore::CancelPendingItems(const std::string& job_id, int& cancelled,
     return false;
   }
   sqlite3* db = static_cast<sqlite3*>(db_);
+  if (!ExecLocked("PRAGMA synchronous=FULL;", code, message)) {
+    return false;
+  }
   Statement statement;
   if (!Prepare(db,
                "UPDATE job_items SET status = 'cancelled', "

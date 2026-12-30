@@ -40,10 +40,17 @@ let lanAccessState = {
   source: "default",
   bindAddress: "",
   effectiveHost: DEFAULT_HUB_HOST,
+  mode: "loopback",
+  authRequired: false,
+  tls: "none",
+  tlsProxy: false,
   fallback: false,
+  fallbackReason: "",
   reason: "default-loopback",
   attached: false,
 };
+let lanPollTimer = null;
+let lanPollSnapshot = { mode: "loopback", bindAddress: "" };
 
 app.setName(APP_NAME);
 app.setAppUserModelId(APP_ID);
@@ -110,16 +117,21 @@ function resolveLanAccess() {
   let bindAddress = "";
   let requireAuthentication = false;
   let source = "default";
+  let configEnabled = false;
+  let envAccessMode = "";
   if (LAN_ENV_FALSY.has(envAccess)) {
     source = "env-disabled";
+    envAccessMode = "disabled";
   } else if (LAN_ENV_TRUTHY.has(envAccess)) {
     requested = true;
     confirmed = LAN_ENV_TRUTHY.has(envConfirm);
     bindAddress = envBind;
     requireAuthentication = true;
     source = "env";
+    envAccessMode = "enabled";
   } else if (configPresent && configData && typeof configData === "object") {
     requested = configData.enabled === true;
+    configEnabled = requested;
     confirmed = configData.confirmed === true;
     bindAddress = normalizeHost(configData.bindAddress);
     requireAuthentication = configData.requireAuthentication === true;
@@ -137,6 +149,8 @@ function resolveLanAccess() {
     bindAddress,
     requireAuthentication,
     source,
+    configEnabled,
+    envAccessMode,
     configPath,
     configPresent,
     configError,
@@ -178,9 +192,14 @@ function applyLanAccess(resolved, attached) {
     requested: resolved.requested,
     confirmed: resolved.confirmed,
     source: resolved.source,
-    bindAddress: resolved.bindAddress,
-    effectiveHost: attached ? DEFAULT_HUB_HOST : resolved.host,
+    bindAddress: resolved.lan ? resolved.bindAddress : "",
+    effectiveHost: resolved.lan ? resolved.bindAddress : DEFAULT_HUB_HOST,
+    mode: resolved.lan ? "lan" : "loopback",
+    authRequired: Boolean(resolved.lan),
+    tls: "none",
+    tlsProxy: false,
     fallback: false,
+    fallbackReason: "",
     reason: attached ? "attached-existing-hub" : resolved.reason,
     attached: Boolean(attached),
     configPath: resolved.configPath,
@@ -195,15 +214,17 @@ function applyLanAccess(resolved, attached) {
     } else {
       log("LAN access: disabled (loopback only)");
     }
-  } else if (!resolved.requested) {
-    log("LAN access: disabled (loopback only)");
-  } else if (resolved.reason !== "enabled") {
-    log(
-      `LAN access requested via ${resolved.source} but refused (${resolved.reason}); staying on ${DEFAULT_HUB_HOST}`,
-    );
+  } else if (!resolved.lan) {
+    if (resolved.requested) {
+      log(
+        `LAN access requested via ${resolved.source} but refused (${resolved.reason}); staying on ${DEFAULT_HUB_HOST}`,
+      );
+    } else {
+      log("LAN access: disabled (loopback only)");
+    }
   } else {
     log(
-      `LAN access ENABLED via ${resolved.source}: requesting bind ${resolved.host}. WARNING: Local Hub has no HTTPS and its session token is embedded in the page HTML; use only on a trusted network behind a firewall/TLS proxy.`,
+      `LAN access ENABLED via ${resolved.source}: binding ${resolved.bindAddress}. Login is required. WARNING: LAN access is HTTP only (no TLS in this build); use only on a trusted network behind a firewall or a TLS reverse proxy.`,
     );
   }
   writeLanAccessState();
@@ -212,18 +233,109 @@ function applyLanAccess(resolved, attached) {
 
 function getLanStatusLabel() {
   if (lanAccessState.attached) {
-    return "局域网访问：由已运行的 Hub 决定";
+    return lanAccessState.mode === "lan"
+      ? `局域网访问：已开启（由已运行的 Hub 决定，绑定 ${lanAccessState.bindAddress || "?"}）`
+      : "局域网访问：由已运行的 Hub 决定（当前回环）";
   }
   if (lanAccessState.fallback) {
     return `局域网访问：已请求但回退到 ${DEFAULT_HUB_HOST}`;
   }
-  if (lanAccessState.requested && lanAccessState.effectiveHost !== DEFAULT_HUB_HOST) {
-    return `局域网访问：已开启（绑定 ${lanAccessState.effectiveHost}）`;
+  if (lanAccessState.mode === "lan") {
+    return `局域网访问：已开启（绑定 ${lanAccessState.bindAddress}，需登录）`;
   }
   if (lanAccessState.requested) {
     return "局域网访问：请求被拒绝（保持 127.0.0.1）";
   }
   return "局域网访问：已关闭（默认，仅 127.0.0.1）";
+}
+
+function readHubLanConfig(hubDataDir) {
+  try {
+    const configPath = path.join(hubDataDir, "lan-access.json");
+    if (!fs.existsSync(configPath)) {
+      return null;
+    }
+    const data = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (!data || typeof data !== "object") {
+      return null;
+    }
+    const enabled =
+      data.enabled === true &&
+      data.confirmed === true &&
+      data.requireAuthentication === true &&
+      isValidLanBindAddress(data.bindAddress);
+    return {
+      enabled,
+      bindAddress: normalizeHost(data.bindAddress),
+      raw: data,
+    };
+  } catch (error) {
+    log(`could not read Hub LAN config: ${error.message}`);
+    return null;
+  }
+}
+
+function connectHostForBind(bindAddress) {
+  return bindAddress === "0.0.0.0" ? DEFAULT_HUB_HOST : bindAddress;
+}
+
+// Decides what to ask the Hub to bind. Explicit desktop config/environment
+// wins; otherwise the Hub's own persisted opt-in (written by the Settings page
+// or toggle-lan-access.ps1) is followed so a runtime toggle survives a restart.
+function chooseDesiredLan(resolved, persisted) {
+  if (resolved.requested && resolved.confirmed && resolved.reason === "enabled") {
+    return {
+      lan: true,
+      bindAddress: resolved.bindAddress,
+      connectHost: connectHostForBind(resolved.bindAddress),
+      source: resolved.source,
+      requested: true,
+      confirmed: true,
+      reason: "enabled",
+    };
+  }
+  if (resolved.requested) {
+    return {
+      lan: false,
+      bindAddress: "",
+      connectHost: DEFAULT_HUB_HOST,
+      source: resolved.source,
+      requested: true,
+      confirmed: resolved.confirmed,
+      reason: resolved.reason,
+    };
+  }
+  if (resolved.source === "env-disabled" || resolved.configPresent) {
+    return {
+      lan: false,
+      bindAddress: "",
+      connectHost: DEFAULT_HUB_HOST,
+      source: resolved.source,
+      requested: false,
+      confirmed: false,
+      reason: resolved.source === "env-disabled" ? "env-disabled" : "config-disabled",
+    };
+  }
+  if (persisted && persisted.enabled) {
+    return {
+      lan: true,
+      bindAddress: persisted.bindAddress,
+      connectHost: connectHostForBind(persisted.bindAddress),
+      source: "hub-persisted",
+      requested: true,
+      confirmed: true,
+      reason: "persisted",
+    };
+  }
+  return {
+    lan: false,
+    bindAddress: "",
+    connectHost: DEFAULT_HUB_HOST,
+    source: "default",
+    requested: false,
+    confirmed: false,
+    reason: "default-loopback",
+  };
 }
 
 function delay(milliseconds) {
@@ -292,7 +404,46 @@ function log(message) {
   }
 }
 
-function checkHealth(url) {
+// `/api/v1/auth/status` is public in both modes, so it doubles as the readiness
+// probe for loopback and LAN Hubs (LAN `/api/v1/health` requires a session).
+function fetchHubAuthStatus(url, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const request = http.get(`${url}/api/v1/auth/status`, { timeout: timeoutMs }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 8192) {
+          request.destroy();
+        }
+      });
+      response.on("end", () => {
+        try {
+          const payload = JSON.parse(body);
+          if (response.statusCode === 200 && payload.ok === true && payload.data) {
+            resolve(payload.data);
+            return;
+          }
+        } catch {
+          // Fall through to null.
+        }
+        resolve(null);
+      });
+    });
+    request.on("timeout", () => {
+      request.destroy();
+      resolve(null);
+    });
+    request.on("error", () => resolve(null));
+  });
+}
+
+async function checkHealth(url) {
+  const status = await fetchHubAuthStatus(url, 1500);
+  if (status) {
+    return true;
+  }
+  // Backward compatibility with older Hub builds that only expose /health.
   return new Promise((resolve) => {
     const request = http.get(`${url}/api/v1/health`, { timeout: 1500 }, (response) => {
       let body = "";
@@ -404,12 +555,28 @@ async function pushSelectionToHub(paths) {
     return false;
   }
   try {
-    const token = await fetchHubToken();
-    if (!token) {
-      throw new Error("Local Hub token was not available");
-    }
     const payload = JSON.stringify({ paths });
     const target = new URL(`${hubUrl}/api/v1/selection`);
+    const headers = {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+      Origin: hubUrl,
+    };
+    if (lanAccessState.mode === "lan") {
+      // LAN mode has no embedded page token; reuse the session cookie of the
+      // Electron window (the user has signed in there).
+      const cookie = await getHubSessionCookie();
+      if (!cookie) {
+        throw new Error("LAN session is not available; sign in to the workbench first");
+      }
+      headers.Cookie = `rh_session=${cookie}`;
+    } else {
+      const token = await fetchHubToken();
+      if (!token) {
+        throw new Error("Local Hub token was not available");
+      }
+      headers["X-RH-Token"] = token;
+    }
     await new Promise((resolve, reject) => {
       const request = http.request(
         {
@@ -417,11 +584,7 @@ async function pushSelectionToHub(paths) {
           port: target.port || 80,
           path: target.pathname,
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(payload),
-            "X-RH-Token": token,
-          },
+          headers,
           timeout: 4000,
         },
         (response) => {
@@ -447,6 +610,20 @@ async function pushSelectionToHub(paths) {
   }
 }
 
+async function getHubSessionCookie() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return "";
+  }
+  try {
+    const cookies = await mainWindow.webContents.session.cookies.get({ url: hubUrl });
+    const cookie = cookies.find((entry) => entry.name === "rh_session");
+    return cookie ? cookie.value : "";
+  } catch (error) {
+    log(`could not read LAN session cookie: ${error.message}`);
+    return "";
+  }
+}
+
 async function openWithSelection(paths) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
@@ -460,7 +637,7 @@ async function openWithSelection(paths) {
   log(`workbench loaded after Explorer selection: ${paths.length} path(s)`);
 }
 
-function launchHubProcess(host, launchInfo) {
+function launchHubProcess(host, launchInfo, lanMode) {
   const logDir = getLogDir();
   const stdoutPath = path.join(logDir, "local-hub.stdout.log");
   const stderrPath = path.join(logDir, "local-hub.stderr.log");
@@ -474,18 +651,24 @@ function launchHubProcess(host, launchInfo) {
   const stderr = fs.openSync(stderrPath, "a");
   let child;
   try {
+    const args = [
+      "--host",
+      host,
+      "--port",
+      String(hubPort),
+      "--web-root",
+      launchInfo.webRoot,
+      "--data-dir",
+      launchInfo.dataDir,
+    ];
+    if (lanMode) {
+      args.push("--allow-lan", "--lan-confirm", "ENABLE LAN ACCESS");
+    } else {
+      args.push("--loopback-only");
+    }
     child = spawn(
       launchInfo.exe,
-      [
-        "--host",
-        host,
-        "--port",
-        String(hubPort),
-        "--web-root",
-        launchInfo.webRoot,
-        "--data-dir",
-        launchInfo.dataDir,
-      ],
+      args,
       {
         cwd: launchInfo.cwd,
         windowsHide: true,
@@ -508,7 +691,9 @@ function launchHubProcess(host, launchInfo) {
       ownedHub = null;
     }
   });
-  log(`starting Local Hub pid=${child.pid} host=${host} port=${hubPort} data=${launchInfo.dataDir}`);
+  log(
+    `starting Local Hub pid=${child.pid} host=${host} port=${hubPort} mode=${lanMode ? "lan" : "loopback"} data=${launchInfo.dataDir}`,
+  );
   return { child, stderrPath, stderrOffset };
 }
 
@@ -543,29 +728,149 @@ async function waitForHubReady(launch, timeoutMs = 25000) {
   throw new Error("本机 Hub 启动超时，请查看日志目录。");
 }
 
+async function applyHubStatus(
+  status,
+  { attached = null, manageUrl = true, reloadOnChange = false, fallbackReason = "" } = {},
+) {
+  if (!status) {
+    return null;
+  }
+  const lan = status.mode === "lan";
+  const bindAddress = lan ? String(status.bind_address || "") : "";
+  const previousMode = lanAccessState.mode;
+  const previousBind = lanAccessState.bindAddress;
+  const modeChanged = previousMode !== (lan ? "lan" : "loopback");
+  const bindChanged = previousBind !== bindAddress;
+  const nextHost = lan ? connectHostForBind(bindAddress) : DEFAULT_HUB_HOST;
+  const nextUrl = `http://${nextHost}:${hubPort}`;
+  const urlChanged = nextUrl !== hubUrl;
+  lanAccessState = {
+    ...lanAccessState,
+    attached: attached === null ? lanAccessState.attached : Boolean(attached),
+    mode: lan ? "lan" : "loopback",
+    authRequired: status.auth_required === true,
+    tls: status.tls || "none",
+    tlsProxy: status.tls_proxy === true,
+    bindAddress,
+    effectiveHost: lan ? bindAddress || DEFAULT_HUB_HOST : DEFAULT_HUB_HOST,
+    fallback: lan ? false : Boolean(fallbackReason || lanAccessState.fallback),
+    fallbackReason: lan ? "" : String(fallbackReason || lanAccessState.fallbackReason || ""),
+  };
+  if (manageUrl && !explicitUrl) {
+    hubUrl = nextUrl;
+  }
+  writeLanAccessState();
+  refreshTrayMenu();
+  if (
+    reloadOnChange &&
+    (modeChanged || bindChanged || urlChanged) &&
+    mainWindow &&
+    !mainWindow.isDestroyed()
+  ) {
+    log(
+      `Hub LAN state changed: mode=${lanAccessState.mode} bind=${bindAddress || DEFAULT_HUB_HOST}`,
+    );
+    if (!explicitUrl && urlChanged) {
+      hubUrl = nextUrl;
+      mainWindow
+        .loadURL(hubUrl)
+        .catch((error) => log(`failed to load workbench after LAN change: ${error.message}`));
+    } else {
+      mainWindow.webContents.reload();
+    }
+  }
+  return { modeChanged, bindChanged, urlChanged };
+}
+
+async function syncHubLanState({ attached = null, manageUrl = true, fallbackReason = "" } = {}) {
+  const status = await fetchHubAuthStatus(hubUrl, 2500);
+  if (!status) {
+    return null;
+  }
+  return applyHubStatus(status, { attached, manageUrl, fallbackReason });
+}
+
+function startLanStatePolling() {
+  stopLanStatePolling();
+  lanPollTimer = setInterval(async () => {
+    try {
+      const loopbackUrl = `http://${DEFAULT_HUB_HOST}:${hubPort}`;
+      let status = await fetchHubAuthStatus(hubUrl, 1200);
+      if (!status && hubUrl !== loopbackUrl) {
+        status = await fetchHubAuthStatus(loopbackUrl, 1200);
+      }
+      if (!status) {
+        return;
+      }
+      const lan = status.mode === "lan";
+      const bindAddress = lan ? String(status.bind_address || "") : "";
+      if (
+        (lan ? "lan" : "loopback") !== lanAccessState.mode ||
+        bindAddress !== lanAccessState.bindAddress ||
+        (status.tls || "none") !== lanAccessState.tls ||
+        (status.tls_proxy === true) !== lanAccessState.tlsProxy
+      ) {
+        await applyHubStatus(status, {
+          manageUrl: !explicitUrl,
+          reloadOnChange: true,
+        });
+      }
+    } catch {
+      // Transient errors while the Hub rebinds are expected; the next tick retries.
+    }
+  }, 3000);
+  if (lanPollTimer && typeof lanPollTimer.unref === "function") {
+    lanPollTimer.unref();
+  }
+}
+
+function stopLanStatePolling() {
+  if (lanPollTimer) {
+    clearInterval(lanPollTimer);
+    lanPollTimer = null;
+  }
+}
+
 async function ensureHub() {
   const resolved = resolveLanAccess();
   if (explicitUrl) {
     if (await checkHealth(hubUrl)) {
-      applyLanAccess(resolved, true);
+      applyLanAccess(
+        {
+          ...resolved,
+          lan: false,
+          bindAddress: "",
+          connectHost: DEFAULT_HUB_HOST,
+        },
+        true,
+      );
+      await syncHubLanState({ attached: true, manageUrl: false });
+      startLanStatePolling();
       log(`attached to existing Local Hub at ${hubUrl}`);
       return;
     }
     throw new Error(`无法连接已配置的 RenameHub 服务：${hubUrl}`);
   }
 
-  // Loopback stays the default. Binding 0.0.0.0 still accepts loopback
-  // connections; a specific LAN address requires connecting through it.
-  hubUrl = `http://${resolved.connectHost}:${hubPort}`;
-  if (await checkHealth(hubUrl)) {
-    applyLanAccess(resolved, true);
-    log(`attached to existing Local Hub at ${hubUrl}`);
-    return;
-  }
-
   const launchInfo = getHubLaunchInfo();
   if (!launchInfo) {
     throw new Error("没有配置本机 Hub 启动参数。");
+  }
+  const hubDataDir = launchInfo.dataDir;
+  const persisted = readHubLanConfig(hubDataDir);
+  const desired = {
+    ...chooseDesiredLan(resolved, persisted),
+    configPath: resolved.configPath,
+    configPresent: resolved.configPresent,
+    configError: resolved.configError || "",
+  };
+  hubUrl = `http://${desired.connectHost}:${hubPort}`;
+  if (await checkHealth(hubUrl)) {
+    applyLanAccess(desired, true);
+    await syncHubLanState({ attached: true, manageUrl: true });
+    startLanStatePolling();
+    log(`attached to existing Local Hub at ${hubUrl}`);
+    return;
   }
   if (!fs.existsSync(launchInfo.exe)) {
     throw new Error(
@@ -579,33 +884,49 @@ async function ensureHub() {
   }
 
   fs.mkdirSync(launchInfo.dataDir, { recursive: true });
-  applyLanAccess(resolved, false);
-  let launch = launchHubProcess(resolved.host, launchInfo);
+  applyLanAccess(desired, false);
+  let launch = launchHubProcess(
+    desired.lan ? desired.bindAddress : DEFAULT_HUB_HOST,
+    launchInfo,
+    desired.lan,
+  );
   try {
     await waitForHubReady(launch);
+    await syncHubLanState({ attached: false, manageUrl: true });
+    startLanStatePolling();
     return;
   } catch (error) {
     stopOwnedHub();
-    if (resolved.reason !== "enabled" || resolved.host === DEFAULT_HUB_HOST) {
+    if (!desired.lan) {
       throw error;
     }
-    // The current Hub build only accepts loopback hosts. Do not leave the user
-    // without a workbench: fall back to loopback, record the fallback and warn.
+    // The Hub could not bind the requested LAN address (for example the
+    // address is not assigned to this machine). Never leave the user without a
+    // workbench: fall back to loopback, record the fallback and warn.
     log(
-      `LAN bind on ${resolved.host} failed: ${error.message}; falling back to ${DEFAULT_HUB_HOST}`,
+      `LAN bind on ${desired.bindAddress} failed: ${error.message}; falling back to ${DEFAULT_HUB_HOST}`,
     );
     lanAccessState = {
       ...lanAccessState,
       effectiveHost: DEFAULT_HUB_HOST,
+      mode: "loopback",
+      authRequired: false,
+      bindAddress: "",
       fallback: true,
       fallbackReason: error.message,
     };
     writeLanAccessState();
     refreshTrayMenu();
     hubUrl = `http://${DEFAULT_HUB_HOST}:${hubPort}`;
-    launch = launchHubProcess(DEFAULT_HUB_HOST, launchInfo);
+    launch = launchHubProcess(DEFAULT_HUB_HOST, launchInfo, false);
     try {
       await waitForHubReady(launch);
+      await syncHubLanState({
+        attached: false,
+        manageUrl: true,
+        fallbackReason: error.message,
+      });
+      startLanStatePolling();
     } catch (fallbackError) {
       stopOwnedHub();
       throw fallbackError;
@@ -862,6 +1183,7 @@ if (!hasSingleInstanceLock) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    stopLanStatePolling();
     stopOwnedHub();
   });
 

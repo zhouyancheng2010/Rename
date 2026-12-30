@@ -1,6 +1,8 @@
 add_library(rh_core STATIC
   src/filesystem.cpp
   src/rules.cpp
+  src/sandbox.cpp
+  src/assistant.cpp
   src/planner.cpp
   src/job_store.cpp
   src/local_hub.cpp
@@ -14,6 +16,7 @@ target_compile_features(rh_core PUBLIC cxx_std_20)
 target_include_directories(rh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(rh_core SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 target_include_directories(rh_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(rh_core SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib")
 
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/include/renamehub/version.hpp.in"
@@ -62,17 +65,24 @@ if(BUILD_TESTING)
 
   foreach(extra_test IN ITEMS
       rh_automation_runtime_tests
-      rh_safety_tests)
+      rh_safety_tests
+      rh_script_ai_tests)
     if(extra_test STREQUAL "rh_automation_runtime_tests")
       set(extra_source tests/test_automation_runtime.cpp)
-    else()
+    elseif(extra_test STREQUAL "rh_safety_tests")
       set(extra_source tests/test_safety.cpp)
+    else()
+      set(extra_source tests/test_script_ai.cpp)
     endif()
     add_executable(${extra_test} ${extra_source})
     target_link_libraries(${extra_test} PRIVATE rh_core)
     target_include_directories(${extra_test} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
     add_test(NAME ${extra_test} COMMAND ${extra_test})
   endforeach()
+
+  # RULE-018 remote assistant mock-server tests use the vendored httplib.
+  target_include_directories(rh_script_ai_tests SYSTEM PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib")
 endif()
 
 if(WIN32)

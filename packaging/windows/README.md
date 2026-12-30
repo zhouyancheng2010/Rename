@@ -39,6 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-pack
 - 经典右键默认注册（HKLM，per-machine，见下方“资源管理器右键”）；安装时会先清理 HKLM/HKCU 旧注册再写入新注册，卸载时清理，避免旧版本残留导致 Explorer 加载问题。
 - 卸载流程：`rh-service.exe uninstall`（失败时回退 `sc stop/delete`）→ 结束安装目录下的进程 → 删除 HKLM/HKCU 右键项 → 删除快捷方式、卸载项、`AppPath`、`Software\RenameHubAgent` → 删除安装目录。
 - 卸载默认保留用户数据：`%APPDATA%\RenameHub`、`%LOCALAPPDATA%\RenameHub\data`、`C:\ProgramData\RenameHub\service`（服务日志）。
+- 经典右键当前写入 4 处：`*\shell`、`Directory\shell`、`Directory\Background\shell`（文件夹背景）、`Drive\shell`，均带 `MultiSelectModel=Player`；并随包安装 `RenameHubShellExt.ico` 供菜单图标使用。Windows 11 默认把经典条目放在“显示更多选项”。
 
 ### MSI（RenameHub-<版本>.msi）
 
@@ -64,6 +65,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<安装目录>\scripts\rena
 ```
 
 注意：Windows 11 默认的简化右键菜单可能把经典条目放入“显示更多选项”；卸载安装包也会清理 HKLM/HKCU 两处注册。
+
+### Windows 11 现代（一级）右键菜单（可选）
+
+`packaging/windows/msix/` 提供稀疏 MSIX 包方案（复用现有 `RenameHubShellExt.dll` 与 CLSID，声明文件/文件夹/背景/驱动器现代菜单），配套脚本 `scripts/shell-modern-build.ps1`、`shell-modern-register.ps1`、`shell-modern-verify.ps1`；详见 `MODERN-MENU.md`。当前安装包**默认不自动注册现代菜单**（需要受信任代码签名证书；自签名测试证书只用于验证且不随包发布）。实测：现代菜单端到端 8 PASS/0 FAIL、经典菜单 8 PASS/0 FAIL、Explorer 无崩溃；现代菜单冷启动首次 7–15s（Explorer/AppX 激活开销）。
 
 ### 便携版
 
@@ -99,7 +104,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\renamehub-service.
 - `renamehub.wxs` 已用 WiX 5.0.2 编译通过（最小 stage 语法验证）；检查生成的 MSI 表：`ALLUSERS=1`、`ServiceInstall`/`ServiceControl`（Event 171）、`StopProcesses` 位于 `RemoveFiles` 之前、`ConfigureService` 位于 `InstallServices` 之后、`Registry`/`RemoveRegistry` 行、`File` 行均符合预期。
 - 全量 stage 在 `CompressionLevel="none"` 下完成 MSI 构建（362 MB，65 秒），确认所有真实文件可被 WiX 收集且无重复文件名告警；默认 `high` 压缩由 `wixnative.exe smartcab` 执行，构建耗时明显更长。
 - `renamehub-service.ps1` 已通过 PowerShell 语法解析；`Status` 为只读，`StopProcesses` 仅按安装目录过滤（已在 stage 目录验证不会结束 `build\bin\Release` 下运行中的开发 Hub）。
-- 尚未执行真实安装/卸载（按任务要求留给 lead 统一验证）。
+- 2026-12-30 第 2 轮发布 ops 实测（详见 [UPGRADE-DOWNGRADE.md](UPGRADE-DOWNGRADE.md) 与 `artifacts/release/install-verification/`）：
+  - NSIS 原地 `/S` 覆盖重装（当前安装）：`20261230-184047`，67 PASS / 0 FAIL / 3 SKIP；单卸载项、服务 Running、右键、AppPath、18420、用户数据保留均通过。
+  - NSIS→MSI 切换 + MSI `REINSTALL=ALL REINSTALLMODE=vomus` 同版本重装：`20261230-184712`，78 PASS / 1 FAIL / 2 SKIP；唯一 FAIL 为 NSIS 卸载后安装目录残留 1 文件（F-06，文件名未记录）；MSI 重装前后均单卸载项、服务/右键/版本/18420 通过；降级 SKIP（无旧包）。
+  - MSI 卸载 + 恢复 NSIS + NSIS `/S` 覆盖：`20261230-185558`，78 PASS / 0 FAIL / 1 WARN / 2 SKIP；MSI 卸载日志 `initial-uninstall-msi.log` 已归档；唯一 WARN 为 MSI 卸载后空目录残留（files=0）；最终状态恢复为 NSIS 0.1.0 + 服务 Running + 18420 健康。
+  - 便携/ZIP：`scripts/verify-install-portable.ps1` 对单文件 `/EXTRACT` 与 ZIP 解压版在隔离端口 18432 启动、SPA/Hub/页面/截图校验并清理，结果见 `artifacts/release/portable-verification/`。
+  - 代码签名就绪：`scripts/sign-windows-release.ps1 -Action TestFlow` 用自签名**测试证书**（非正式签名）完成 7 个文件（3 包 + 4 组件）签名/时间戳/链验证/清理，原始包哈希未变，见 [SIGNING.md](SIGNING.md) 与 `artifacts/release/signing-verification/20261230-190519/`。
+  - 真实跨版本升级/降级仍**未测**（无旧包，未伪造）；Win10 22H2 仍**未测**。
 
 ## 限制与风险
 
@@ -109,4 +120,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\renamehub-service.
 - 服务以 LocalSystem 运行，仅用于拉起本机 Hub；实际文件操作由以当前登录用户身份运行的 Hub 执行。服务路径固定在安装目录，移动目录后需重新安装或重新注册。
 - `AppPath` 同时写 HKLM 与当前用户 HKCU；其他用户使用相对 DLL 目录回退解析 `RenameHub.exe`。若由其他管理员卸载，安装用户的 HKCU `AppPath` 可能残留，但不影响功能。
 - 升级/卸载会结束安装目录下的 `RenameHub.exe` 与 `rh-hub.exe`；不会结束其他目录（如开发构建）的 Hub。请先退出 RenameHub 窗口再升级/卸载，避免 MSI FilesInUse 或文件占用。
-- 未做代码签名；正式发布前需要签名证书与时间戳。
+- **未做代码签名**：当前为未签名测试包（`signing.status=unsigned-test`），正式发布前需要受信任证书与时间戳；签名脚本、证书要求、自签名测试流程与验证步骤见 [SIGNING.md](SIGNING.md)。自签名测试证书不是正式发布签名。
+- **NSIS 卸载残留风险**：`20261230-184712` 中 NSIS 卸载后安装目录残留 1 个文件（疑似被 Explorer 加载的 `RenameHubShellExt.dll` 锁定，未证实）；卸载前关闭资源管理器窗口/重启后重试可降低概率，需在最终候选复测。MSI 卸载后可能留下空安装目录（`20261230-185558` WARN）。

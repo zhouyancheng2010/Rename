@@ -1229,9 +1229,10 @@ func TestEnterpriseBackupsRetentionCleanup(t *testing.T) {
 	}
 }
 
-// TestEnterpriseIdentityProvidersConfigOnly verifies the config-only
-// OIDC/SAML/LDAP surface: admin-only, redacted secrets and explicit
-// login_enabled=false.
+// TestEnterpriseIdentityProvidersConfigOnly verifies the provider
+// configuration surface (admin-only, redacted secrets) and that saving a
+// complete, enabled provider flips login_enabled / SSO status to true. The
+// actual login flows are covered by the identity handler tests.
 func TestEnterpriseIdentityProvidersConfigOnly(t *testing.T) {
 	server, backend, adminToken := enterpriseServer(t, nil)
 	operator, operatorToken := addUserAndLogin(t, server, backend, "ssoop", RoleOperator)
@@ -1269,8 +1270,8 @@ func TestEnterpriseIdentityProvidersConfigOnly(t *testing.T) {
 	if config["client_secret"] != "***" || provider["has_secret"] != true || provider["configured"] != true {
 		t.Fatalf("provider secret not redacted: %v", provider)
 	}
-	if provider["login_enabled"] != false {
-		t.Fatalf("login must be reported as not implemented: %v", provider)
+	if provider["login_enabled"] != true {
+		t.Fatalf("configured OIDC provider should report login_enabled=true: %v", provider)
 	}
 	// Re-submitting the redacted placeholder preserves the stored secret.
 	response = performRequest(server, http.MethodPut, "/api/v1/auth/providers/oidc",
@@ -1278,6 +1279,9 @@ func TestEnterpriseIdentityProvidersConfigOnly(t *testing.T) {
 	expectStatus(t, "update oidc with placeholder", response, http.StatusOK)
 	if stored := string(backend.providers["oidc"].Config); !strings.Contains(stored, "top-secret") {
 		t.Fatalf("secret was not preserved: %s", stored)
+	}
+	if provider := decodeData(t, response)["provider"].(map[string]any); provider["login_enabled"] != true {
+		t.Fatalf("configured OIDC provider should report login_enabled=true: %v", provider)
 	}
 	// LDAP and SAML validation.
 	response = performRequest(server, http.MethodPut, "/api/v1/auth/providers/ldap",
@@ -1289,22 +1293,39 @@ func TestEnterpriseIdentityProvidersConfigOnly(t *testing.T) {
 	if provider := decodeData(t, response)["provider"].(map[string]any); provider["config"].(map[string]any)["bind_password"] != "***" {
 		t.Fatalf("ldap bind_password not redacted: %v", provider)
 	}
+	if provider := decodeData(t, response)["provider"].(map[string]any); provider["login_enabled"] != true {
+		t.Fatalf("configured LDAP provider should report login_enabled=true: %v", provider)
+	}
 	response = performRequest(server, http.MethodPut, "/api/v1/auth/providers/saml",
 		mustJSON(t, map[string]any{"config": map[string]any{"entity_id": "renamehub", "sso_url": "https://idp.example.com/sso", "certificate": "-----BEGIN CERTIFICATE-----"}}), adminToken)
 	expectStatus(t, "valid saml config", response, http.StatusOK)
+	if provider := decodeData(t, response)["provider"].(map[string]any); provider["login_enabled"] != true {
+		t.Fatalf("configured SAML provider should report login_enabled=true: %v", provider)
+	}
 
-	// SSO status is readable by staff and explicitly reports login_enabled=false.
+	// SSO status is public (the login page reads it before authentication) and
+	// reports the available login methods.
+	response = performRequest(server, http.MethodGet, "/api/v1/auth/sso/status", "", "")
+	expectStatus(t, "anonymous sso status", response, http.StatusOK)
+	anonymousStatus := decodeData(t, response)
+	if anonymousStatus["login_enabled"] != true || anonymousStatus["local_login_enabled"] != true {
+		t.Fatalf("unexpected anonymous sso status: %v", anonymousStatus)
+	}
 	response = performRequest(server, http.MethodGet, "/api/v1/auth/sso/status", "", operatorToken)
 	expectStatus(t, "sso status", response, http.StatusOK)
 	status := decodeData(t, response)
-	if status["login_enabled"] != false {
-		t.Fatalf("sso status must report login_enabled=false: %v", status)
+	if status["login_enabled"] != true {
+		t.Fatalf("sso status must report login_enabled=true once providers are configured: %v", status)
+	}
+	methods, _ := status["methods"].([]any)
+	if len(methods) != 3 {
+		t.Fatalf("expected oidc/saml/ldap methods, got %v", status["methods"])
 	}
 	if ssoProviders := status["providers"].(map[string]any); ssoProviders["oidc"].(map[string]any)["configured"] != true {
 		t.Fatalf("oidc should be configured: %v", ssoProviders)
 	}
 	if note, _ := status["note"].(string); note == "" {
-		t.Fatal("sso status should include an explicit not-implemented note")
+		t.Fatal("sso status should include an explanatory note")
 	}
 	// Operator cannot modify providers.
 	response = performRequest(server, http.MethodPut, "/api/v1/auth/providers/oidc",
@@ -1313,6 +1334,15 @@ func TestEnterpriseIdentityProvidersConfigOnly(t *testing.T) {
 	// Delete.
 	response = performRequest(server, http.MethodDelete, "/api/v1/auth/providers/oidc", "", adminToken)
 	expectStatus(t, "delete provider", response, http.StatusOK)
+	response = performRequest(server, http.MethodGet, "/api/v1/auth/sso/status", "", "")
+	expectStatus(t, "sso status after delete", response, http.StatusOK)
+	afterDelete := decodeData(t, response)
+	if afterDelete["providers"].(map[string]any)["oidc"].(map[string]any)["login_enabled"] != false {
+		t.Fatalf("deleted provider should report login_enabled=false: %v", afterDelete["providers"])
+	}
+	if methods, _ := afterDelete["methods"].([]any); len(methods) != 2 {
+		t.Fatalf("expected 2 remaining methods, got %v", afterDelete["methods"])
+	}
 	response = performRequest(server, http.MethodDelete, "/api/v1/auth/providers/oidc", "", adminToken)
 	expectStatus(t, "delete missing provider", response, http.StatusNotFound)
 	response = performRequest(server, http.MethodPut, "/api/v1/auth/providers/unknown",

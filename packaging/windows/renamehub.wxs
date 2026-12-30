@@ -81,15 +81,23 @@
       <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
       <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
       <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Name="MultiSelectModel" Type="string" Value="Player" />
       <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
       <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
       <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Name="MultiSelectModel" Type="string" Value="Player" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shell\RenameHub" Name="MultiSelectModel" Type="string" Value="Player" />
       <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Type="string" Value="使用 RenameHub 重命名" />
       <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Name="MUIVerb" Type="string" Value="使用 RenameHub 重命名" />
       <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Name="ExplorerCommandHandler" Type="string" Value="{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Name="MultiSelectModel" Type="string" Value="Player" />
       <RemoveRegistryKey Root="HKLM" Key="Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKLM" Key="Software\Classes\*\shell\RenameHub" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\RenameHub" Action="removeOnUninstall" />
+      <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Directory\Background\shell\RenameHub" Action="removeOnUninstall" />
       <RemoveRegistryKey Root="HKLM" Key="Software\Classes\Drive\shell\RenameHub" Action="removeOnUninstall" />
     </Component>
 

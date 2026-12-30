@@ -2,11 +2,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 生成时间 | 2026-12-30T16:29:36+08:00 |
+| 生成时间 | 2026-12-30T19:44:02+08:00 |
 | 产品版本 | 0.1.0（来源：`VERSION`） |
-| Git 提交 | `d959e8f2be808d244bbcbc279e3aef2e92299244`（2026-12-30T15:07:46+08:00） |
-| 工作区 | 有未提交改动（99 个文件） |
-| 对应 SBOM | `SBOM/cyclonedx.json`（SHA256 `10cc3139814b409d3cb79f2b09b50a7aee093412171d087330e4ffaa9d1733a9`） |
+| Git 提交 | `842e0c0b25ef88106ac595c0750f0db6235f563d`（2026-12-30T18:40:00+08:00） |
+| 工作区 | 有未提交改动（95 个文件） |
+| 对应 SBOM | `SBOM/cyclonedx.json`（SHA256 `6e803c36d4d5769e7a98b2b90b5643311198b30058f6b33d2cdccd65242b4d55`） |
 | 审查状态 | **草稿，未经法务复核；不构成法律意见或合规结论** |
 | 生成脚本 | `scripts/release-sbom.ps1`（只读本地文件，不联网，不读取 `.env`/含部署口令文件） |
 
@@ -18,7 +18,7 @@
 
 | 类别 | 组件数 | 许可证状态/说明 |
 |---|---:|---|
-| 本产品组件（含安装包/Docker 包） | 11 | 项目自身未声明 LICENSE；按未声明/NOASSERTION 处理，需法务确认产品许可条款 |
+| 本产品组件（含安装包/Docker 包） | 12 | 项目自身未声明 LICENSE；按未声明/NOASSERTION 处理，需法务确认产品许可条款 |
 | C++ 第三方头文件 | 3 | MIT（已核对本地 LICENSE 文件）；doctest 仅测试用、不随包分发 |
 | 派生数据（拼音表） | 1 | 上游 pypinyin 0.56.0 报告为 MIT，但仓库未附许可证原文；**需确认并补充声明** |
 | Windows SDK 系统组件（winsqlite3） | 1 | 系统组件、不随包分发；需确认 Microsoft SDK 条款 |
@@ -44,17 +44,18 @@
 
 | 组件 | 版本 | 角色 | 路径/产物 | SHA256 | 许可证 | 备注 |
 |---|---|---|---|---|---|---|
-| RenameHub central control plane (Go rh-server) | 0.1.0 | control-plane | `build/bin/control-plane/` | `4b1f9678085d13c93ba5edeabcbeaa24b1b6a2ea24f54738fcb186be5caa1e0e` | NOASSERTION（项目未声明） | First-party component; product license not declared. Docker image digest is listed separately. |
+| RenameHub central control plane (Go rh-server) | 0.1.0 | control-plane | `build/bin/control-plane/` | `245b19ffd173b17c835a6d7361b93bed374e9d0fd157a325b3bd6023503c388d` | NOASSERTION（项目未声明） | First-party component; product license not declared. Docker image digest is listed separately. |
 | RenameHub desktop shell (Electron) | 0.1.0 | desktop-shell | `apps/desktop` | — | NOASSERTION（项目未声明） | First-party source; Electron runtime and Chromium are listed separately. |
 | RenameHub Docker/Web bundle (images tar + Synology compose) | 0.1.0 | docker-web-bundle | `artifacts/docker-synology/renamehub-docker-0.1.0` | `b2871f129d919200af1ad5fa0fcdacaa4098322dc677ae51c3e2425a3c891e32` | NOASSERTION（项目未声明） | docker-compose.yml and DEPLOY-NOTES.txt contain generated deployment passwords. They are hashed only, never copied into this SBOM, and must NOT be uploaded to the acceptance platform; deliver a redacted/no-secret template instead. |
-| RenameHub Local Hub (C++ engine + HTTP hub) | 0.1.0 | hub | `build/bin/Release/rh-hub.exe` | `2345ba005a9967dab9fa8b69dd6c37a55789314e0904e23f3ba5c801efb54412` | NOASSERTION（项目未声明） | First-party component. No project LICENSE file is present in the repository; product licensing terms must be confirmed by legal review. |
-| RenameHub MSI installer | 0.1.0 | installer-msi | `artifacts/win/RenameHub-0.1.0.msi` | `2e0a74a9471fcbfa41bc5a337bf68dd5a533521b9583a4a213ce10a86c06fb41` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHub NSIS installer (setup.exe) | 0.1.0 | installer-nsis | `artifacts/win/RenameHub-0.1.0-setup.exe` | `0592be171669e8ba86a129ed63af08babaf2d1a9be8cbc9daa6ea7b8febd501c` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHub single-file portable (portable.exe) | 0.1.0 | installer-portable-single | `artifacts/win/RenameHub-0.1.0-portable.exe` | `86158d698597241de535ab38b9733bbc794ee493a0f779936d2075a33eda4931` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHub ZIP portable | 0.1.0 | installer-portable-zip | `artifacts/win/RenameHub-0.1.0-win-x64-portable.zip` | `4b0070de8b0101fd2078118eb85c473149fd8cf8e9f92e4da4d8cda5aa1269f5` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHubAgent Windows service (rh-service) | 0.1.0 | service | `build/bin/Release/rh-service.exe` | `da36ff0114f1d834698fddd35bfcc0b03934c0d3813ba51af096a69143bde930` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
-| RenameHubShellExt (classic Explorer context menu) | 0.1.0 | shell-extension | `build/bin/Release/RenameHubShellExt.dll` | `a69d6992425fa5542b978208d96b4eb27037e270405340a2bf42dd26db4b359b` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
-| RenameHub web workbench (Vue 3 SPA) | 0.1.0 | web-spa | `apps/web/dist` | `f64ee73839df240476d5a2e94afd60222cd547907de587f4a6bdfc99c819eb5e` | NOASSERTION（项目未声明） | First-party component; built assets under apps/web/dist; product license not declared. |
+| RenameHub Local Hub (C++ engine + HTTP hub) | 0.1.0 | hub | `build/bin/Release/rh-hub.exe` | `f710bbda547f204f63ca931e70f7fe91ca8c12e2992fb0851cdc1ba9e4abb27e` | NOASSERTION（项目未声明） | First-party component. No project LICENSE file is present in the repository; product licensing terms must be confirmed by legal review. |
+| RenameHub MSI installer | 0.1.0 | installer-msi | `artifacts/win/RenameHub-0.1.0.msi` | `9f7fd179a119d3faf1e101ff0ae81951eb873c571421707bd379944b1e9f89ac` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHub NSIS installer (setup.exe) | 0.1.0 | installer-nsis | `artifacts/win/RenameHub-0.1.0-setup.exe` | `15d976dcd86fd0ea3071c9bd15ff143021c8bf208b284579ed19018e274ff2ef` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHub single-file portable (portable.exe) | 0.1.0 | installer-portable-single | `artifacts/win/RenameHub-0.1.0-portable.exe` | `0d19d822e3cc37a5859a557054a864215ce5c065cd6021bed14793d1341c73b6` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHub ZIP portable | 0.1.0 | installer-portable-zip | `artifacts/win/RenameHub-0.1.0-win-x64-portable.zip` | `ecb078b506c88e98bd3a2ad1e0e328cb58d4c3935138447d1f018449e9fd67ff` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHubAgent Windows service (rh-service) | 0.1.0 | service | `build/bin/Release/rh-service.exe` | `41ea61c55a1016941c573f4e577ab858a16431d7e1062215f0b9d6bee01c7428` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
+| RenameHubShellExt (classic Explorer context menu) | 0.1.0 | shell-extension | `build/bin/Release/RenameHubShellExt.dll` | `bbb3cb2d5d36c44678740b373c268a1745f3a5de3e3668c7e4c9e8f7febdfb49` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
+| RenameHub first-party source inventory (round-1 modules, scripts and packaging) | 0.1.0 | source-inventory | `engine/src; engine/include; services/control-plane; apps/web/src; apps/desktop; scripts; packaging` | — | NOASSERTION（项目未声明） | Source inventory for traceability; not a build artifact and not distributed in the packages. |
+| RenameHub web workbench (Vue 3 SPA) | 0.1.0 | web-spa | `apps/web/dist` | `8a24b72efc880c0f726396fb4095eb185a949ce01b6de7795cfd2e73115e737c` | NOASSERTION（项目未声明） | First-party component; built assets under apps/web/dist; product license not declared. |
 
 > 安装包与 Docker 包的完整 SHA256、大小、构建时间与来源见 `artifacts/release/release-manifest.json`。`docker-compose.yml` 与 `DEPLOY-NOTES.txt` 含部署口令，**不随本清单分发**，仅记录哈希。
 
@@ -279,4 +280,4 @@
 
 ---
 
-_本文件由 `scripts/release-sbom.ps1` 于 2026-12-30T16:29:36+08:00 自动生成；基于本地文件与元数据，不构成法律意见。_
+_本文件由 `scripts/release-sbom.ps1` 于 2026-12-30T19:44:02+08:00 自动生成；基于本地文件与元数据，不构成法律意见。_

@@ -183,6 +183,9 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 			"could not create agent")
 		return
 	}
+	if !s.enforceLicenseLimit(w, r, actor, "agents") {
+		return
+	}
 	rawCode, codeHash, codePrefix, err := auth.NewAgentRegistrationCode()
 	if err != nil {
 		slog.Error("agent registration code generation failed", "error", err)
@@ -301,6 +304,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 				"registration root is outside the agent's allowed path scope: "+denied.Path)
 			return
 		}
+	}
+	// Registering an agent activates an endpoint; enforce the endpoint limit
+	// before consuming the one-time registration code.
+	if !s.enforceLicenseLimit(w, r, store.User{}, "endpoints") {
+		return
 	}
 	rawToken, tokenHash, tokenPrefix, err := auth.NewAgentToken()
 	if err != nil {

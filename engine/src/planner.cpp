@@ -186,6 +186,8 @@ FilterMatch MatchesFilters(const FsPath& source, const std::string& name,
   return FilterMatch::Matched;
 }
 
+std::string FoldComponentKey(const std::string& value);
+
 std::string NormalizePathKey(const FsPath& path) {
   std::string key = PathToUtf8(path.lexically_normal());
   // Treat \\?\C:\x and C:\x (and \\?\UNC\server\share and \\server\share) as
@@ -202,12 +204,107 @@ std::string NormalizePathKey(const FsPath& path) {
   }
   // Windows paths are case-insensitive; fold with the same Unicode-aware
   // mapping NTFS uses instead of ASCII-only lowercasing.
-  key = FoldCaseKey(key);
+  key = FoldComponentKey(key);
   while (key.size() > 3 && (key.back() == '\\' || key.back() == '/')) {
     key.pop_back();
   }
   return key;
 }
+
+// Shared by NormalizePathKey and the target-directory existence cache. ASCII
+// paths are the common case for large batches; folding them in place avoids
+// the LCMapStringEx round-trip (UTF-8 -> UTF-16 -> LCMapStringEx -> UTF-8) that
+// FoldCaseKey performs per component.
+std::string FoldComponentKey(const std::string& value) {
+  bool ascii = true;
+  for (const char ch : value) {
+    if (static_cast<unsigned char>(ch) >= 0x80) {
+      ascii = false;
+      break;
+    }
+  }
+  if (!ascii) {
+    return FoldCaseKey(value);
+  }
+  std::string folded = value;
+  for (char& ch : folded) {
+    if (ch >= 'a' && ch <= 'z') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    }
+  }
+  return folded;
+}
+
+// Cache of directory-entry names used for target-existence checks. For a
+// flat directory holding thousands of files, one FindFirstFile/FindNextFile
+// pass replaces thousands of individual GetFileAttributesW calls (each of
+// which can be intercepted by real-time antivirus filters). The cache is
+// built lazily on the second lookup for a directory so directories with one
+// or two items never pay for an enumeration.
+class TargetExistenceCache {
+ public:
+  bool Exists(const FsPath& targetParent, const std::string& targetName,
+              const FsPath& targetPath) {
+    const std::string parentKey = PathToUtf8(targetParent);
+    DirState& state = directories_[parentKey];
+    if (state.disabled) {
+      return PathExists(targetPath);
+    }
+    if (!state.built) {
+      ++state.lookups;
+      if (state.lookups < 2 || builtCount_ >= kMaxCachedDirectories) {
+        if (state.lookups >= 2) {
+          state.disabled = true;
+        }
+        return PathExists(targetPath);
+      }
+      Build(targetParent, state);
+      if (!state.built) {
+        state.disabled = true;
+        return PathExists(targetPath);
+      }
+      ++builtCount_;
+    }
+    return state.names.find(FoldComponentKey(targetName)) !=
+           state.names.end();
+  }
+
+ private:
+  struct DirState {
+    int lookups = 0;
+    bool built = false;
+    bool disabled = false;
+    std::unordered_set<std::string> names;
+  };
+
+  static constexpr std::size_t kMaxCachedDirectories = 8;
+  static constexpr std::size_t kMaxCachedEntries = 1000000;
+
+  void Build(const FsPath& directory, DirState& state) {
+    std::error_code ec;
+    std::filesystem::directory_iterator iterator(directory, ec);
+    if (ec) {
+      return;
+    }
+    try {
+      for (const auto& entry : iterator) {
+        if (state.names.size() >= kMaxCachedEntries) {
+          state.names.clear();
+          return;
+        }
+        state.names.insert(
+            FoldComponentKey(PathToUtf8(entry.path().filename())));
+      }
+    } catch (...) {
+      state.names.clear();
+      return;
+    }
+    state.built = true;
+  }
+
+  std::unordered_map<std::string, DirState> directories_;
+  std::size_t builtCount_ = 0;
+};
 
 bool IsInsideDirectory(const FsPath& candidate, const FsPath& parent) {
   const std::string candidateKey = NormalizePathKey(candidate);
@@ -259,6 +356,8 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       !toDirectory ||
       (!output.dir.empty() && IsAbsoluteUtf8(output.dir) &&
        PathExists(outputDir) && IsDirectory(outputDir));
+  TargetExistenceCache targetCache;
+  std::unordered_map<std::string, std::vector<std::size_t>> readyBuckets;
   for (std::size_t index = 0; index < sources.size(); ++index) {
     PlanItem item;
     item.index = index;
@@ -287,25 +386,28 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       continue;
     }
     const FsPath sourcePath = Utf8ToPath(item.source);
-    if (!PathExists(sourcePath)) {
+    // One handle open yields existence, type, reparse flag and the identity
+    // that execution later verifies. The previous code issued four
+    // GetFileAttributesW calls plus a CreateFileW for every item, which
+    // dominated preview latency on large lists under real-time AV filtering.
+    const std::optional<FileIdentity> identity = GetFileIdentity(sourcePath);
+    if (!identity.has_value()) {
       item.state = PlanState::Error;
-      item.code = "not_found";
-      item.message = "source path does not exist";
+      if (!PathExists(sourcePath)) {
+        item.code = "not_found";
+        item.message = "source path does not exist";
+      } else {
+        item.code = "identity_failed";
+        item.message = "could not read source file identity";
+      }
       plan.items.push_back(std::move(item));
       continue;
     }
-    const bool isDirectory = IsDirectory(sourcePath);
+    const bool isDirectory = (identity->attributes & 0x10U) != 0;
     if (isDirectory && !allow_directories) {
       item.state = PlanState::Error;
       item.code = "unsupported_directory";
       item.message = "directory rename is not supported in M0";
-      plan.items.push_back(std::move(item));
-      continue;
-    }
-    if (!isDirectory && !IsRegularFile(sourcePath)) {
-      item.state = PlanState::Error;
-      item.code = "unsupported_source";
-      item.message = "source is not a regular file";
       plan.items.push_back(std::move(item));
       continue;
     }
@@ -326,7 +428,7 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
     // Reparse points are safe to rename in place (only the link entry moves).
     // Copying them would follow or duplicate the link target, and moving them
     // across volumes would fall back to copying, so refuse both explicitly.
-    if (IsReparsePoint(sourcePath)) {
+    if ((identity->attributes & 0x400U) != 0) {
       const bool crossVolumeMove =
           output.mode == "move" && !SameVolume(sourcePath, outputDir);
       if (output.mode == "copy" || crossVolumeMove) {
@@ -361,14 +463,6 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
         plan.items.push_back(std::move(item));
         continue;
       }
-    }
-    const std::optional<FileIdentity> identity = GetFileIdentity(sourcePath);
-    if (!identity.has_value()) {
-      item.state = PlanState::Error;
-      item.code = "identity_failed";
-      item.message = "could not read source file identity";
-      plan.items.push_back(std::move(item));
-      continue;
     }
     item.identity = *identity;
     item.has_identity = true;
@@ -428,8 +522,8 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
     const FsPath targetPath = targetParent / Utf8ToPath(item.new_name);
     const bool changed =
         overrideApplied ? (effectiveName != item.old_name) : outcome.changed;
-    if (!changed &&
-        NormalizePathKey(targetPath) == NormalizePathKey(sourcePath)) {
+    const std::string sourceKey = NormalizePathKey(sourcePath);
+    if (!changed && NormalizePathKey(targetPath) == sourceKey) {
       item.state = PlanState::Unchanged;
       item.target = item.source;
       plan.items.push_back(std::move(item));
@@ -445,7 +539,10 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       plan.items.push_back(std::move(item));
       continue;
     }
-    if (!PathExists(targetParent) || !IsDirectory(targetParent)) {
+    // For in-place renames the source already exists, so its parent is a
+    // directory; for move/copy the output directory was validated above.
+    // Only a root-level source (empty parent) can still miss a target parent.
+    if (targetParent.empty()) {
       item.state = PlanState::Error;
       item.code = "target_parent_missing";
       item.message = "target parent directory does not exist";
@@ -453,8 +550,8 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       continue;
     }
     const std::string targetKey = NormalizePathKey(targetPath);
-    const std::string sourceKey = NormalizePathKey(sourcePath);
-    const bool targetExists = PathExists(targetPath);
+    const bool targetExists =
+        targetCache.Exists(targetParent, item.new_name, targetPath);
     // Case-only rename: on a case-insensitive volume the target "exists" but
     // it is the very same directory entry. Detect it via identity so it is
     // planned as a rename instead of a target_exists conflict.
@@ -490,7 +587,7 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
           const FsPath candidatePath = targetParent / Utf8ToPath(candidate);
           const std::string candidateKey = NormalizePathKey(candidatePath);
           std::string candidateLengthReason;
-          if (!PathExists(candidatePath) &&
+          if (!targetCache.Exists(targetParent, candidate, candidatePath) &&
               ValidatePathLengthUtf8(PathToUtf8(candidatePath),
                                      candidateLengthReason) &&
               reservedTargets.find(candidateKey) == reservedTargets.end()) {
@@ -500,6 +597,7 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
             item.code = "target_suffixed";
             item.message = "target already exists; added a numeric suffix";
             reservedTargets.insert(candidateKey);
+            readyBuckets[candidateKey].push_back(plan.items.size());
             resolved = true;
             break;
           }
@@ -520,6 +618,7 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
         item.code = "target_exists_replace";
         item.message = "target will be backed up and replaced";
         reservedTargets.insert(targetKey);
+        readyBuckets[targetKey].push_back(plan.items.size());
         plan.items.push_back(std::move(item));
         continue;
       }
@@ -535,26 +634,16 @@ Plan BuildPlan(const std::vector<std::string>& sources, const RuleSet& rules,
       item.code = "case_only_rename";
       item.message = "rename changes letter case only";
     }
+    readyBuckets[targetKey].push_back(plan.items.size());
     plan.items.push_back(std::move(item));
   }
 
-  std::unordered_map<std::string, std::vector<std::size_t>> targetBuckets;
-  for (std::size_t index = 0; index < plan.items.size(); ++index) {
-    if (plan.items[index].target.empty()) {
-      continue;
-    }
-    targetBuckets[NormalizePathKey(Utf8ToPath(plan.items[index].target))]
-        .push_back(index);
-  }
-  for (const auto& [target, indices] : targetBuckets) {
+  // Only Ready items were added to readyBuckets while planning, so the
+  // duplicate-target pass needs no second NormalizePathKey sweep over the
+  // whole plan.
+  for (const auto& [target, indices] : readyBuckets) {
     (void)target;
-    std::size_t readyCount = 0;
-    for (const std::size_t index : indices) {
-      if (plan.items[index].state == PlanState::Ready) {
-        ++readyCount;
-      }
-    }
-    if (readyCount > 1) {
+    if (indices.size() > 1) {
       for (const std::size_t index : indices) {
         if (plan.items[index].state == PlanState::Ready) {
           plan.items[index].state = PlanState::Conflict;

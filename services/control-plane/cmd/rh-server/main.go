@@ -221,6 +221,9 @@ func run() int {
 		LicenseEd25519PublicKey: cfg.LicenseEd25519PublicKey,
 		MFAIssuer:             cfg.MFAIssuer,
 		MFAChallengeTTL:       cfg.MFAChallengeTTL,
+		MFAEncryptionKey:      cfg.MFAEncryptionKey,
+		MFARequiredRoles:      cfg.MFARequiredRoles,
+		SSOExchangeTTL:        cfg.SSOExchangeTTL,
 	})
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -239,7 +242,10 @@ func run() int {
 			"agent_registration_ttl_hours", int(cfg.AgentRegistrationTTL.Hours()),
 			"registration_enabled", cfg.AllowSelfRegistration,
 			"backup_dir", backupDir,
-			"license_verification_configured", cfg.LicenseHMACSecret != "" || cfg.LicenseEd25519PublicKey != "")
+			"license_verification_configured", cfg.LicenseHMACSecret != "" || cfg.LicenseEd25519PublicKey != "",
+			"mfa_secret_encryption_configured", cfg.MFAEncryptionKey != "",
+			"mfa_required_roles", strings.Join(cfg.MFARequiredRoles, ","),
+			"sso_exchange_ttl_seconds", int(cfg.SSOExchangeTTL.Seconds()))
 		errorChannel <- server.ListenAndServe()
 	}()
 

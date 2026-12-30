@@ -91,10 +91,58 @@
               </button>
             </form>
 
-            <div class="login-links">
+            <form id="mfaForm" class="mfa-step" hidden novalidate>
+              <p class="mfa-hint" id="mfaHint">该账号已启用两步验证。请输入身份验证器中的 6 位动态码，或使用一次性恢复码。</p>
+              <label class="field" for="mfaCode">
+                <span class="field-label" id="mfaCodeLabel">动态码</span>
+                <span class="input-wrap">
+                  <input id="mfaCode" name="mfa_code" type="text" inputmode="text" autocomplete="one-time-code" placeholder="6 位动态码" spellcheck="false" />
+                </span>
+              </label>
+              <label class="remember" for="mfaRecoveryMode">
+                <input id="mfaRecoveryMode" type="checkbox" />
+                <span>使用一次性恢复码</span>
+              </label>
+              <button type="submit" class="btn btn-primary btn-block" id="mfaSubmit">
+                <span class="btn-spinner" id="mfaSpinner" hidden></span>
+                <span id="mfaSubmitText">验证并登录</span>
+              </button>
+              <button type="button" class="btn-link mfa-back" id="mfaBack">返回重新登录</button>
+            </form>
+
+            <div class="login-links" id="loginLinks">
               <button type="button" class="btn-link" id="openRegister" hidden>注册账号</button>
               <span class="login-links-sep" id="loginLinksSep" hidden>·</span>
               <button type="button" class="btn-link" id="openRecover">忘记密码？</button>
+            </div>
+
+            <div class="sso-section" id="ssoSection" hidden>
+              <div class="login-divider"><span>或使用企业账号登录</span></div>
+              <div class="sso-buttons">
+                <a class="btn btn-block sso-btn" id="ssoOidc" href="/api/v1/auth/oidc/login" hidden>使用 OIDC 单点登录</a>
+                <a class="btn btn-block sso-btn" id="ssoSaml" href="/api/v1/auth/saml/login" hidden>使用 SAML 单点登录</a>
+                <button type="button" class="btn btn-block sso-btn" id="ssoLdapToggle" hidden>使用 LDAP / AD 账号登录</button>
+              </div>
+              <form id="ldapForm" class="sso-ldap" hidden novalidate>
+                <label class="field" for="ldapUsername">
+                  <span class="field-label">LDAP 账号</span>
+                  <span class="input-wrap">
+                    <input id="ldapUsername" name="ldap_username" type="text" autocomplete="username" placeholder="目录账号或邮箱" spellcheck="false" />
+                  </span>
+                </label>
+                <label class="field" for="ldapPassword">
+                  <span class="field-label">LDAP 口令</span>
+                  <span class="input-wrap">
+                    <input id="ldapPassword" name="ldap_password" type="password" autocomplete="current-password" placeholder="目录口令" />
+                  </span>
+                </label>
+                <button type="submit" class="btn btn-primary btn-block" id="ldapSubmit">
+                  <span class="btn-spinner" id="ldapSpinner" hidden></span>
+                  <span id="ldapSubmitText">LDAP 登录</span>
+                </button>
+                <button type="button" class="btn-link mfa-back" id="ldapCancel">取消</button>
+              </form>
+              <p class="sso-note" id="ssoNote" hidden>单点登录由管理员在控制台配置；登录失败不会显示具体原因。</p>
             </div>
 
             <p class="login-note">
@@ -254,6 +302,12 @@
                 <span class="health-dot"></span>
                 <span id="consoleHealthText">正在连接</span>
               </span>
+              <button type="button" class="btn btn-sm" id="openSecurity" title="MFA、恢复码与登录安全">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M12 3 4.5 6v5.2c0 4.4 3.1 8.5 7.5 9.8 4.4-1.3 7.5-5.4 7.5-9.8V6L12 3Z" />
+                </svg>
+                安全设置
+              </button>
               <a class="btn btn-primary btn-sm" id="openWorkbench" href="http://127.0.0.1:18420/#/files" target="_blank" rel="noopener">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M5 12h13M13 6l6 6-6 6" />
@@ -264,6 +318,11 @@
           </header>
 
           <main class="cp-page">
+            <div class="inline-alert alert alert-warning" id="mfaBanner" role="alert" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7.5v5.5M12 16.4v.2" /></svg>
+              <span id="mfaBannerText">当前角色要求启用两步验证（MFA）。在完成绑定前，业务接口将被限制访问。</span>
+              <button type="button" class="btn btn-sm" id="mfaBannerAction">立即启用</button>
+            </div>
             <div class="page-error" id="pageError" role="alert" hidden>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />
@@ -806,6 +865,10 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
                 </button>
               </div>
+              <div class="hint-bar">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8v.2" /></svg>
+                <span>恢复需管理员二次确认（核对 SHA256）或已批准的四眼审批；恢复前自动创建安全备份，仅恢复元数据表，不覆盖审计哈希链。审计事件永不物理删除，可按组织导出：报表页选择“审计”并指定组织。</span>
+              </div>
               <div class="stack">
                 <section class="card">
                   <div class="card-head"><h2>备份列表</h2></div>
@@ -886,10 +949,22 @@
                   <ul class="note-list">
                     <li>控制台提供多角色登录（管理员、运维、审计员）、会话管理、审计哈希链与 Agent 管理。</li>
                     <li>企业功能页（组织、审批、任务、规则与模板、许可证、报表、备份）按角色显示；仅管理员可执行写操作，运维与审计员只读。</li>
+                    <li>支持 OIDC / SAML 单点登录与 LDAP / AD 账号登录；单点登录账号默认按运维角色自动建号（可在提供方配置中关闭或改为审计员）。</li>
+                    <li>两步验证支持 TOTP 动态码与一次性恢复码；可通过右上角“安全设置”绑定、重置恢复码或停用。TOTP 密钥在配置 <code>RH_MFA_ENCRYPTION_KEY</code> 后以 AES-GCM 加密存储。</li>
+                    <li>WebAuthn / Passkey 在本版本仅提供数据模型与只读接口，尚未启用登录验证；请使用 TOTP 或恢复码。</li>
                     <li>文件重命名由 Windows 电脑上的 RenameHub 本机工作台执行，文件内容不出本机。</li>
                     <li>管理员的关键操作会追加写入带哈希链的审计日志，可在审计页校验完整性。</li>
                     <li>Agent 使用一次性注册码换取令牌，管理员可随时吊销；当前版本未实现 mTLS。</li>
                   </ul>
+                </section>
+                <section class="card">
+                  <div class="card-head"><h2>身份与登录安全</h2></div>
+                  <dl class="kv">
+                    <div><dt>单点登录</dt><dd id="sysSso">—</dd></div>
+                    <div><dt>MFA 强制策略</dt><dd id="sysMfaPolicy">—</dd></div>
+                    <div><dt>MFA 密钥加密</dt><dd id="sysMfaEncryption">—</dd></div>
+                    <div><dt>WebAuthn</dt><dd id="sysWebauthn">—</dd></div>
+                  </dl>
                 </section>
               </div>
             </section>

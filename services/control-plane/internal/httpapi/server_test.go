@@ -48,6 +48,11 @@ type fakeStore struct {
 	mfa             map[string]store.MFACredential
 	mfaChallenges   map[string]store.MFAChallenge
 	providers       map[string]store.AuthProvider
+	ssoStates       map[string]store.SSOState
+	ssoCodes        map[string]store.SSOExchangeCode
+	recoveryCodes   map[string][]fakeRecoveryCode
+	webauthn        map[string][]store.WebAuthnCredential
+	restoredTables  map[string]int
 }
 
 type fakeSession struct {

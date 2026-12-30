@@ -76,18 +76,26 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "RenameHub"
   WriteRegStr ${ROOT} "Software\Classes\*\shell\RenameHub" "" "${VERB_TITLE}"
   WriteRegStr ${ROOT} "Software\Classes\*\shell\RenameHub" "MUIVerb" "${VERB_TITLE}"
   WriteRegStr ${ROOT} "Software\Classes\*\shell\RenameHub" "ExplorerCommandHandler" "${SHELL_EXT_CLSID}"
+  WriteRegStr ${ROOT} "Software\Classes\*\shell\RenameHub" "MultiSelectModel" "Player"
   WriteRegStr ${ROOT} "Software\Classes\Directory\shell\RenameHub" "" "${VERB_TITLE}"
   WriteRegStr ${ROOT} "Software\Classes\Directory\shell\RenameHub" "MUIVerb" "${VERB_TITLE}"
   WriteRegStr ${ROOT} "Software\Classes\Directory\shell\RenameHub" "ExplorerCommandHandler" "${SHELL_EXT_CLSID}"
+  WriteRegStr ${ROOT} "Software\Classes\Directory\shell\RenameHub" "MultiSelectModel" "Player"
+  WriteRegStr ${ROOT} "Software\Classes\Directory\Background\shell\RenameHub" "" "${VERB_TITLE}"
+  WriteRegStr ${ROOT} "Software\Classes\Directory\Background\shell\RenameHub" "MUIVerb" "${VERB_TITLE}"
+  WriteRegStr ${ROOT} "Software\Classes\Directory\Background\shell\RenameHub" "ExplorerCommandHandler" "${SHELL_EXT_CLSID}"
+  WriteRegStr ${ROOT} "Software\Classes\Directory\Background\shell\RenameHub" "MultiSelectModel" "Player"
   WriteRegStr ${ROOT} "Software\Classes\Drive\shell\RenameHub" "" "${VERB_TITLE}"
   WriteRegStr ${ROOT} "Software\Classes\Drive\shell\RenameHub" "MUIVerb" "${VERB_TITLE}"
   WriteRegStr ${ROOT} "Software\Classes\Drive\shell\RenameHub" "ExplorerCommandHandler" "${SHELL_EXT_CLSID}"
+  WriteRegStr ${ROOT} "Software\Classes\Drive\shell\RenameHub" "MultiSelectModel" "Player"
 !macroend
 
 !macro UnregisterContextMenuKeys ROOT
   DeleteRegKey ${ROOT} "Software\Classes\CLSID\${SHELL_EXT_CLSID}"
   DeleteRegKey ${ROOT} "Software\Classes\*\shell\RenameHub"
   DeleteRegKey ${ROOT} "Software\Classes\Directory\shell\RenameHub"
+  DeleteRegKey ${ROOT} "Software\Classes\Directory\Background\shell\RenameHub"
   DeleteRegKey ${ROOT} "Software\Classes\Drive\shell\RenameHub"
 !macroend
 

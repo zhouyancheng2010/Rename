@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -170,6 +171,119 @@ func licensePayload(state *licenseState) map[string]any {
 	}
 }
 
+// licenseLimitNames maps the license limit keys to the stable error codes and
+// resource labels used by enforcement.
+var licenseLimitNames = []struct {
+	key      string
+	code     string
+	resource string
+}{
+	{"seats", "license_seat_limit_exceeded", "user account"},
+	{"agents", "license_agent_limit_exceeded", "agent"},
+	{"endpoints", "license_endpoint_limit_exceeded", "agent endpoint"},
+}
+
+func licenseLimits(state *licenseState) map[string]int {
+	if state == nil || !state.Present {
+		return map[string]int{"seats": 0, "agents": 0, "endpoints": 0}
+	}
+	return map[string]int{
+		"seats":     state.Doc.Limits.Seats,
+		"agents":    state.Doc.Limits.Agents,
+		"endpoints": state.Doc.Limits.Endpoints,
+	}
+}
+
+func licenseUsageValues(usage store.LicenseUsage) map[string]int {
+	return map[string]int{"seats": usage.Seats, "agents": usage.Agents, "endpoints": usage.Endpoints}
+}
+
+// enrichLicensePayload adds current usage and per-limit enforcement details to
+// the license payload. Limits are only enforced while the license is valid
+// (signature valid and not expired): an expired license restricts new tasks
+// only, never seats/agents/endpoints. A limit of 0 means unlimited.
+func (s *Server) enrichLicensePayload(ctx context.Context, state *licenseState) map[string]any {
+	payload := licensePayload(state)
+	usage, err := s.store.LicenseUsage(ctx)
+	if err != nil {
+		slog.Warn("could not compute license usage", "error", err)
+		return payload
+	}
+	payload["usage"] = usage
+	limits := licenseLimits(state)
+	used := licenseUsageValues(usage)
+	exceeded := make([]string, 0, len(licenseLimitNames))
+	enforcementLimits := make(map[string]any, len(licenseLimitNames))
+	for _, entry := range licenseLimitNames {
+		limit := limits[entry.key]
+		enforced := state.Present && state.Valid && limit > 0
+		reached := enforced && used[entry.key] >= limit
+		if reached {
+			exceeded = append(exceeded, entry.key)
+		}
+		enforcementLimits[entry.key] = map[string]any{
+			"limit":    limit,
+			"used":     used[entry.key],
+			"enforced": enforced,
+			"exceeded": reached,
+		}
+	}
+	payload["limits_exceeded"] = exceeded
+	if enforcement, ok := payload["enforcement"].(map[string]any); ok {
+		enforcement["limits"] = enforcementLimits
+	}
+	return payload
+}
+
+// enforceLicenseLimit checks a seat/agent/endpoint limit before a resource is
+// created. It returns true when the operation may proceed. Expired or
+// unlicensed deployments are not limited here (expiry only blocks new tasks).
+func (s *Server) enforceLicenseLimit(w http.ResponseWriter, r *http.Request, actor store.User, key string) bool {
+	state, err := s.loadLicenseState(r.Context())
+	if err != nil {
+		slog.Error("license state lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not evaluate license limits")
+		return false
+	}
+	if !state.Present || !state.Valid {
+		return true
+	}
+	limits := licenseLimits(state)
+	limit := limits[key]
+	if limit <= 0 {
+		return true
+	}
+	usage, err := s.store.LicenseUsage(r.Context())
+	if err != nil {
+		slog.Error("license usage lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not evaluate license limits")
+		return false
+	}
+	used := licenseUsageValues(usage)[key]
+	if used < limit {
+		return true
+	}
+	code := "license_limit_exceeded"
+	resource := key
+	for _, entry := range licenseLimitNames {
+		if entry.key == key {
+			code = entry.code
+			resource = entry.resource
+			break
+		}
+	}
+	actorName := ""
+	if actor.Name != "" {
+		actorName = actor.Name
+	}
+	s.recordAuditOrg(r.Context(), actorName, "license_limit_denied", "license:"+state.Doc.LicenseID,
+		"", clientIP(r))
+	writeError(w, http.StatusForbidden, code,
+		fmt.Sprintf("the license %s limit has been reached (%d/%d); increase the license or remove unused resources",
+			resource, used, limit))
+	return false
+}
+
 // requireFeature enforces a licensed feature. When no license is installed the
 // server runs in unlicensed mode and every feature is allowed; once a license
 // is installed, optional features must be listed in its features array.
@@ -221,7 +335,7 @@ func (s *Server) handleLicense(w http.ResponseWriter, r *http.Request) {
 			"could not load license")
 		return
 	}
-	writeOK(w, licensePayload(state))
+	writeOK(w, s.enrichLicensePayload(r.Context(), state))
 }
 
 type activateLicenseRequest struct {
@@ -303,5 +417,9 @@ func (s *Server) handleActivateLicense(w http.ResponseWriter, r *http.Request) {
 			"could not load license")
 		return
 	}
-	writeOK(w, licensePayload(state))
+	payload := s.enrichLicensePayload(r.Context(), state)
+	if exceeded, ok := payload["limits_exceeded"].([]string); ok && len(exceeded) > 0 {
+		s.recordAudit(r.Context(), actor.Name, "license_limits_exceeded", "license:"+doc.LicenseID, clientIP(r))
+	}
+	writeOK(w, payload)
 }

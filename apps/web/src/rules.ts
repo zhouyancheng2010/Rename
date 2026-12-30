@@ -1,4 +1,5 @@
 import type { ApiRule, RuleType } from "./api";
+import { t, type MessageKey } from "./i18n";
 
 export interface RuleItem {
   id: string;
@@ -21,6 +22,9 @@ export interface RuleItem {
   counterScope: "global" | "parent";
   delimiter: string;
   trimFields: boolean;
+  // RULE-017: restricted sandbox script source (complete new file name must be
+  // returned). Empty for every other rule type.
+  script: string;
 }
 
 export interface RuleTypeOption {
@@ -35,120 +39,252 @@ export interface RuleTypeGroup {
   options: RuleTypeOption[];
 }
 
-// Tiers: 常用 (plain-language tasks most users need), 更多 (occasional
-// cleanup), 高级 (regex / custom template). Every option carries a concrete
+// Tiers: common (plain-language tasks most users need), more (occasional
+// cleanup), advanced (regex / custom template). Every option carries a concrete
 // before → after example so users can recognise the outcome without knowing
-// the rule jargon.
+// the rule jargon. Labels/hints/examples are getters backed by i18n so the
+// active locale is applied reactively while the exported shape stays stable.
 export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
   {
-    label: "常用",
+    get label() {
+      return t("rule.group.common");
+    },
     options: [
       {
         value: "strip_prefix",
-        label: "去掉开头编号",
-        hint: "自动去掉文件名开头的 001-、02_ 等编号和分隔符。",
-        example: "001-报告.pdf → 报告.pdf",
+        get label() {
+          return t("rule.type.strip_prefix.label");
+        },
+        get hint() {
+          return t("rule.type.strip_prefix.hint");
+        },
+        get example() {
+          return t("rule.type.strip_prefix.example");
+        },
       },
       {
         value: "parent_name",
-        label: "按文件夹名重命名",
-        hint: "用所在文件夹的名称替换文件名，保留扩展名。",
-        example: "报告.pdf → 项目A.pdf",
+        get label() {
+          return t("rule.type.parent_name.label");
+        },
+        get hint() {
+          return t("rule.type.parent_name.hint");
+        },
+        get example() {
+          return t("rule.type.parent_name.example");
+        },
       },
       {
         value: "add_prefix",
-        label: "加前缀",
-        hint: "在文件名前统一加一段文字，例如项目名或日期。",
-        example: "报告.pdf → 2026-报告.pdf",
+        get label() {
+          return t("rule.type.add_prefix.label");
+        },
+        get hint() {
+          return t("rule.type.add_prefix.hint");
+        },
+        get example() {
+          return t("rule.type.add_prefix.example");
+        },
       },
       {
         value: "add_suffix",
-        label: "加后缀",
-        hint: "在文件名末尾、扩展名前统一加一段文字。",
-        example: "报告.pdf → 报告-终版.pdf",
+        get label() {
+          return t("rule.type.add_suffix.label");
+        },
+        get hint() {
+          return t("rule.type.add_suffix.hint");
+        },
+        get example() {
+          return t("rule.type.add_suffix.example");
+        },
       },
       {
         value: "find_replace",
-        label: "查找替换",
-        hint: "把文件名中的某段文字替换成另一段。",
-        example: "旧项目-报告.pdf → 新项目-报告.pdf",
+        get label() {
+          return t("rule.type.find_replace.label");
+        },
+        get hint() {
+          return t("rule.type.find_replace.hint");
+        },
+        get example() {
+          return t("rule.type.find_replace.example");
+        },
       },
       {
         value: "numbering",
-        label: "批量编号",
-        hint: "按当前顺序给文件加上 001、002 这样的编号。",
-        example: "报告.pdf → 001-报告.pdf",
+        get label() {
+          return t("rule.type.numbering.label");
+        },
+        get hint() {
+          return t("rule.type.numbering.hint");
+        },
+        get example() {
+          return t("rule.type.numbering.example");
+        },
       },
     ],
   },
   {
-    label: "更多",
+    get label() {
+      return t("rule.group.more");
+    },
     options: [
       {
         value: "strip_suffix",
-        label: "去掉结尾编号/版本",
-        hint: "去掉文件名末尾的 -v2、_20260112 等编号或版本号。",
-        example: "报告-v2.pdf → 报告.pdf",
+        get label() {
+          return t("rule.type.strip_suffix.label");
+        },
+        get hint() {
+          return t("rule.type.strip_suffix.hint");
+        },
+        get example() {
+          return t("rule.type.strip_suffix.example");
+        },
       },
       {
         value: "trim",
-        label: "去掉首尾空格",
-        hint: "清理文件名首尾多余的空格和制表符。",
-        example: "  报告 .pdf → 报告.pdf",
+        get label() {
+          return t("rule.type.trim.label");
+        },
+        get hint() {
+          return t("rule.type.trim.hint");
+        },
+        get example() {
+          return t("rule.type.trim.example");
+        },
       },
       {
         value: "date",
-        label: "加日期",
-        hint: "按文件修改日期加日期前缀或后缀。",
-        example: "报告.pdf → 20261229-报告.pdf",
+        get label() {
+          return t("rule.type.date.label");
+        },
+        get hint() {
+          return t("rule.type.date.hint");
+        },
+        get example() {
+          return t("rule.type.date.example");
+        },
       },
       {
         value: "case",
-        label: "英文大小写",
-        hint: "把英文及常见扩展拉丁字母（如 é/É、ü/Ü、ñ/Ñ、ß）统一成小写、大写、标题式或首字母大写。",
-        example: "report.PDF → Report.pdf",
+        get label() {
+          return t("rule.type.case.label");
+        },
+        get hint() {
+          return t("rule.type.case.hint");
+        },
+        get example() {
+          return t("rule.type.case.example");
+        },
       },
     ],
   },
   {
-    label: "高级",
+    get label() {
+      return t("rule.group.advanced");
+    },
     options: [
       {
         value: "regex_replace",
-        label: "正则替换",
-        hint: "用正则表达式和 $1、$2 捕获组重排或改写名称，适合复杂格式。",
-        example: "001-报告.pdf → 报告-001.pdf",
+        get label() {
+          return t("rule.type.regex_replace.label");
+        },
+        get hint() {
+          return t("rule.type.regex_replace.hint");
+        },
+        get example() {
+          return t("rule.type.regex_replace.example");
+        },
       },
       {
         value: "template",
-        label: "自定义模板",
-        hint: "用 {name}、{ext}、{parent}、{ancestor}、{depth}、{relpath}、{counter}、{uuid} 等组合出完整文件名。",
-        example: "报告.pdf → 项目A-报告-01.pdf",
+        get label() {
+          return t("rule.type.template.label");
+        },
+        get hint() {
+          return t("rule.type.template.hint");
+        },
+        get example() {
+          return t("rule.type.template.example");
+        },
+      },
+      {
+        value: "script",
+        get label() {
+          return t("rule.type.script.label");
+        },
+        get hint() {
+          return t("rule.type.script.hint");
+        },
+        get example() {
+          return t("rule.type.script.example");
+        },
       },
     ],
   },
 ];
 
 export const RULE_LABELS: Record<RuleType, string> = {
-  strip_prefix: "去掉开头编号",
-  strip_suffix: "去掉结尾编号",
-  trim: "去掉首尾空格",
-  find_replace: "查找替换",
-  regex_replace: "正则替换",
-  add_prefix: "加前缀",
-  add_suffix: "加后缀",
-  case: "英文大小写",
-  numbering: "批量编号",
-  date: "加日期",
-  template: "自定义模板",
-  parent_name: "按文件夹名重命名",
-  name_list: "导入名称表",
-  name_map: "按名称映射表",
-  delete_position: "按位置删除",
-  chinese_convert: "简繁体转换",
-  pinyin: "中文转拼音",
-  extension: "修改扩展名",
-  split_template: "按分隔符拆分重组",
+  get strip_prefix() {
+    return t("rule.type.strip_prefix.label");
+  },
+  get strip_suffix() {
+    return t("rule.type.strip_suffix.label");
+  },
+  get trim() {
+    return t("rule.type.trim.label");
+  },
+  get find_replace() {
+    return t("rule.type.find_replace.label");
+  },
+  get regex_replace() {
+    return t("rule.type.regex_replace.label");
+  },
+  get add_prefix() {
+    return t("rule.type.add_prefix.label");
+  },
+  get add_suffix() {
+    return t("rule.type.add_suffix.label");
+  },
+  get case() {
+    return t("rule.type.case.label");
+  },
+  get numbering() {
+    return t("rule.type.numbering.label");
+  },
+  get date() {
+    return t("rule.type.date.label");
+  },
+  get template() {
+    return t("rule.type.template.label");
+  },
+  get parent_name() {
+    return t("rule.type.parent_name.label");
+  },
+  get name_list() {
+    return t("rule.type.name_list.label");
+  },
+  get name_map() {
+    return t("rule.type.name_map.label");
+  },
+  get delete_position() {
+    return t("rule.type.delete_position.label");
+  },
+  get chinese_convert() {
+    return t("rule.type.chinese_convert.label");
+  },
+  get pinyin() {
+    return t("rule.type.pinyin.label");
+  },
+  get extension() {
+    return t("rule.type.extension.label");
+  },
+  get split_template() {
+    return t("rule.type.split_template.label");
+  },
+  get script() {
+    return t("rule.type.script.label");
+  },
 };
 
 export function ruleTypeLabel(type: RuleType): string {
@@ -201,6 +337,7 @@ const BASE_RULE: Omit<RuleItem, "id" | "type"> = {
   counterScope: "global",
   delimiter: "-",
   trimFields: false,
+  script: "",
 };
 
 export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): RuleItem {
@@ -240,6 +377,9 @@ export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): R
       rule.text = "{1}-{0}";
       rule.trimFields = false;
       break;
+    case "script":
+      rule.script = "return lower(name()) + ext();";
+      break;
     default:
       break;
   }
@@ -266,6 +406,7 @@ export function createRuleFromApi(api: ApiRule): RuleItem {
   if (api.counter_scope !== undefined) overrides.counterScope = api.counter_scope;
   if (api.delimiter !== undefined) overrides.delimiter = api.delimiter;
   if (api.trim_fields !== undefined) overrides.trimFields = api.trim_fields;
+  if (api.script !== undefined) overrides.script = api.script;
   return createRule(api.type, overrides);
 }
 
@@ -338,6 +479,8 @@ export function ruleToApi(rule: RuleItem): ApiRule {
         text: rule.text,
         trim_fields: rule.trimFields,
       };
+    case "script":
+      return { type: rule.type, script: rule.script };
   }
 }
 
@@ -346,83 +489,169 @@ export function validateRule(rule: RuleItem): string | null {
     case "strip_prefix":
     case "strip_suffix": {
       if (!rule.pattern) {
-        return "请输入正则表达式";
+        return t("rule.validate.regexRequired");
       }
       try {
         new RegExp(rule.pattern);
       } catch {
-        return "正则表达式语法无效";
+        return t("rule.validate.regexInvalid");
       }
       return null;
     }
     case "regex_replace": {
       if (!rule.pattern) {
-        return "请输入正则表达式";
+        return t("rule.validate.regexRequired");
       }
       try {
         new RegExp(rule.pattern);
       } catch {
-        return "正则表达式语法无效";
+        return t("rule.validate.regexInvalid");
       }
       return null;
     }
     case "find_replace":
-      return rule.search ? null : "请输入要查找的内容";
+      return rule.search ? null : t("rule.validate.searchRequired");
     case "add_prefix":
     case "add_suffix":
-      return rule.text ? null : "请输入要添加的文本";
+      return rule.text ? null : t("rule.validate.textRequired");
     case "numbering":
       if (rule.start < 0) {
-        return "起始编号不能小于 0";
+        return t("rule.validate.startNonNegative");
       }
       if (rule.step < 1) {
-        return "步长必须大于等于 1";
+        return t("rule.validate.stepMin");
       }
       if (rule.padding < 0 || rule.padding > 12) {
-        return "补零位数必须在 0 到 12 之间";
+        return t("rule.validate.paddingRange");
       }
       if (rule.seed.trim().length > 64) {
-        return "随机种子不能超过 64 个字符";
+        return t("rule.validate.seedTooLong");
       }
       if (rule.counterScope !== "global" && rule.counterScope !== "parent") {
-        return "计数范围只能是全局或按父目录";
+        return t("rule.validate.counterScope");
       }
       return null;
     case "date":
       if (!rule.format) {
-        return "请输入日期格式";
+        return t("rule.validate.dateFormatRequired");
       }
       if (/[{}]/.test(rule.format)) {
-        return "日期格式不能包含花括号";
+        return t("rule.validate.dateFormatBraces");
       }
       return null;
     case "template":
       if (!rule.text) {
-        return "请输入模板内容";
+        return t("rule.validate.templateRequired");
       }
       return validateTemplateText(rule.text);
     case "split_template": {
       if (!rule.delimiter) {
-        return "请输入分隔符";
+        return t("rule.validate.delimiterRequired");
       }
       if (new TextEncoder().encode(rule.delimiter).length > 32) {
-        return "分隔符不能超过 32 个字节";
+        return t("rule.validate.delimiterTooLong");
       }
       return validateSplitTemplateText(rule.text);
     }
     case "name_list":
-      return rule.text.trim() ? null : "请导入或输入名称列表";
+      return rule.text.trim() ? null : t("rule.validate.nameListRequired");
     case "name_map":
-      return rule.text.trim() ? null : "请导入或输入名称映射";
+      return rule.text.trim() ? null : t("rule.validate.nameMapRequired");
     case "delete_position":
-      if (rule.start < 1) return "起始位置必须大于等于 1";
-      if (rule.step < 1) return "删除字符数必须大于等于 1";
+      if (rule.start < 1) return t("rule.validate.startPosition");
+      if (rule.step < 1) return t("rule.validate.deleteCount");
       return null;
     case "extension":
-      return rule.text.trim() ? null : "请输入新扩展名";
+      return rule.text.trim() ? null : t("rule.validate.extensionRequired");
+    case "script":
+      return validateScriptText(rule.script);
     default:
       return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// RULE-017 client-side script checks. The C++ engine is authoritative (it
+// parses the full restricted subset and enforces budgets); these checks only
+// give fast feedback in the editor. String literals and comments are stripped
+// first so a literal such as "process" is not flagged.
+// ---------------------------------------------------------------------------
+
+export const SCRIPT_MAX_BYTES = 4096;
+
+const SCRIPT_FORBIDDEN_TOKENS = [
+  "eval",
+  "Function",
+  "require",
+  "process",
+  "fetch",
+  "globalThis",
+  "window",
+  "document",
+  "console",
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "XMLHttpRequest",
+  "WebSocket",
+  "Deno",
+  "Bun",
+  "constructor",
+  "__proto__",
+  "prototype",
+  "module",
+  "exports",
+  "__dirname",
+  "__filename",
+  "child_process",
+  "Reflect",
+  "Proxy",
+  "import",
+  "export",
+  "new",
+  "this",
+  "function",
+  "class",
+  "async",
+  "await",
+  "try",
+  "catch",
+  "throw",
+  "delete",
+  "typeof",
+  "void",
+];
+
+function stripScriptStringsAndComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\n\r]*/g, " ")
+    .replace(/"(?:\\.|[^"\\])*"/g, "\"\"")
+    .replace(/'(?:\\.|[^'\\])*'/g, "''")
+    .replace(/`(?:\\.|[^`\\])*`/g, "``");
+}
+
+export function validateScriptText(script: string): string | null {
+  if (!script.trim()) {
+    return t("wb.script.validateRequired");
+  }
+  if (new TextEncoder().encode(script).length > SCRIPT_MAX_BYTES) {
+    return t("wb.script.validateTooLong");
+  }
+  const code = stripScriptStringsAndComments(script);
+  if (!/\breturn\b/.test(code)) {
+    return t("wb.script.validateReturn");
+  }
+  for (const token of SCRIPT_FORBIDDEN_TOKENS) {
+    const pattern = new RegExp(`(^|[^A-Za-z0-9_$])${token.replace("$", "\\$")}([^A-Za-z0-9_$]|$)`);
+    if (pattern.test(code)) {
+      return t("wb.script.validateForbidden", { name: token });
+    }
+  }
+  if (code.includes("=>")) {
+    return t("wb.script.validateForbidden", { name: "=>" });
+  }
+  return null;
 }
 
 const TEMPLATE_VARIABLES = new Set([
@@ -462,18 +691,18 @@ function validateCounterArgument(argument: string): string | null {
     mode = argument.slice(0, colon);
     paddingText = argument.slice(colon + 1);
     if (mode !== "global" && mode !== "parent") {
-      return "计数器范围只能是 global 或 parent";
+      return t("rule.validate.counterArgScope");
     }
     if (!paddingText) {
-      return "计数器补零位数必须是数字";
+      return t("rule.validate.counterPaddingNumber");
     }
   }
   if (!/^[0-9]+$/.test(paddingText)) {
-    return "计数器补零位数必须是数字";
+    return t("rule.validate.counterPaddingNumber");
   }
   const padding = Number(paddingText);
   if (!Number.isFinite(padding) || padding < 1 || padding > 12) {
-    return "计数器补零位数必须在 1 到 12 之间";
+    return t("rule.validate.counterPaddingRange");
   }
   return null;
 }
@@ -485,25 +714,25 @@ function validateTemplateText(text: string): string | null {
     if (character === "{") {
       const close = text.indexOf("}", index + 1);
       if (close < 0) {
-        return "模板变量未闭合";
+        return t("rule.validate.templateUnclosed");
       }
       const expression = text.slice(index + 1, close);
       const colon = expression.indexOf(":");
       const name = colon < 0 ? expression : expression.slice(0, colon);
       const argument = colon < 0 ? "" : expression.slice(colon + 1);
       if (!TEMPLATE_VARIABLES.has(name)) {
-        return `不支持的模板变量：{${expression}}`;
+        return t("rule.validate.templateUnknownVar", { variable: `{${expression}}` });
       }
       if (NO_ARG_TEMPLATE_VARIABLES.has(name) && colon >= 0) {
-        return `模板变量 {${name}} 不接受参数`;
+        return t("rule.validate.templateNoArg", { variable: `{${name}}` });
       }
       if (name === "index" && argument) {
         if (!/^[0-9]+$/.test(argument)) {
-          return "序号补零位数必须是数字";
+          return t("rule.validate.indexPaddingNumber");
         }
         const padding = Number(argument);
         if (!Number.isFinite(padding) || padding < 1 || padding > 12) {
-          return "序号补零位数必须在 1 到 12 之间";
+          return t("rule.validate.indexPaddingRange");
         }
       }
       if (name === "counter") {
@@ -511,11 +740,11 @@ function validateTemplateText(text: string): string | null {
         if (problem) return problem;
       }
       if (name === "uuid" && argument.length > 64) {
-        return "UUID 种子不能超过 64 个字符";
+        return t("rule.validate.uuidSeedTooLong");
       }
       index = close + 1;
     } else if (character === "}") {
-      return "模板中存在多余的 }";
+      return t("rule.validate.templateExtraBrace");
     } else {
       index += 1;
     }
@@ -525,7 +754,7 @@ function validateTemplateText(text: string): string | null {
 
 function validateSplitTemplateText(text: string): string | null {
   if (!text) {
-    return "请输入重组模板";
+    return t("rule.validate.splitTemplateRequired");
   }
   let index = 0;
   let sawField = false;
@@ -534,25 +763,25 @@ function validateSplitTemplateText(text: string): string | null {
     if (character === "{") {
       const close = text.indexOf("}", index + 1);
       if (close < 0) {
-        return "字段变量未闭合";
+        return t("rule.validate.fieldUnclosed");
       }
       const expression = text.slice(index + 1, close);
       if (!/^[0-9]+$/.test(expression)) {
-        return `字段变量必须写成 {0}、{1} 这样的形式：{${expression}}`;
+        return t("rule.validate.fieldFormat", { variable: `{${expression}}` });
       }
       if (Number(expression) > 999) {
-        return "字段序号不能超过 999";
+        return t("rule.validate.fieldIndexMax");
       }
       sawField = true;
       index = close + 1;
     } else if (character === "}") {
-      return "模板中存在多余的 }";
+      return t("rule.validate.templateExtraBrace");
     } else {
       index += 1;
     }
   }
   if (!sawField) {
-    return "模板至少要引用一个字段，例如 {1}-{0}";
+    return t("rule.validate.fieldRequired");
   }
   return null;
 }
@@ -563,104 +792,91 @@ export interface RuleParameter {
   code?: boolean;
 }
 
-const CASE_MODES: Record<string, string> = {
-  lower: "小写",
-  upper: "大写",
-  title: "标题式",
-  capitalize: "首字母大写",
-};
+function modeLabel(mode: string | undefined, fallback: string): string {
+  const value = mode ?? fallback;
+  const key = `rule.param.mode.${value}` as MessageKey;
+  const text = t(key);
+  return text === key ? value : text;
+}
 
-const TRIM_MODES: Record<string, string> = {
-  both: "首尾",
-  start: "开头",
-  end: "结尾",
-};
-
-const NUMBER_MODES: Record<string, string> = {
-  number: "数字",
-  alpha: "字母",
-  random: "随机字符",
-  time: "时间",
-  uuid: "UUID v4",
-};
-
-const CHINESE_MODES: Record<string, string> = {
-  simplified: "繁体转简体",
-  traditional: "简体转繁体",
-};
+function positionLabel(position: string | undefined): string {
+  if (position === "only") return t("rule.param.position.only");
+  if (position === "suffix") return t("rule.param.position.suffix");
+  return t("rule.param.position.prefix");
+}
 
 export function ruleParameters(rule: ApiRule): RuleParameter[] {
   switch (rule.type) {
     case "strip_prefix":
     case "strip_suffix":
-      return [{ label: "正则", value: rule.pattern ?? "", code: true }];
+      return [{ label: t("rule.param.regex"), value: rule.pattern ?? "", code: true }];
     case "regex_replace":
       return [
-        { label: "正则", value: rule.pattern ?? "", code: true },
-        { label: "替换为", value: rule.replacement ?? "", code: true },
+        { label: t("rule.param.regex"), value: rule.pattern ?? "", code: true },
+        { label: t("rule.param.replaceWith"), value: rule.replacement ?? "", code: true },
       ];
     case "find_replace":
       return [
-        { label: "查找", value: rule.search ?? "", code: true },
-        { label: "替换为", value: rule.replace ?? "", code: true },
-        { value: rule.match === "first" ? "仅首个" : "全部" },
-        ...(rule.case_sensitive === false ? [{ value: "忽略大小写" }] : []),
+        { label: t("rule.param.find"), value: rule.search ?? "", code: true },
+        { label: t("rule.param.replaceWith"), value: rule.replace ?? "", code: true },
+        { value: rule.match === "first" ? t("rule.param.firstOnly") : t("rule.param.all") },
+        ...(rule.case_sensitive === false ? [{ value: t("rule.param.ignoreCase") }] : []),
       ];
     case "case":
-      return [{ value: CASE_MODES[rule.mode ?? "lower"] ?? rule.mode ?? "小写" }];
+      return [{ value: modeLabel(rule.mode, "lower") }];
     case "trim":
-      return [{ value: TRIM_MODES[rule.mode ?? "both"] ?? rule.mode ?? "首尾" }];
+      return [{ value: modeLabel(rule.mode, "both") }];
     case "add_prefix":
     case "add_suffix":
-      return [{ label: "文本", value: rule.text ?? "", code: true }];
+      return [{ label: t("rule.param.text"), value: rule.text ?? "", code: true }];
     case "numbering":
       if (rule.mode === "uuid") {
         return [
-          { value: "UUID v4" },
-          ...(rule.seed ? [{ label: "种子", value: rule.seed, code: true }] : []),
-          { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
+          { value: t("rule.param.mode.uuid") },
+          ...(rule.seed ? [{ label: t("rule.param.seed"), value: rule.seed, code: true }] : []),
+          { value: positionLabel(rule.position) },
         ];
       }
       if ((rule.mode ?? "number") !== "number") {
         return [
-          { value: NUMBER_MODES[rule.mode ?? "number"] ?? rule.mode ?? "数字" },
+          { value: modeLabel(rule.mode, "number") },
           ...(rule.mode === "time"
-            ? [{ label: "格式", value: rule.format ?? "yyyyMMdd", code: true }]
+            ? [{ label: t("rule.param.format"), value: rule.format ?? "yyyyMMdd", code: true }]
             : []),
           ...(rule.mode === "random"
             ? [
-                { label: "位数", value: String(rule.random_length || rule.padding || 6) },
-                ...(rule.seed ? [{ label: "种子", value: rule.seed, code: true }] : []),
+                { label: t("rule.param.length"), value: String(rule.random_length || rule.padding || 6) },
+                ...(rule.seed ? [{ label: t("rule.param.seed"), value: rule.seed, code: true }] : []),
               ]
             : []),
           ...(rule.mode === "alpha" && rule.counter_scope === "parent"
-            ? [{ value: "按父目录重置" }]
+            ? [{ value: t("rule.param.parentReset") }]
             : []),
-          { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
+          { value: positionLabel(rule.position) },
         ];
       }
       return [
-        { label: "起始", value: String(rule.start ?? 1) },
-        { label: "步长", value: String(rule.step ?? 1) },
-        { label: "补零", value: `${rule.padding ?? 0} 位` },
-        { label: "分隔符", value: rule.separator ?? "-", code: true },
-        ...(rule.counter_scope === "parent" ? [{ value: "按父目录重置" }] : []),
-        ...(rule.seed ? [{ label: "种子", value: rule.seed, code: true }] : []),
-        { value: rule.position === "only" ? "仅用编号" : rule.position === "suffix" ? "放在末尾" : "放在开头" },
+        { label: t("rule.param.start"), value: String(rule.start ?? 1) },
+        { label: t("rule.param.step"), value: String(rule.step ?? 1) },
+        { label: t("rule.param.padding"), value: t("rule.param.paddingValue", { n: rule.padding ?? 0 }) },
+        { label: t("rule.param.separator"), value: rule.separator ?? "-", code: true },
+        ...(rule.counter_scope === "parent" ? [{ value: t("rule.param.parentReset") }] : []),
+        ...(rule.seed ? [{ label: t("rule.param.seed"), value: rule.seed, code: true }] : []),
+        { value: positionLabel(rule.position) },
       ];
     case "date":
       return [
-        { label: "格式", value: rule.format ?? "yyyyMMdd", code: true },
-        { label: "分隔符", value: rule.separator ?? "-", code: true },
-        { value: rule.position === "suffix" ? "放在末尾" : "放在开头" },
+        { label: t("rule.param.format"), value: rule.format ?? "yyyyMMdd", code: true },
+        { label: t("rule.param.separator"), value: rule.separator ?? "-", code: true },
+        { value: rule.position === "suffix" ? t("rule.param.position.suffix") : t("rule.param.position.prefix") },
       ];
     case "template":
-      return [{ label: "模板", value: rule.text ?? "", code: true }];
+      return [{ label: t("rule.param.template"), value: rule.text ?? "", code: true }];
     case "split_template":
       return [
-        { label: "分隔符", value: rule.delimiter ?? "", code: true },
-        { label: "模板", value: rule.text ?? "", code: true },
-        ...(rule.trim_fields ? [{ value: "去除字段首尾空格" }] : []),
+        { label: t("rule.param.separator"), value: rule.delimiter ?? "", code: true },
+        { label: t("rule.param.template"), value: rule.text ?? "", code: true },
+        ...(rule.trim_fields ? [{ value: t("rule.param.trimFields") }] : []),
       ];
     case "parent_name":
       return [];
@@ -670,8 +886,15 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
         .map((line) => line.trim())
         .filter(Boolean);
       return [
-        { label: "名称表", value: `${names.length} 个名称` },
-        ...(names.length > 0 ? [{ value: names.slice(0, 3).join("、") + (names.length > 3 ? "…" : "") }] : []),
+        { label: t("rule.param.nameList"), value: t("rule.param.nameCount", { n: names.length }) },
+        ...(names.length > 0
+          ? [
+              {
+                value:
+                  names.slice(0, 3).join(t("rule.param.nameSeparator")) + (names.length > 3 ? "…" : ""),
+              },
+            ]
+          : []),
       ];
     }
     case "name_map": {
@@ -680,25 +903,39 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
         .map((line) => line.trim())
         .filter(Boolean);
       return [
-        { label: "映射表", value: `${lines.length} 条` },
-        ...(lines.length > 0 ? [{ value: lines.slice(0, 2).join("；") + (lines.length > 2 ? "…" : "") }] : []),
+        { label: t("rule.param.mapTable"), value: t("rule.param.mapCount", { n: lines.length }) },
+        ...(lines.length > 0
+          ? [
+              {
+                value:
+                  lines.slice(0, 2).join(t("rule.param.mapSeparator")) + (lines.length > 2 ? "…" : ""),
+              },
+            ]
+          : []),
       ];
     }
     case "delete_position":
       return [
-        { label: "起始", value: String(rule.start ?? 1) },
-        { label: "字符数", value: String(rule.step ?? 1) },
-        { value: rule.position === "suffix" ? "从末尾删除" : "从开头删除" },
+        { label: t("rule.param.start"), value: String(rule.start ?? 1) },
+        { label: t("rule.param.count"), value: String(rule.step ?? 1) },
+        {
+          value:
+            rule.position === "suffix"
+              ? t("rule.param.deleteFromEnd")
+              : t("rule.param.deleteFromStart"),
+        },
       ];
     case "chinese_convert":
-      return [{ value: CHINESE_MODES[rule.mode ?? "simplified"] ?? rule.mode ?? "繁体转简体" }];
+      return [{ value: modeLabel(rule.mode, "simplified") }];
     case "pinyin":
-      return [{ value: rule.mode === "initials" ? "首字母" : "全拼" }];
+      return [{ value: rule.mode === "initials" ? t("rule.param.mode.initials") : t("rule.param.mode.full") }];
     case "extension":
       return [
-        { label: "新扩展名", value: rule.text ?? "", code: true },
-        { value: rule.mode === "replace" ? "替换" : "自定义" },
+        { label: t("rule.param.newExtension"), value: rule.text ?? "", code: true },
+        { value: rule.mode === "replace" ? t("rule.param.mode.replace") : t("rule.param.mode.set") },
       ];
+    case "script":
+      return [{ label: t("rule.param.script"), value: rule.script ?? "", code: true }];
     default:
       return [];
   }

@@ -17,6 +17,7 @@ import (
 
 	"renamehub.local/control-plane/internal/auth"
 	"renamehub.local/control-plane/internal/license"
+	"renamehub.local/control-plane/internal/oidc"
 	"renamehub.local/control-plane/internal/store"
 )
 
@@ -109,6 +110,25 @@ type Store interface {
 	FindAgentByRegistrationCodeHash(ctx context.Context, registrationCodeHash string) (store.Agent, error)
 	SetSessionOrganization(ctx context.Context, tokenHash, organizationID string) error
 	ListAuditEventsFor(ctx context.Context, filter store.AuditFilter) ([]store.AuditEvent, error)
+
+	// Identity closeout: SSO login state/exchange codes, MFA recovery codes,
+	// WebAuthn credential model, organization rename/delete, license usage
+	// and metadata restore.
+	CreateSSOState(ctx context.Context, state store.SSOState) error
+	ConsumeSSOState(ctx context.Context, stateHash string, now time.Time) (store.SSOState, error)
+	CreateSSOExchangeCode(ctx context.Context, code store.SSOExchangeCode) error
+	ConsumeSSOExchangeCode(ctx context.Context, codeHash string, now time.Time) (store.SSOExchangeCode, error)
+	ReplaceMFARecoveryCodes(ctx context.Context, userID string, hashes []string, now time.Time) error
+	ListUnusedMFARecoveryCodeHashes(ctx context.Context, userID string) ([]string, error)
+	ConsumeMFARecoveryCode(ctx context.Context, userID, codeHash string, now time.Time) (bool, error)
+	CountMFARecoveryCodes(ctx context.Context, userID string) (int, int, error)
+	DeleteMFARecoveryCodes(ctx context.Context, userID string) error
+	ListWebAuthnCredentials(ctx context.Context, userID string) ([]store.WebAuthnCredential, error)
+	UpdateOrganization(ctx context.Context, id string, update store.OrganizationUpdate) (store.Organization, error)
+	OrganizationUsage(ctx context.Context, orgID string, now time.Time) (store.OrganizationUsage, error)
+	DeleteOrganization(ctx context.Context, orgID string, force bool, now time.Time) (store.OrganizationDeletion, error)
+	LicenseUsage(ctx context.Context) (store.LicenseUsage, error)
+	RestoreMetadata(ctx context.Context, tables map[string]json.RawMessage, preserveSessionTokenHash string, now time.Time) (store.RestoreResult, error)
 }
 
 // Config is the HTTP server configuration.
@@ -131,6 +151,20 @@ type Config struct {
 	MFAIssuer string
 	// MFAChallengeTTL bounds the password->TOTP login challenge lifetime.
 	MFAChallengeTTL time.Duration
+	// MFAEncryptionKey enables AES-256-GCM encryption of TOTP secrets at rest
+	// (RH_MFA_ENCRYPTION_KEY). Empty means plaintext storage with an explicit
+	// warning in the API.
+	MFAEncryptionKey string
+	// MFARequiredRoles lists roles that must enroll MFA ("all" enforces it for
+	// every account). Empty disables enforcement (default).
+	MFARequiredRoles []string
+	// SSOHTTPClient overrides outbound HTTP calls for OIDC discovery/token/
+	// JWKS and SAML metadata. Tests inject a client; production uses a 10s
+	// timeout client.
+	SSOHTTPClient *http.Client
+	// SSOExchangeTTL bounds the one-time code exchanged by the SPA after an
+	// SSO callback. Defaults to 2 minutes.
+	SSOExchangeTTL time.Duration
 	// Now overrides the clock in tests. Production code leaves it nil.
 	Now func() time.Time
 }
@@ -147,6 +181,12 @@ type Server struct {
 	backupDir       string
 	mfaIssuer       string
 	mfaChallengeTTL time.Duration
+	mfaCipher       *auth.SecretCipher
+	mfaRequiredAll  bool
+	mfaRequiredRoles map[string]bool
+	ssoHTTP         *http.Client
+	oidcProvider    *oidc.Provider
+	ssoExchangeTTL  time.Duration
 }
 
 // New builds the HTTP handler tree.
@@ -172,10 +212,22 @@ func New(backend Store, cfg Config) *Server {
 	if cfg.MFAChallengeTTL <= 0 {
 		cfg.MFAChallengeTTL = 5 * time.Minute
 	}
+	if cfg.SSOExchangeTTL <= 0 {
+		cfg.SSOExchangeTTL = 2 * time.Minute
+	}
+	if cfg.SSOHTTPClient == nil {
+		cfg.SSOHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
+	mfaCipher, cipherErr := auth.NewSecretCipher(cfg.MFAEncryptionKey)
+	if cipherErr != nil {
+		slog.Error("invalid MFA encryption key; MFA secrets will be stored in plaintext", "error", cipherErr)
+		mfaCipher = nil
+	}
+	requiredAll, requiredRoles := parseMFARequiredRoles(cfg.MFARequiredRoles)
 	server := &Server{
 		store:           backend,
 		cfg:             cfg,
@@ -184,6 +236,12 @@ func New(backend Store, cfg Config) *Server {
 		backupDir:       cfg.BackupDir,
 		mfaIssuer:       cfg.MFAIssuer,
 		mfaChallengeTTL: cfg.MFAChallengeTTL,
+		mfaCipher:       mfaCipher,
+		mfaRequiredAll:  requiredAll,
+		mfaRequiredRoles: requiredRoles,
+		ssoHTTP:         cfg.SSOHTTPClient,
+		oidcProvider:    oidc.New(cfg.SSOHTTPClient),
+		ssoExchangeTTL:  cfg.SSOExchangeTTL,
 	}
 	server.licenseVerifier = license.Verifier{HMACSecret: cfg.LicenseHMACSecret}
 	if strings.TrimSpace(cfg.LicenseEd25519PublicKey) != "" {
@@ -428,12 +486,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		s.recordAuditOrg(r.Context(), user.Name, "mfa_challenge_issued", user.Name, orgID, ip)
 		writeOK(w, map[string]any{
-			"mfa_required": true,
-			"mfa_token":    rawChallenge,
-			"expires_at":   challengeExpiresAt.Format(time.RFC3339),
-			"user":         userPayload(user),
+			"mfa_required":             true,
+			"mfa_token":                rawChallenge,
+			"expires_at":               challengeExpiresAt.Format(time.RFC3339),
+			"user":                     userPayload(user),
+			"mfa_enrollment_required":  false,
+			"mfa_policy_required":      s.mfaPolicyApplies(user),
 		})
 		return
+	}
+	enrollmentRequired := s.mfaPolicyApplies(user)
+	if enrollmentRequired {
+		s.recordAuditOrg(r.Context(), user.Name, "mfa_enrollment_required", "mfa:"+user.ID, orgID, ip)
 	}
 	rawToken, tokenHash, err := auth.NewSessionToken()
 	if err != nil {
@@ -460,11 +524,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordAuditOrg(r.Context(), user.Name, "login_success", user.Name, orgID, ip)
 	writeOK(w, map[string]any{
-		"token":      rawToken,
-		"token_type": "Bearer",
-		"expires_at": expiresAt.Format(time.RFC3339),
-		"user":       userPayload(user),
-		"organization_id": orgID,
+		"token":                    rawToken,
+		"token_type":               "Bearer",
+		"expires_at":               expiresAt.Format(time.RFC3339),
+		"user":                     userPayload(user),
+		"organization_id":          orgID,
+		"mfa_enrollment_required":  enrollmentRequired,
+		"mfa_policy_required":      s.mfaPolicyApplies(user),
 	})
 }
 
@@ -514,7 +580,80 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Use
 	if err := s.store.TouchSession(r.Context(), tokenHash); err != nil {
 		slog.Warn("could not refresh session activity", "error", err)
 	}
+	if !mfaEnrollmentExemptPath(r.URL.Path) {
+		required, policyErr := s.mfaEnrollmentRequired(r.Context(), user)
+		if policyErr != nil {
+			slog.Error("mfa policy evaluation failed", "error", policyErr)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not evaluate MFA policy")
+			return store.User{}, "", false
+		}
+		if required {
+			writeError(w, http.StatusForbidden, "mfa_enrollment_required",
+				"multi-factor authentication enrollment is required for your role; call POST /api/v1/auth/mfa/setup and POST /api/v1/auth/mfa/enable first")
+			return store.User{}, "", false
+		}
+	}
 	return user, tokenHash, true
+}
+
+// parseMFARequiredRoles normalises the configured MFA enforcement policy. An
+// empty list (or "none"/"off") disables enforcement; "all"/"*" enforces it for
+// every account; otherwise only the listed roles must enroll MFA.
+func parseMFARequiredRoles(roles []string) (bool, map[string]bool) {
+	required := map[string]bool{}
+	for _, raw := range roles {
+		for _, item := range strings.Split(raw, ",") {
+			role := strings.ToLower(strings.TrimSpace(item))
+			switch role {
+			case "", "none", "off", "disabled":
+				continue
+			case "all", "*":
+				return true, required
+			case RoleAdmin, RoleOperator, RoleAuditor:
+				required[role] = true
+			}
+		}
+	}
+	return false, required
+}
+
+// mfaPolicyApplies reports whether the account's role must have MFA enrolled.
+func (s *Server) mfaPolicyApplies(user store.User) bool {
+	if s.mfaRequiredAll {
+		return true
+	}
+	return s.mfaRequiredRoles[strings.ToLower(user.Role)]
+}
+
+// mfaEnrollmentRequired reports whether a role-based MFA policy applies to the
+// account while MFA is not yet enabled. Policy disabled (default) short-circuits
+// without a database lookup.
+func (s *Server) mfaEnrollmentRequired(ctx context.Context, user store.User) (bool, error) {
+	if !s.mfaPolicyApplies(user) {
+		return false, nil
+	}
+	credential, err := s.store.GetMFACredential(ctx, user.ID)
+	if errors.Is(err, store.ErrMFANotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !credential.Enabled, nil
+}
+
+// mfaEnrollmentExemptPath lists the endpoints a policy-required account may
+// still call before enrolling MFA: profile, logout, and the MFA management
+// endpoints needed to enroll.
+func mfaEnrollmentExemptPath(path string) bool {
+	switch path {
+	case "/api/v1/auth/me", "/api/v1/auth/logout", "/api/v1/auth/mfa",
+		"/api/v1/auth/mfa/setup", "/api/v1/auth/mfa/enable",
+		"/api/v1/auth/mfa/disable", "/api/v1/auth/mfa/recovery-codes",
+		"/api/v1/auth/webauthn":
+		return true
+	}
+	return false
 }
 
 type registerRequest struct {
@@ -558,6 +697,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "weak_password",
 			"password must be 6-72 characters")
+		return
+	}
+	if !s.enforceLicenseLimit(w, r, store.User{}, "seats") {
 		return
 	}
 	if _, err := s.store.FindUserByName(r.Context(), request.Name); err == nil {
@@ -787,6 +929,9 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "weak_password",
 			"password must be 6-72 characters")
+		return
+	}
+	if !s.enforceLicenseLimit(w, r, actor, "seats") {
 		return
 	}
 	user, err := s.store.CreateUser(r.Context(), request.Name, request.DisplayName, request.Role, hash)

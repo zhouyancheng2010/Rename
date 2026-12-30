@@ -70,7 +70,8 @@ export type RuleType =
   | "chinese_convert"
   | "pinyin"
   | "extension"
-  | "split_template";
+  | "split_template"
+  | "script";
 
 export interface ApiRule {
   type: RuleType;
@@ -93,6 +94,11 @@ export interface ApiRule {
   random_length?: number;
   delimiter?: string;
   trim_fields?: boolean;
+  // RULE-017 restricted sandbox script. The script receives the current name
+  // through whitelisted functions (name(), ext(), full(), parent(), index(),
+  // ...) and must return the complete new file name. It never gets file,
+  // network or process access; see engine/include/renamehub/sandbox.hpp.
+  script?: string;
 }
 
 export type TargetKind = "file" | "directory" | "mixed";

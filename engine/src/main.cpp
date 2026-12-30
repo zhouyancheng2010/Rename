@@ -8,16 +8,25 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "renamehub/filesystem.hpp"
+#include "renamehub/hub_auth.hpp"
 #include "renamehub/local_hub.hpp"
 #include "renamehub/version.hpp"
 
@@ -108,10 +117,23 @@ json ParseBodyOrError(const httplib::Request& request,
 void PrintUsage() {
   std::cout << "RenameHub Local Hub " << rh::version::kVersion << "\n"
             << "Usage: rh-hub [options]\n"
-            << "  --host <loopback-address>   default 127.0.0.1\n"
+            << "  --host <address>            default 127.0.0.1; non-loopback requires --allow-lan\n"
+            << "  --allow-lan                 explicit opt-in to bind a non-loopback IPv4 address\n"
+            << "  --lan-confirm <phrase>      must be \"ENABLE LAN ACCESS\" together with --allow-lan\n"
+            << "  --loopback-only             ignore persisted LAN config and bind 127.0.0.1\n"
             << "  --port <port>               default 18420\n"
             << "  --data-dir <path>           default LOCALAPPDATA/RenameHub/data\n"
             << "  --web-root <path>           default <exe-dir>/web\n"
+            << "  --tls-cert <pem>            NOT supported in this build (use a TLS reverse proxy)\n"
+            << "  --tls-key <pem>             NOT supported in this build (use a TLS reverse proxy)\n"
+            << "  --tls-proxy                 behind a TLS-terminating proxy: Secure cookies + X-Forwarded-For\n"
+            << "  --allowed-origin <origin>   extra allowed Origin (repeatable; for a reverse proxy)\n"
+            << "  --allowed-host <host>       extra allowed Host header hostname (repeatable)\n"
+            << "  --session-ttl-minutes <n>   login session lifetime (default 480)\n"
+            << "  --session-ttl-seconds <n>   test override for the session lifetime\n"
+            << "  --lan-max-failures <n>      failed logins before lockout (default 5)\n"
+            << "  --lan-lockout-seconds <n>   lockout duration in seconds (default 300)\n"
+            << "  --lan-failure-window-seconds <n> failure counting window (default 300)\n"
             << "  --pick <file|folder>        show the native Windows picker\n"
             << "  --cli <preview|apply|undo|list|status> [options]\n"
             << "  --version\n"
@@ -285,6 +307,177 @@ int RunCli(const std::vector<std::string>& arguments) {
 bool IsLoopbackHost(const std::string& host) {
   return host == "127.0.0.1" || host == "localhost" || host == "::1";
 }
+
+// ---------------------------------------------------------------------------
+// LAN access (WEB-007 / DEP-015) helpers
+// ---------------------------------------------------------------------------
+
+constexpr const char* kLanConfirmPhrase = "ENABLE LAN ACCESS";
+constexpr const char* kSessionCookieName = "rh_session";
+
+// Removes the per-process loopback token <meta> tag from the SPA shell. LAN
+// pages must never carry a token that any LAN client could read.
+std::string StripRhTokenMeta(std::string html) {
+  const std::string marker = "<meta name=\"rh-token\"";
+  std::size_t position = html.find(marker);
+  while (position != std::string::npos) {
+    const std::size_t end = html.find('>', position);
+    if (end == std::string::npos) {
+      break;
+    }
+    html.erase(position, end - position + 1);
+    while (position < html.size() &&
+           (html[position] == ' ' || html[position] == '\t')) {
+      ++position;
+    }
+    if (position < html.size() && html[position] == '\r') {
+      ++position;
+    }
+    if (position < html.size() && html[position] == '\n') {
+      html.erase(position, 1);
+    }
+    position = html.find(marker, position);
+  }
+  return html;
+}
+
+bool IsLoopbackPeer(const std::string& address) {
+  const std::string value =
+      rh::hubauth::AsciiLower(rh::hubauth::TrimAscii(address));
+  if (value == "::1" || value == "localhost") {
+    return true;
+  }
+  if (value.rfind("127.", 0) == 0) {
+    return true;
+  }
+  if (value.rfind("::ffff:127.", 0) == 0) {
+    return true;
+  }
+  return false;
+}
+
+std::filesystem::path LanControlTokenPath(const std::string& dataDir) {
+  return rh::Utf8ToPath(dataDir) / L"lan-control.token";
+}
+
+std::string ReadLocalControlToken(const std::string& dataDir) {
+  const std::string text = ReadFileText(LanControlTokenPath(dataDir));
+  const std::string token = rh::hubauth::TrimAscii(text);
+  if (token.size() != 64 || !rh::hubauth::IsHexString(token)) {
+    return {};
+  }
+  return token;
+}
+
+bool WriteLocalControlToken(const std::string& dataDir, std::string& token) {
+  token = rh::hubauth::RandomHex(32);
+  if (token.empty()) {
+    return false;
+  }
+  std::ofstream output(LanControlTokenPath(dataDir),
+                       std::ios::binary | std::ios::trunc);
+  if (!output) {
+    return false;
+  }
+  output << token << "\n";
+  output.close();
+  return static_cast<bool>(output);
+}
+
+void RemoveLocalControlToken(const std::string& dataDir) {
+  std::error_code ignored;
+  std::filesystem::remove(LanControlTokenPath(dataDir), ignored);
+}
+
+void WriteLanStateFile(const std::string& dataDir, bool lanMode,
+                       const std::string& bindAddress, int port,
+                       bool tlsProxy,
+                       const std::string& fallbackReason = "") {
+  json state = {
+      {"schema", 1},
+      {"mode", lanMode ? "lan" : "loopback"},
+      {"bind_address", lanMode ? bindAddress : "127.0.0.1"},
+      {"port", port},
+      {"auth_required", lanMode},
+      {"tls", "none"},
+      {"tls_proxy", tlsProxy},
+      {"updated_at", rh::hubauth::Iso8601Now()},
+  };
+  if (!fallbackReason.empty()) {
+    state["fallback"] = true;
+    state["fallback_reason"] = fallbackReason;
+  }
+  std::ofstream output(rh::Utf8ToPath(dataDir) / L"lan-access-state.json",
+                       std::ios::binary | std::ios::trunc);
+  if (output) {
+    output << state.dump(2) << "\n";
+  }
+}
+
+std::string BuildSessionCookie(const std::string& token, int maxAgeSeconds,
+                               bool secure) {
+  std::string cookie = std::string(kSessionCookieName) + "=" + token +
+                       "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" +
+                       std::to_string(maxAgeSeconds);
+  if (secure) {
+    cookie += "; Secure";
+  }
+  return cookie;
+}
+
+std::string BuildExpiredSessionCookie(bool secure) {
+  return BuildSessionCookie("", 0, secure);
+}
+
+struct ModeSnapshot {
+  bool lanMode = false;
+  std::string bindAddress = "127.0.0.1";
+  rh::hubauth::OriginPolicy origin;
+};
+
+struct HubRuntime {
+  mutable std::mutex stateMutex;
+  bool lanMode = false;
+  std::string bindAddress = "127.0.0.1";
+  rh::hubauth::OriginPolicy origin;
+  bool tlsProxy = false;
+  std::string dataDir;
+  std::string loopbackToken;
+
+  std::mutex controlMutex;
+  std::condition_variable controlCv;
+  std::uint64_t generation = 0;
+  bool stopRequested = false;
+  std::string pendingHost = "127.0.0.1";
+  bool pendingLan = false;
+
+  ModeSnapshot Snapshot() const {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    ModeSnapshot snapshot;
+    snapshot.lanMode = lanMode;
+    snapshot.bindAddress = bindAddress;
+    snapshot.origin = origin;
+    return snapshot;
+  }
+
+  void ApplyMode(bool lan, const std::string& bind) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    lanMode = lan;
+    bindAddress = lan ? bind : "127.0.0.1";
+    origin.lanMode = lan;
+    origin.bindAddress = bindAddress;
+  }
+
+  void RequestRestart(const std::string& host, bool lan) {
+    {
+      std::lock_guard<std::mutex> lock(controlMutex);
+      pendingHost = host;
+      pendingLan = lan;
+      ++generation;
+    }
+    controlCv.notify_all();
+  }
+};
 
 std::wstring CurrentExecutablePathW() {
   std::wstring buffer(32768, L'\0');
@@ -538,10 +731,24 @@ int main() {
   }
 
   std::string host = "127.0.0.1";
+  bool hostExplicit = false;
   int port = 18420;
   std::string dataDir = rh::GetDefaultDataDirectory();
   std::string webRoot =
       rh::PathToUtf8(rh::Utf8ToPath(rh::GetExecutableDirectory()) / L"web");
+  bool allowLan = false;
+  std::string lanConfirm;
+  bool loopbackOnly = false;
+  std::string tlsCert;
+  std::string tlsKey;
+  bool tlsProxy = false;
+  std::vector<std::string> allowedOrigins;
+  std::vector<std::string> allowedHosts;
+  int sessionTtlMinutes = 480;
+  int sessionTtlSecondsOverride = 0;
+  int lanMaxFailures = 5;
+  int lanLockoutSeconds = 300;
+  int lanFailureWindowSeconds = 300;
 
   for (std::size_t index = 1; index < arguments.size(); ++index) {
     const std::string argument = arguments[index];
@@ -554,8 +761,26 @@ int main() {
       PrintUsage();
       return 0;
     }
+    if (argument == "--allow-lan") {
+      allowLan = true;
+      continue;
+    }
+    if (argument == "--loopback-only") {
+      loopbackOnly = true;
+      continue;
+    }
+    if (argument == "--tls-proxy") {
+      tlsProxy = true;
+      continue;
+    }
     if (argument == "--host" || argument == "--port" ||
-        argument == "--data-dir" || argument == "--web-root") {
+        argument == "--data-dir" || argument == "--web-root" ||
+        argument == "--lan-confirm" || argument == "--tls-cert" ||
+        argument == "--tls-key" || argument == "--allowed-origin" ||
+        argument == "--allowed-host" || argument == "--session-ttl-minutes" ||
+        argument == "--session-ttl-seconds" || argument == "--lan-max-failures" ||
+        argument == "--lan-lockout-seconds" ||
+        argument == "--lan-failure-window-seconds") {
       if (index + 1 >= arguments.size()) {
         std::cerr << argument << " requires a value\n";
         return 2;
@@ -563,6 +788,7 @@ int main() {
       const std::string value = arguments[++index];
       if (argument == "--host") {
         host = value;
+        hostExplicit = true;
       } else if (argument == "--port") {
         int parsed = 0;
         if (!ParseInteger(value, 0, parsed) || parsed < 1 || parsed > 65535) {
@@ -572,8 +798,54 @@ int main() {
         port = parsed;
       } else if (argument == "--data-dir") {
         dataDir = value;
-      } else {
+      } else if (argument == "--web-root") {
         webRoot = value;
+      } else if (argument == "--lan-confirm") {
+        lanConfirm = value;
+      } else if (argument == "--tls-cert") {
+        tlsCert = value;
+      } else if (argument == "--tls-key") {
+        tlsKey = value;
+      } else if (argument == "--allowed-origin") {
+        allowedOrigins.push_back(value);
+      } else if (argument == "--allowed-host") {
+        allowedHosts.push_back(rh::hubauth::AsciiLower(
+            rh::hubauth::TrimAscii(value)));
+      } else if (argument == "--session-ttl-minutes") {
+        int parsed = 0;
+        if (!ParseInteger(value, 0, parsed) || parsed < 1 || parsed > 10080) {
+          std::cerr << "invalid session ttl minutes\n";
+          return 2;
+        }
+        sessionTtlMinutes = parsed;
+      } else if (argument == "--session-ttl-seconds") {
+        int parsed = 0;
+        if (!ParseInteger(value, 0, parsed) || parsed < 1 || parsed > 10080 * 60) {
+          std::cerr << "invalid session ttl seconds\n";
+          return 2;
+        }
+        sessionTtlSecondsOverride = parsed;
+      } else if (argument == "--lan-max-failures") {
+        int parsed = 0;
+        if (!ParseInteger(value, 0, parsed) || parsed < 1 || parsed > 100) {
+          std::cerr << "invalid lan max failures\n";
+          return 2;
+        }
+        lanMaxFailures = parsed;
+      } else if (argument == "--lan-lockout-seconds") {
+        int parsed = 0;
+        if (!ParseInteger(value, 0, parsed) || parsed < 1 || parsed > 86400) {
+          std::cerr << "invalid lan lockout seconds\n";
+          return 2;
+        }
+        lanLockoutSeconds = parsed;
+      } else {
+        int parsed = 0;
+        if (!ParseInteger(value, 0, parsed) || parsed < 1 || parsed > 86400) {
+          std::cerr << "invalid lan failure window seconds\n";
+          return 2;
+        }
+        lanFailureWindowSeconds = parsed;
       }
       continue;
     }
@@ -581,14 +853,103 @@ int main() {
     return 2;
   }
 
-  if (!IsLoopbackHost(host)) {
-    std::cerr << "M0 only supports loopback hosts (127.0.0.1, localhost, ::1)\n";
+  // TLS is intentionally not advertised: this build has no OpenSSL and
+  // cpp-httplib is compiled without TLS. Fail loudly instead of pretending.
+  if (!tlsCert.empty() || !tlsKey.empty()) {
+    std::cerr
+        << "TLS is not supported by this build: rh-hub was compiled without "
+           "OpenSSL, so --tls-cert/--tls-key cannot be honoured.\n"
+        << "Do not expose the Hub directly to untrusted networks. Terminate TLS "
+           "at a reverse proxy and run the Hub behind it with "
+           "--tls-proxy --allowed-origin https://<public-host> "
+           "(see packaging/windows/LAN-ACCESS.md).\n";
     return 2;
+  }
+  if (tlsProxy && allowedOrigins.empty() && allowedHosts.empty()) {
+    std::cerr
+        << "--tls-proxy requires at least one --allowed-origin or "
+           "--allowed-host so reverse-proxied Host/Origin headers can be "
+           "validated\n";
+    return 2;
+  }
+  if (allowLan && loopbackOnly) {
+    std::cerr << "--allow-lan cannot be combined with --loopback-only\n";
+    return 2;
+  }
+
+  std::vector<std::string> normalizedOrigins;
+  for (const std::string& origin : allowedOrigins) {
+    const std::string normalized = rh::hubauth::NormalizeOrigin(origin);
+    if (normalized.empty()) {
+      std::cerr << "invalid --allowed-origin: " << origin << "\n";
+      return 2;
+    }
+    normalizedOrigins.push_back(normalized);
   }
 
   std::error_code ec;
   dataDir = rh::PathToUtf8(std::filesystem::absolute(rh::Utf8ToPath(dataDir), ec));
   webRoot = rh::PathToUtf8(std::filesystem::absolute(rh::Utf8ToPath(webRoot), ec));
+
+  // Resolve the effective bind mode.
+  //   * explicit --host: loopback => loopback; non-loopback => requires
+  //     --allow-lan + --lan-confirm "ENABLE LAN ACCESS".
+  //   * --loopback-only: always loopback, ignoring persisted LAN state.
+  //   * no --host: follow <data-dir>/lan-access.json when it is an effective
+  //     explicit opt-in; otherwise loopback (the default).
+  bool lanMode = false;
+  std::string bindHost = "127.0.0.1";
+  bool explicitLoopback = loopbackOnly || (hostExplicit && IsLoopbackHost(host));
+  if (allowLan) {
+    if (!hostExplicit || IsLoopbackHost(host)) {
+      std::cerr << "--allow-lan requires --host <non-loopback IPv4 address>\n";
+      return 2;
+    }
+    if (rh::hubauth::TrimAscii(lanConfirm) != kLanConfirmPhrase) {
+      std::cerr << "--allow-lan requires --lan-confirm \"" << kLanConfirmPhrase
+                << "\" (explicit confirmation)\n";
+      return 2;
+    }
+    if (!rh::hubauth::IsValidLanBindAddress(host)) {
+      std::cerr << "invalid LAN bind address: " << host
+                << " (expected 0.0.0.0 or a non-loopback unicast IPv4 address)\n";
+      return 2;
+    }
+    lanMode = true;
+    bindHost = rh::hubauth::TrimAscii(host);
+  } else if (hostExplicit && !IsLoopbackHost(host)) {
+    std::cerr << "refusing non-loopback --host " << host
+              << " without --allow-lan --lan-confirm \"" << kLanConfirmPhrase
+              << "\" (default is loopback only)\n";
+    return 2;
+  } else if (!explicitLoopback && !hostExplicit) {
+    rh::hubauth::LanConfig persisted;
+    std::string configError;
+    const auto configPath =
+        rh::Utf8ToPath(dataDir) / L"lan-access.json";
+    if (rh::hubauth::ReadLanConfigFile(configPath, persisted, configError) &&
+        rh::hubauth::IsLanConfigEffective(persisted)) {
+      lanMode = true;
+      bindHost = persisted.bindAddress;
+      std::cout << "LAN access: following persisted opt-in from "
+                << rh::PathToUtf8(configPath) << " (bind " << bindHost << ")\n";
+    } else if (rh::hubauth::ReadLanConfigFile(configPath, persisted, configError) &&
+               persisted.enabled) {
+      std::cerr << "LAN access: persisted config is not effective ("
+                << configError << "); staying on 127.0.0.1\n";
+    }
+  }
+
+  // A TLS-terminating reverse proxy must front a LAN-mode Hub (login required,
+  // no embedded page token). Loopback mode embeds a token that any proxied
+  // client could read, so --tls-proxy is refused there.
+  if (tlsProxy && !lanMode) {
+    std::cerr
+        << "--tls-proxy requires LAN mode (--allow-lan --lan-confirm \""
+        << kLanConfirmPhrase << "\" --host <non-loopback IPv4>, or a persisted "
+        << "LAN opt-in)\n";
+    return 2;
+  }
 
   rh::LocalHub hub(dataDir);
   std::string code;
@@ -599,19 +960,228 @@ int main() {
     return 1;
   }
 
-  const std::string token = rh::GenerateRandomHex(32);
-  if (token.empty()) {
+  const std::string loopbackToken = rh::GenerateRandomHex(32);
+  if (loopbackToken.empty()) {
     std::cerr << "failed to generate local session token\n";
     return 1;
   }
 
+  rh::hubauth::AuthManager auth;
+  rh::hubauth::AuthManager::Options authOptions;
+  authOptions.dataDir = rh::Utf8ToPath(dataDir);
+  authOptions.sessionTtlSeconds =
+      sessionTtlSecondsOverride > 0 ? sessionTtlSecondsOverride
+                                    : sessionTtlMinutes * 60;
+  authOptions.idleTimeoutSeconds =
+      std::min(authOptions.sessionTtlSeconds, 2 * 3600);
+  authOptions.maxFailures = lanMaxFailures;
+  authOptions.failureWindowSeconds = lanFailureWindowSeconds;
+  authOptions.lockoutSeconds = lanLockoutSeconds;
+  std::string authError;
+  if (!auth.Init(authOptions, authError)) {
+    std::cerr << "failed to initialize LAN auth: " << authError << "\n";
+    return 1;
+  }
+
+  if (lanMode) {
+    std::string user;
+    std::string generatedPassword;
+    bool generated = false;
+    std::string bootstrapError;
+    if (!auth.EnsureBootstrap(user, generatedPassword, generated,
+                              bootstrapError)) {
+      std::cerr << "LAN auth bootstrap failed: " << bootstrapError << "\n";
+      return 1;
+    }
+    rh::hubauth::LanConfig config;
+    config.enabled = true;
+    config.confirmed = true;
+    config.bindAddress = bindHost;
+    config.requireAuthentication = true;
+    config.updatedAt = rh::hubauth::Iso8601Now();
+    config.updatedBy = "rh-hub";
+    std::string configError;
+    if (!rh::hubauth::WriteLanConfigFile(
+            rh::Utf8ToPath(dataDir) / L"lan-access.json", config,
+            configError)) {
+      std::cerr << "failed to persist LAN config: " << configError << "\n";
+      return 1;
+    }
+    std::string controlToken;
+    if (!WriteLocalControlToken(dataDir, controlToken)) {
+      std::cerr << "failed to write local LAN control token\n";
+      return 1;
+    }
+    if (generated) {
+      std::cout << "LAN access: generated first-run credentials for user '"
+                << user << "'.\n"
+                << "Read the one-time credentials file (deleted after the "
+                   "first login): "
+                << rh::PathToUtf8(auth.OnceCredentialsPath()) << "\n";
+    }
+    auth.Audit("lan_enabled", "", "local", "", "",
+               "bind=" + bindHost + " source=startup credentials_generated=" +
+                   (generated ? "true" : "false"));
+  } else {
+    // Loopback mode never keeps a LAN control token around.
+    RemoveLocalControlToken(dataDir);
+  }
+
+  rh::hubauth::OriginPolicy initialPolicy;
+  initialPolicy.lanMode = lanMode;
+  initialPolicy.bindAddress = bindHost;
+  initialPolicy.port = port;
+  initialPolicy.allowedOrigins = normalizedOrigins;
+  initialPolicy.allowedHosts = allowedHosts;
+  initialPolicy.tlsProxy = tlsProxy;
+
+  HubRuntime runtime;
+  runtime.lanMode = lanMode;
+  runtime.bindAddress = bindHost;
+  runtime.origin = initialPolicy;
+  runtime.tlsProxy = tlsProxy;
+  runtime.dataDir = dataDir;
+  runtime.loopbackToken = loopbackToken;
+
+  const auto hubStartedAt = std::chrono::steady_clock::now();
+  const int lanSessionTtl = authOptions.sessionTtlSeconds;
+
+  auto clientIp = [&](const httplib::Request& request) -> std::string {
+    std::string ip = request.remote_addr;
+    if (tlsProxy) {
+      const std::string forwarded = request.get_header_value("X-Forwarded-For");
+      if (!forwarded.empty()) {
+        const std::size_t comma = forwarded.find(',');
+        const std::string first = rh::hubauth::TrimAscii(
+            comma == std::string::npos ? forwarded : forwarded.substr(0, comma));
+        if (!first.empty() && first.size() <= 64) {
+          ip = first;
+        }
+      }
+    }
+    return ip;
+  };
+
+  auto isUnsafeMethod = [](const std::string& method) {
+    return method == "POST" || method == "PUT" || method == "PATCH" ||
+           method == "DELETE";
+  };
+
+  auto requireAuth = [&](const httplib::Request& request,
+                         httplib::Response& response) -> bool {
+    const ModeSnapshot snapshot = runtime.Snapshot();
+    const std::string hostHeader = request.get_header_value("Host");
+    if (!snapshot.origin.IsAllowedHost(hostHeader)) {
+      SendApiError(response, 403, "host_not_allowed",
+                   "request Host header is not allowed");
+      return false;
+    }
+    const std::string originHeader = request.get_header_value("Origin");
+    const std::string refererHeader = request.get_header_value("Referer");
+    const std::string method = request.method;
+    if (snapshot.lanMode) {
+      std::string sessionToken;
+      if (!rh::hubauth::ExtractCookieValue(request.get_header_value("Cookie"),
+                                           kSessionCookieName, sessionToken)) {
+        SendApiError(response, 401, "authentication_required",
+                     "login is required for LAN access");
+        return false;
+      }
+      std::string user;
+      std::string sessionError;
+      if (!auth.ValidateSession(sessionToken, user, sessionError)) {
+        SendApiError(response, 401, "session_invalid",
+                     "login session is missing or expired");
+        return false;
+      }
+      // Any request that carries an Origin must come from an allowed origin.
+      if (!originHeader.empty() &&
+          !snapshot.origin.IsAllowedOrigin(originHeader, hostHeader)) {
+        auth.Audit("origin_rejected", clientIp(request), user, method,
+                   request.path, "origin=" + originHeader);
+        SendApiError(response, 403, "origin_not_allowed",
+                     "cross-origin requests are not allowed");
+        return false;
+      }
+      // State-changing requests require a same-origin Origin or Referer.
+      if (isUnsafeMethod(method)) {
+        if (originHeader.empty() && refererHeader.empty()) {
+          auth.Audit("csrf_origin_required", clientIp(request), user, method,
+                     request.path, "missing Origin/Referer");
+          SendApiError(response, 403, "csrf_origin_required",
+                       "state-changing requests require a same-origin Origin or "
+                       "Referer header");
+          return false;
+        }
+        if (originHeader.empty() &&
+            !snapshot.origin.IsAllowedOrigin(refererHeader, hostHeader)) {
+          auth.Audit("origin_rejected", clientIp(request), user, method,
+                     request.path, "referer=" + refererHeader);
+          SendApiError(response, 403, "origin_not_allowed",
+                       "cross-origin requests are not allowed");
+          return false;
+        }
+      }
+      return true;
+    }
+    // Loopback mode keeps the historical X-RH-Token flow.
+    const std::string supplied = request.get_header_value("X-RH-Token");
+    if (supplied.empty() ||
+        !SecureEquals(supplied, runtime.loopbackToken)) {
+      SendApiError(response, 401, "unauthorized",
+                   "missing or invalid session token");
+      return false;
+    }
+    if (!originHeader.empty() &&
+        !snapshot.origin.IsAllowedOrigin(originHeader, hostHeader)) {
+      SendApiError(response, 403, "origin_not_allowed",
+                   "cross-origin requests are not allowed");
+      return false;
+    }
+    return true;
+  };
+
   httplib::Server server;
   server.set_payload_max_length(8 * 1024 * 1024);
-  server.set_post_routing_handler([](const httplib::Request&,
+  server.set_pre_routing_handler(
+      [&](const httplib::Request& request,
+          httplib::Response& response) -> httplib::Server::HandlerResponse {
+        const ModeSnapshot snapshot = runtime.Snapshot();
+        if (!snapshot.origin.IsAllowedHost(
+                request.get_header_value("Host"))) {
+          SendApiError(response, 403, "host_not_allowed",
+                       "request Host header is not allowed");
+          return httplib::Server::HandlerResponse::Handled;
+        }
+        // Reject foreign origins early for every route (including the static
+        // shell and the public auth status endpoint). Requests without an
+        // Origin header (CLI, desktop, tests) keep working.
+        const std::string originHeader = request.get_header_value("Origin");
+        if (!originHeader.empty() &&
+            !snapshot.origin.IsAllowedOrigin(
+                originHeader, request.get_header_value("Host"))) {
+          auth.Audit("origin_rejected", clientIp(request), "", request.method,
+                     request.path, "origin=" + originHeader);
+          SendApiError(response, 403, "origin_not_allowed",
+                       "cross-origin requests are not allowed");
+          return httplib::Server::HandlerResponse::Handled;
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+      });
+  server.set_post_routing_handler([](const httplib::Request& request,
                                      httplib::Response& response) {
     response.set_header("X-Content-Type-Options", "nosniff");
     response.set_header("X-Frame-Options", "DENY");
     response.set_header("Referrer-Policy", "no-referrer");
+    // The health endpoint is intentionally readable cross-origin so the
+    // separate Go control console (127.0.0.1:18081) can probe the local
+    // workbench. It exposes no files or secrets and still requires the
+    // session in LAN mode.
+    response.set_header(
+        "Cross-Origin-Resource-Policy",
+        request.path == "/api/v1/health" ? "cross-origin" : "same-origin");
+    response.set_header("Permissions-Policy",
+                        "camera=(), microphone=(), geolocation=()");
     response.set_header(
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -619,30 +1189,414 @@ int main() {
         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   });
 
-  auto requireAuth = [&](const httplib::Request& request,
-                         httplib::Response& response) -> bool {
-    const std::string supplied = request.get_header_value("X-RH-Token");
-    if (supplied.empty() || !SecureEquals(supplied, token)) {
-      SendApiError(response, 401, "unauthorized",
-                   "missing or invalid session token");
-      return false;
-    }
-    const std::string origin = request.get_header_value("Origin");
-    if (!origin.empty()) {
-      const std::string localOrigin = "http://127.0.0.1:" + std::to_string(port);
-      const std::string localhostOrigin =
-          "http://localhost:" + std::to_string(port);
-      if (origin != localOrigin && origin != localhostOrigin) {
-        SendApiError(response, 403, "origin_not_allowed",
-                     "cross-origin requests are not allowed");
-        return false;
-      }
-    }
-    return true;
-  };
+  // ---------------------------------------------------------------------
+  // Public authentication / LAN status endpoints
+  // ---------------------------------------------------------------------
+  server.Get("/api/v1/auth/status",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               const ModeSnapshot snapshot = runtime.Snapshot();
+               const json health = hub.Health();
+               json data = {
+                   {"status", health.value("data", json::object())
+                                  .value("status", "ok")},
+                   {"component", "local-hub"},
+                   {"version", rh::version::kVersion},
+                   {"git_commit", rh::version::kGitCommit},
+                   {"db", health.value("data", json::object())
+                              .value("db", "unknown")},
+                   {"uptime_s",
+                    health.value("data", json::object())
+                        .value("uptime_s", 0)},
+                   {"mode", snapshot.lanMode ? "lan" : "loopback"},
+                   {"auth_required", snapshot.lanMode},
+                   {"authenticated", !snapshot.lanMode},
+                   {"bind_address",
+                    snapshot.lanMode ? snapshot.bindAddress : "127.0.0.1"},
+                   {"port", port},
+                   {"tls", "none"},
+                   {"tls_proxy", tlsProxy},
+                   {"setup_pending", snapshot.lanMode && auth.SetupPending()},
+                   {"credentials_file", "lan-credentials-once.txt"},
+               };
+               if (snapshot.lanMode) {
+                 std::string sessionToken;
+                 std::string user;
+                 std::string sessionError;
+                 if (rh::hubauth::ExtractCookieValue(
+                         request.get_header_value("Cookie"), kSessionCookieName,
+                         sessionToken) &&
+                     auth.ValidateSession(sessionToken, user, sessionError)) {
+                   data["authenticated"] = true;
+                   data["username"] = user;
+                 }
+               }
+               SendJson(response, 200, json{{"ok", true}, {"data", data}});
+             });
+
+  server.Post("/api/v1/auth/login",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                const ModeSnapshot snapshot = runtime.Snapshot();
+                const std::string hostHeader = request.get_header_value("Host");
+                const std::string originHeader =
+                    request.get_header_value("Origin");
+                const std::string refererHeader =
+                    request.get_header_value("Referer");
+                if ((!originHeader.empty() &&
+                     !snapshot.origin.IsAllowedOrigin(originHeader,
+                                                      hostHeader)) ||
+                    (originHeader.empty() && !refererHeader.empty() &&
+                     !snapshot.origin.IsAllowedOrigin(refererHeader,
+                                                      hostHeader))) {
+                  auth.Audit("origin_rejected", clientIp(request), "", "POST",
+                             request.path,
+                             originHeader.empty() ? "referer=" + refererHeader
+                                                  : "origin=" + originHeader);
+                  SendApiError(response, 403, "origin_not_allowed",
+                               "cross-origin requests are not allowed");
+                  return;
+                }
+                if (!snapshot.lanMode) {
+                  SendApiError(response, 409, "lan_disabled",
+                               "LAN access is not enabled; loopback mode uses "
+                               "the local page token");
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                if (!body.is_object() || !body.contains("username") ||
+                    !body.contains("password") ||
+                    !body["username"].is_string() ||
+                    !body["password"].is_string()) {
+                  SendApiError(response, 422, "invalid_request",
+                               "username and password are required");
+                  return;
+                }
+                const std::string username =
+                    body["username"].get<std::string>();
+                const std::string password =
+                    body["password"].get<std::string>();
+                if (username.size() > 128 || password.size() > 512) {
+                  SendApiError(response, 422, "invalid_request",
+                               "username or password is too long");
+                  return;
+                }
+                std::string sessionToken;
+                int retryAfter = 0;
+                std::string loginError;
+                const auto result = auth.Login(username, password,
+                                               clientIp(request), sessionToken,
+                                               retryAfter, loginError);
+                if (result == rh::hubauth::LoginResult::Ok) {
+                  response.set_header(
+                      "Set-Cookie",
+                      BuildSessionCookie(sessionToken, lanSessionTtl,
+                                         tlsProxy));
+                  SendJson(response, 200,
+                           json{{"ok", true},
+                                {"data",
+                                 {{"username", auth.Username()},
+                                  {"mode", "lan"},
+                                  {"expires_in", lanSessionTtl}}}});
+                  return;
+                }
+                if (result == rh::hubauth::LoginResult::Locked) {
+                  if (retryAfter > 0) {
+                    response.set_header("Retry-After",
+                                        std::to_string(retryAfter));
+                  }
+                  SendJson(response, 429,
+                           json{{"ok", false},
+                                {"code", "too_many_attempts"},
+                                {"message",
+                                 "too many failed login attempts; try again "
+                                 "later"},
+                                {"retry_after", retryAfter}});
+                  return;
+                }
+                if (result == rh::hubauth::LoginResult::Error) {
+                  SendApiError(response, 500, "login_failed",
+                               loginError.empty() ? "login failed"
+                                                  : loginError);
+                  return;
+                }
+                SendApiError(response, 401, "invalid_credentials",
+                             "invalid username or password");
+              });
+
+  server.Post("/api/v1/auth/logout",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                const ModeSnapshot snapshot = runtime.Snapshot();
+                const std::string hostHeader = request.get_header_value("Host");
+                const std::string originHeader =
+                    request.get_header_value("Origin");
+                const std::string refererHeader =
+                    request.get_header_value("Referer");
+                if ((!originHeader.empty() &&
+                     !snapshot.origin.IsAllowedOrigin(originHeader,
+                                                      hostHeader)) ||
+                    (originHeader.empty() && !refererHeader.empty() &&
+                     !snapshot.origin.IsAllowedOrigin(refererHeader,
+                                                      hostHeader))) {
+                  auth.Audit("origin_rejected", clientIp(request), "", "POST",
+                             request.path,
+                             originHeader.empty() ? "referer=" + refererHeader
+                                                  : "origin=" + originHeader);
+                  SendApiError(response, 403, "origin_not_allowed",
+                               "cross-origin requests are not allowed");
+                  return;
+                }
+                std::string sessionToken;
+                if (rh::hubauth::ExtractCookieValue(
+                        request.get_header_value("Cookie"), kSessionCookieName,
+                        sessionToken)) {
+                  auth.Logout(sessionToken);
+                }
+                response.set_header(
+                    "Set-Cookie", BuildExpiredSessionCookie(tlsProxy));
+                SendJson(response, 200,
+                         json{{"ok", true},
+                              {"data",
+                               {{"mode", snapshot.lanMode ? "lan" : "loopback"},
+                                {"authenticated", false}}}});
+              });
+
+  server.Get("/api/v1/lan/status",
+             [&](const httplib::Request& request,
+                 httplib::Response& response) {
+               if (!requireAuth(request, response)) {
+                 return;
+               }
+               const ModeSnapshot snapshot = runtime.Snapshot();
+               json data = {
+                   {"mode", snapshot.lanMode ? "lan" : "loopback"},
+                   {"bind_address",
+                    snapshot.lanMode ? snapshot.bindAddress : "127.0.0.1"},
+                   {"port", port},
+                   {"auth_required", snapshot.lanMode},
+                   {"tls", "none"},
+                   {"tls_proxy", tlsProxy},
+                   {"setup_pending", snapshot.lanMode && auth.SetupPending()},
+                   {"credentials_file", "lan-credentials-once.txt"},
+                   {"username", snapshot.lanMode ? auth.Username() : ""},
+                   {"allowed_origins", normalizedOrigins},
+                   {"allowed_hosts", allowedHosts},
+               };
+               SendJson(response, 200, json{{"ok", true}, {"data", data}});
+             });
+
+  server.Post("/api/v1/lan/enable",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                const ModeSnapshot snapshot = runtime.Snapshot();
+                if (!requireAuth(request, response)) {
+                  return;
+                }
+                if (snapshot.lanMode) {
+                  SendApiError(response, 409, "already_enabled",
+                               "LAN access is already enabled");
+                  return;
+                }
+                bool ok = false;
+                const json body = ParseBodyOrError(request, response, ok);
+                if (!ok) {
+                  return;
+                }
+                if (!body.is_object() ||
+                    !body.contains("confirm") ||
+                    !body["confirm"].is_string() ||
+                    rh::hubauth::TrimAscii(
+                        body["confirm"].get<std::string>()) !=
+                        kLanConfirmPhrase) {
+                  SendApiError(response, 422, "confirmation_required",
+                               "confirm must be \"" +
+                                   std::string(kLanConfirmPhrase) + "\"");
+                  return;
+                }
+                std::string bindAddress = "0.0.0.0";
+                if (body.contains("bind_address")) {
+                  if (!body["bind_address"].is_string()) {
+                    SendApiError(response, 422, "invalid_bind_address",
+                                 "bind_address must be a string");
+                    return;
+                  }
+                  bindAddress =
+                      rh::hubauth::TrimAscii(body["bind_address"].get<std::string>());
+                }
+                if (!rh::hubauth::IsValidLanBindAddress(bindAddress)) {
+                  SendApiError(response, 422, "invalid_bind_address",
+                               "bind_address must be 0.0.0.0 or a non-loopback "
+                               "unicast IPv4 address");
+                  return;
+                }
+                if (bindAddress != "0.0.0.0" &&
+                    !rh::hubauth::IsLocalIPv4Address(bindAddress)) {
+                  SendApiError(response, 422, "invalid_bind_address",
+                               "bind_address is not assigned to a local "
+                               "network interface");
+                  return;
+                }
+                std::string user;
+                std::string generatedPassword;
+                bool generated = false;
+                std::string bootstrapError;
+                if (!auth.EnsureBootstrap(user, generatedPassword, generated,
+                                          bootstrapError)) {
+                  SendApiError(response, 500, "credentials_error",
+                               bootstrapError);
+                  return;
+                }
+                rh::hubauth::LanConfig config;
+                config.enabled = true;
+                config.confirmed = true;
+                config.bindAddress = bindAddress;
+                config.requireAuthentication = true;
+                config.updatedAt = rh::hubauth::Iso8601Now();
+                config.updatedBy = "lan-enable-api";
+                std::string configError;
+                if (!rh::hubauth::WriteLanConfigFile(
+                        rh::Utf8ToPath(dataDir) / L"lan-access.json", config,
+                        configError)) {
+                  SendApiError(response, 500, "config_write_failed",
+                               configError);
+                  return;
+                }
+                std::string controlToken;
+                if (!WriteLocalControlToken(dataDir, controlToken)) {
+                  SendApiError(response, 500, "control_token_failed",
+                               "could not write the local LAN control token");
+                  return;
+                }
+                auth.Audit("lan_enabled", clientIp(request), "local",
+                           "POST", request.path,
+                           "bind=" + bindAddress +
+                               " credentials_generated=" +
+                               (generated ? "true" : "false"));
+                runtime.RequestRestart(bindAddress, true);
+                json data = {
+                    {"mode", "lan"},
+                    {"bind_address", bindAddress},
+                    {"port", port},
+                    {"auth_required", true},
+                    {"tls", "none"},
+                    {"rebinding", true},
+                    {"credentials", nullptr},
+                };
+                if (generated) {
+                  data["credentials"] = {
+                      {"username", user},
+                      {"password", generatedPassword},
+                      {"once_file", "lan-credentials-once.txt"},
+                      {"note",
+                       "Shown only once. Also written to "
+                       "<data-dir>/lan-credentials-once.txt and deleted after "
+                       "the first successful login."},
+                  };
+                }
+                SendJson(response, 200, json{{"ok", true}, {"data", data}});
+              });
+
+  server.Post("/api/v1/lan/disable",
+              [&](const httplib::Request& request,
+                  httplib::Response& response) {
+                const ModeSnapshot snapshot = runtime.Snapshot();
+                std::string actor;
+                bool authorized = false;
+                // Local control token: loopback peers only, used by the
+                // toggle-lan-access.ps1 script for immediate shutdown when the
+                // LAN page no longer carries a token.
+                const std::string controlHeader =
+                    request.get_header_value("X-RH-Local-Control");
+                if (!controlHeader.empty()) {
+                  // The control token is a local secret; accept it only from
+                  // this machine (loopback or one of its own interface IPs,
+                  // which is how a specific-LAN-IP bind is reached locally).
+                  const std::string peer =
+                      rh::hubauth::TrimAscii(request.remote_addr);
+                  const bool localPeer =
+                      IsLoopbackPeer(peer) ||
+                      rh::hubauth::IsLocalIPv4Address(peer);
+                  if (localPeer) {
+                    const std::string expected = ReadLocalControlToken(dataDir);
+                    if (!expected.empty() &&
+                        SecureEquals(controlHeader, expected)) {
+                      authorized = true;
+                      actor = "local-control";
+                    }
+                  }
+                }
+                if (!authorized) {
+                  if (!requireAuth(request, response)) {
+                    return;
+                  }
+                  actor = snapshot.lanMode ? "session" : "loopback-token";
+                }
+                if (!snapshot.lanMode) {
+                  // Already loopback: keep the default OFF state and make sure
+                  // no stale control token or persisted opt-in remains.
+                  RemoveLocalControlToken(dataDir);
+                  rh::hubauth::LanConfig disabled;
+                  disabled.enabled = false;
+                  disabled.confirmed = false;
+                  disabled.bindAddress = "";
+                  disabled.requireAuthentication = true;
+                  disabled.updatedAt = rh::hubauth::Iso8601Now();
+                  disabled.updatedBy = "lan-disable-api";
+                  std::string configError;
+                  rh::hubauth::WriteLanConfigFile(
+                      rh::Utf8ToPath(dataDir) / L"lan-access.json", disabled,
+                      configError);
+                  WriteLanStateFile(dataDir, false, "127.0.0.1", port, tlsProxy);
+                  auth.Audit("lan_disabled", clientIp(request), actor, "POST",
+                             request.path, "already_loopback");
+                  SendJson(response, 200,
+                           json{{"ok", true},
+                                {"data",
+                                 {{"mode", "loopback"},
+                                  {"bind_address", "127.0.0.1"},
+                                  {"port", port},
+                                  {"rebinding", false}}}});
+                  return;
+                }
+                auth.InvalidateAllSessions();
+                RemoveLocalControlToken(dataDir);
+                rh::hubauth::LanConfig disabled;
+                disabled.enabled = false;
+                disabled.confirmed = false;
+                disabled.bindAddress = "";
+                disabled.requireAuthentication = true;
+                disabled.updatedAt = rh::hubauth::Iso8601Now();
+                disabled.updatedBy = "lan-disable-api";
+                std::string configError;
+                rh::hubauth::WriteLanConfigFile(
+                    rh::Utf8ToPath(dataDir) / L"lan-access.json", disabled,
+                    configError);
+                auth.Audit("lan_disabled", clientIp(request), actor, "POST",
+                           request.path,
+                           "bind=" + snapshot.bindAddress);
+                runtime.RequestRestart("127.0.0.1", false);
+                response.set_header(
+                    "Set-Cookie", BuildExpiredSessionCookie(tlsProxy));
+                SendJson(response, 200,
+                         json{{"ok", true},
+                              {"data",
+                               {{"mode", "loopback"},
+                                {"bind_address", "127.0.0.1"},
+                                {"port", port},
+                                {"rebinding", true}}}});
+              });
 
   server.Get("/api/v1/health",
-             [&](const httplib::Request&, httplib::Response& response) {
+             [&](const httplib::Request& request, httplib::Response& response) {
+               const ModeSnapshot snapshot = runtime.Snapshot();
+               if (snapshot.lanMode && !requireAuth(request, response)) {
+                 return;
+               }
                SendJson(response, 200, hub.Health());
              });
 
@@ -1346,7 +2300,15 @@ int main() {
                    "web/index.html was not found");
       return;
     }
-    html = ReplaceAll(std::move(html), "__RH_TOKEN__", token);
+    const ModeSnapshot snapshot = runtime.Snapshot();
+    if (snapshot.lanMode) {
+      // LAN pages must not carry a token that any LAN client could read.
+      html = StripRhTokenMeta(std::move(html));
+      html = ReplaceAll(std::move(html), "__RH_TOKEN__", "");
+    } else {
+      html = ReplaceAll(std::move(html), "__RH_TOKEN__",
+                        runtime.loopbackToken);
+    }
     response.status = 200;
     response.set_content(html, "text/html; charset=utf-8");
     response.set_header("Cache-Control", "no-store");
@@ -1406,18 +2368,112 @@ int main() {
   server.set_logger([](const httplib::Request& request,
                        const httplib::Response& response) {
     std::cerr << request.method << " " << request.path << " -> "
-              << response.status << "\n";
+              << response.status << " from " << request.remote_addr << "\n";
   });
 
+  auto writeState = [&](bool lan, const std::string& bind,
+                        const std::string& fallbackReason = "") {
+    WriteLanStateFile(dataDir, lan, bind, port, tlsProxy, fallbackReason);
+  };
+
+  std::string currentHost = bindHost;
+  bool currentLan = lanMode;
+  if (!server.bind_to_port(currentHost, port)) {
+    // Fail loudly on startup so the desktop shell (or the user) can decide to
+    // fall back to loopback. Never silently keep serving on another address.
+    std::cerr << "failed to listen on " << currentHost << ":" << port << "\n";
+    return 1;
+  }
+  runtime.ApplyMode(currentLan, currentHost);
+  writeState(currentLan, currentHost);
+
   std::cout << rh::version::kProductName << " Local Hub " << rh::version::kVersion
-            << " listening on http://" << host << ":" << port << "\n";
+            << "\n";
+  std::cout << "listening on http://" << currentHost << ":" << port << "\n";
+  std::cout << "mode: "
+            << (currentLan ? "LAN (login required, HTTP only)"
+                           : "loopback (local page token)")
+            << "\n";
+  if (currentLan) {
+    std::cerr
+        << "WARNING: LAN access is ENABLED on " << currentHost << ":" << port
+        << " without TLS. Login is required, but traffic is unencrypted.\n"
+        << "  * Use only on a trusted network; restrict this port with Windows "
+           "Firewall.\n"
+        << "  * For untrusted networks terminate TLS at a reverse proxy and "
+           "run with --tls-proxy --allowed-origin https://<public-host>.\n"
+        << "  * One-time credentials file (deleted after first login): "
+        << rh::PathToUtf8(auth.OnceCredentialsPath()) << "\n";
+  } else {
+    std::cout << "LAN access: disabled (loopback only)\n";
+  }
   std::cout << "web root: " << webRoot << "\n";
   std::cout << "data dir: " << dataDir << "\n";
   std::cout.flush();
 
-  if (!server.listen(host, port)) {
-    std::cerr << "failed to listen on " << host << ":" << port << "\n";
-    return 1;
+  // The HTTP server runs in a worker thread so the main thread can stop it,
+  // re-bind a different address (LAN enable/disable) and start it again.
+  std::uint64_t handledGeneration = 0;
+  while (true) {
+    std::thread acceptThread([&server]() { server.listen_after_bind(); });
+    std::string nextHost;
+    bool nextLan = false;
+    {
+      std::unique_lock<std::mutex> lock(runtime.controlMutex);
+      runtime.controlCv.wait(lock, [&]() {
+        return runtime.stopRequested || runtime.generation > handledGeneration;
+      });
+      if (runtime.stopRequested) {
+        lock.unlock();
+        server.stop();
+        acceptThread.join();
+        break;
+      }
+      handledGeneration = runtime.generation;
+      nextHost = runtime.pendingHost;
+      nextLan = runtime.pendingLan;
+    }
+    // Let the HTTP response that requested the switch flush before closing
+    // the listener (stop() waits for in-flight handlers).
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    server.stop();
+    acceptThread.join();
+    runtime.ApplyMode(nextLan, nextHost);
+    std::string fallbackReason;
+    bool bound = server.bind_to_port(nextHost, port);
+    if (!bound && nextLan) {
+      fallbackReason =
+          "failed to listen on " + nextHost + ":" + std::to_string(port);
+      std::cerr << "LAN rebind failed: " << fallbackReason
+                << "; falling back to 127.0.0.1\n";
+      nextHost = "127.0.0.1";
+      nextLan = false;
+      runtime.ApplyMode(false, nextHost);
+      rh::hubauth::LanConfig disabled;
+      disabled.enabled = false;
+      disabled.confirmed = false;
+      disabled.bindAddress = "";
+      disabled.requireAuthentication = true;
+      disabled.updatedAt = rh::hubauth::Iso8601Now();
+      disabled.updatedBy = "rh-hub-fallback";
+      std::string configError;
+      rh::hubauth::WriteLanConfigFile(
+          rh::Utf8ToPath(dataDir) / L"lan-access.json", disabled, configError);
+      RemoveLocalControlToken(dataDir);
+      auth.InvalidateAllSessions();
+      auth.Audit("lan_bind_failed", "", "", "", "", fallbackReason);
+      bound = server.bind_to_port(nextHost, port);
+    }
+    if (!bound) {
+      std::cerr << "failed to rebind on " << nextHost << ":" << port << "\n";
+      return 1;
+    }
+    currentHost = nextHost;
+    currentLan = nextLan;
+    writeState(currentLan, currentHost, fallbackReason);
+    std::cout << "rebound: " << (currentLan ? "LAN " : "loopback ")
+              << currentHost << ":" << port << "\n";
+    std::cout.flush();
   }
   return 0;
 }

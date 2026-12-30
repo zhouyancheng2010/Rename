@@ -78,8 +78,22 @@
     mfa_disabled: { text: "停用 MFA", className: "badge-warning" },
     mfa_reset: { text: "重置 MFA", className: "badge-warning" },
     mfa_verify_failed: { text: "MFA 校验失败", className: "badge-danger" },
+    mfa_verified: { text: "MFA 验证通过", className: "badge-success" },
+    mfa_challenge_issued: { text: "签发 MFA 挑战", className: "badge" },
+    mfa_recovery_code_used: { text: "使用恢复码", className: "badge-warning" },
+    mfa_recovery_codes_generated: { text: "生成恢复码", className: "badge-brand" },
+    mfa_enrollment_required: { text: "要求启用 MFA", className: "badge-warning" },
     auth_provider_updated: { text: "更新身份提供方", className: "badge-brand" },
     auth_provider_deleted: { text: "删除身份提供方", className: "badge-warning" },
+    user_sso_provisioned: { text: "SSO 自动建号", className: "badge-brand" },
+    sso_account_linked: { text: "SSO 账号关联", className: "badge-brand" },
+    sso_login_succeeded: { text: "SSO 登录成功", className: "badge-success" },
+    sso_login_failed: { text: "SSO 登录失败", className: "badge-danger" },
+    backup_restored: { text: "恢复备份", className: "badge-warning" },
+    backup_restore_failed: { text: "恢复备份失败", className: "badge-danger" },
+    license_limit_denied: { text: "许可证上限拒绝", className: "badge-warning" },
+    license_limits_exceeded: { text: "许可证上限超限", className: "badge-warning" },
+    webauthn_not_implemented: { text: "WebAuthn 未实现", className: "badge" },
   };
 
   const roleCapabilities = {
@@ -175,6 +189,12 @@
     healthTimer: null,
     viewTimer: null,
     loginHealthTimer: null,
+    mfaToken: "",
+    mfaChallengeUser: null,
+    mfaEnrollmentRequired: false,
+    mfaPromptShown: false,
+    mfaStatus: null,
+    ssoStatus: null,
   };
 
   let modalSubmit = null;
@@ -202,6 +222,14 @@
       "pageError", "pageErrorText", "pageErrorRetry", "modal", "modalTitle",
       "modalBody", "modalError", "modalErrorText", "modalClose", "modalCancel",
       "modalConfirm", "openRegister", "openRecover", "loginLinksSep",
+      "mfaForm", "mfaCode", "mfaRecoveryMode", "mfaSubmit", "mfaSpinner",
+      "mfaSubmitText", "mfaBack", "mfaHint", "mfaCodeLabel",
+      "ssoSection", "ssoOidc", "ssoSaml", "ssoLdapToggle", "ssoNote",
+      "ldapForm", "ldapUsername", "ldapPassword", "ldapSubmit", "ldapSpinner",
+      "ldapSubmitText", "ldapCancel", "openSecurity",
+      "mfaBanner", "mfaBannerText", "mfaBannerAction",
+      "sysSso", "sysMfaPolicy", "sysMfaEncryption", "sysWebauthn",
+      "loginLinks",
     ].forEach((id) => {
       el[id] = $(id);
     });
@@ -458,14 +486,21 @@
 
   function showLogin(message) {
     state.user = null;
+    state.mfaToken = "";
+    state.mfaChallengeUser = null;
+    state.mfaEnrollmentRequired = false;
+    state.mfaPromptShown = false;
     stopTimers();
     if (window.RHEnterprise && window.RHEnterprise.reset) {
       window.RHEnterprise.reset();
     }
     el.consoleView.hidden = true;
     el.loginView.hidden = false;
+    if (el.mfaBanner) el.mfaBanner.hidden = true;
+    resetMFAStep();
     document.title = "RenameHub 控制台";
     setLoginError(message || "");
+    void loadSSOStatus();
     if (el.name.value) {
       el.password.focus();
     } else {
@@ -487,9 +522,12 @@
     }
   }
 
-  function showConsole(user, expiresAt) {
+  function showConsole(user, expiresAt, options) {
+    const opts = options || {};
     state.user = user;
     state.expiresAt = expiresAt || state.expiresAt;
+    state.mfaToken = "";
+    state.mfaChallengeUser = null;
     el.loginView.hidden = true;
     el.consoleView.hidden = false;
     el.userDisplay.textContent = user.display_name || user.name || "管理员";
@@ -497,12 +535,21 @@
     el.userAvatar.textContent = (user.display_name || user.name || "A").trim().charAt(0).toUpperCase() || "A";
     el.infoExpires.textContent = formatDateTime(state.expiresAt);
     setLoginError("");
+    state.mfaEnrollmentRequired = opts.enrollmentRequired === true;
+    if (el.mfaBanner) el.mfaBanner.hidden = !state.mfaEnrollmentRequired;
+    state.mfaPromptShown = false;
     applyRoleVisibility();
     const initial = viewFromHash();
     switchView(initial, { updateHash: true });
     startTimers();
     void loadHealth();
     void probeLocalWorkbench();
+    void refreshMFAState().then((status) => {
+      if (status && status.enrollment_required && !state.mfaPromptShown) {
+        state.mfaPromptShown = true;
+        openSecurityModal();
+      }
+    });
   }
 
   function startTimers() {
@@ -578,6 +625,7 @@
         await window.RHEnterprise.refresh(state.activeView);
       } else if (state.activeView === "system") {
         await loadHealth();
+        await loadSecuritySummary();
       }
       if (state.activeView !== "overview") {
         hidePageError();
@@ -586,6 +634,10 @@
       }
     } catch (error) {
       if (handleAuthError(error)) return;
+      if (error && error.code === "mfa_enrollment_required") {
+        showMFAEnrollmentPrompt();
+        return;
+      }
       showPageError(error.message || "加载失败，请稍后重试。");
     }
   }
@@ -1197,6 +1249,520 @@
     });
   }
 
+  /* --------------------- SSO / MFA / security UI --------------------- */
+
+  const ssoErrorMessages = {
+    sso_state_invalid: "单点登录请求已失效或已使用，请重新发起登录。",
+    sso_access_denied: "身份提供方拒绝了本次登录。",
+    sso_account_not_found: "该单点登录账号尚未在控制台开通，请联系管理员。",
+    sso_not_enabled: "单点登录未启用，请使用本地账号登录。",
+    sso_license_limit: "许可证席位已用尽，无法自动开通单点登录账号，请联系管理员。",
+    sso_failed: "单点登录失败，请重试或联系管理员查看审计日志。",
+    sso_unavailable: "无法连接身份提供方，请稍后重试。",
+  };
+
+  function ssoErrorText(code) {
+    return ssoErrorMessages[code] || "单点登录失败，请重试或联系管理员。";
+  }
+
+  async function loadSSOStatus() {
+    try {
+      const status = await api("/auth/sso/status");
+      state.ssoStatus = status;
+      applySSOStatus(status);
+    } catch (error) {
+      state.ssoStatus = null;
+      applySSOStatus(null);
+    }
+  }
+
+  function applySSOStatus(status) {
+    if (!el.ssoSection) return;
+    const providers = (status && status.providers) || {};
+    const oidc = !!(providers.oidc && providers.oidc.login_enabled === true);
+    const saml = !!(providers.saml && providers.saml.login_enabled === true);
+    const ldap = !!(providers.ldap && providers.ldap.login_enabled === true);
+    if (el.ssoOidc) el.ssoOidc.hidden = !oidc;
+    if (el.ssoSaml) el.ssoSaml.hidden = !saml;
+    if (el.ssoLdapToggle) el.ssoLdapToggle.hidden = !ldap;
+    const any = oidc || saml || ldap;
+    el.ssoSection.hidden = !any;
+    if (el.ssoNote) {
+      el.ssoNote.hidden = !any;
+      if (any) {
+        el.ssoNote.textContent = "单点登录由管理员在控制台配置；登录失败不会显示具体原因，请联系管理员查看审计日志。";
+      }
+    }
+    if (!ldap) hideLDAPForm();
+  }
+
+  function showLDAPForm() {
+    if (!el.ldapForm) return;
+    el.ldapForm.hidden = false;
+    if (el.ssoLdapToggle) el.ssoLdapToggle.hidden = true;
+    if (el.ldapUsername) el.ldapUsername.focus();
+  }
+
+  function hideLDAPForm() {
+    if (!el.ldapForm) return;
+    el.ldapForm.hidden = true;
+    if (el.ldapPassword) el.ldapPassword.value = "";
+    if (el.ssoLdapToggle) {
+      const ldap = state.ssoStatus && state.ssoStatus.providers && state.ssoStatus.providers.ldap;
+      el.ssoLdapToggle.hidden = !(ldap && ldap.login_enabled === true);
+    }
+  }
+
+  function updateMFACodeMode() {
+    const recovery = !!(el.mfaRecoveryMode && el.mfaRecoveryMode.checked);
+    if (el.mfaCodeLabel) el.mfaCodeLabel.textContent = recovery ? "一次性恢复码" : "动态码";
+    if (el.mfaCode) {
+      el.mfaCode.placeholder = recovery ? "XXXXX-XXXXX" : "6 位动态码";
+      el.mfaCode.inputMode = recovery ? "text" : "numeric";
+      el.mfaCode.autocomplete = recovery ? "off" : "one-time-code";
+    }
+    if (el.mfaHint) {
+      el.mfaHint.textContent = recovery
+        ? "请输入一个尚未使用的一次性恢复码（格式 XXXXX-XXXXX）。每个恢复码只能使用一次；使用后请尽快在“安全设置”中重新生成。"
+        : "该账号已启用两步验证。请输入身份验证器中的 6 位动态码，或勾选下方使用一次性恢复码。";
+    }
+  }
+
+  function resetMFAStep() {
+    state.mfaToken = "";
+    state.mfaChallengeUser = null;
+    if (el.mfaForm) el.mfaForm.hidden = true;
+    if (el.loginForm) el.loginForm.hidden = false;
+    if (el.loginLinks) el.loginLinks.hidden = false;
+    if (el.mfaCode) el.mfaCode.value = "";
+    if (el.mfaRecoveryMode) el.mfaRecoveryMode.checked = false;
+    updateMFACodeMode();
+    applySSOStatus(state.ssoStatus);
+  }
+
+  function showMFAStep(data) {
+    state.mfaToken = data.mfa_token || "";
+    state.mfaChallengeUser = data.user || null;
+    setLoginError("");
+    if (el.loginForm) el.loginForm.hidden = true;
+    if (el.loginLinks) el.loginLinks.hidden = true;
+    if (el.ssoSection) el.ssoSection.hidden = true;
+    if (!el.mfaForm) return;
+    el.mfaForm.hidden = false;
+    if (el.mfaCode) el.mfaCode.value = "";
+    if (el.mfaRecoveryMode) el.mfaRecoveryMode.checked = false;
+    updateMFACodeMode();
+    const user = data.user || null;
+    const who = user ? (user.display_name || user.name || "") : "";
+    if (who && el.mfaHint) {
+      el.mfaHint.textContent = `${who} 已启用两步验证。请输入身份验证器中的 6 位动态码，或勾选下方使用一次性恢复码。`;
+    }
+    if (el.mfaCode) el.mfaCode.focus();
+  }
+
+  function finishLogin(data, name) {
+    writeSession(data.token, data.expires_at);
+    try {
+      if (el.remember && el.remember.checked) {
+        localStorage.setItem(rememberKey, name || "");
+      } else {
+        localStorage.removeItem(rememberKey);
+      }
+    } catch (error) {
+      // Storage may be unavailable in hardened browsers.
+    }
+    el.password.value = "";
+    showConsole(data.user, data.expires_at, { enrollmentRequired: data.mfa_enrollment_required === true });
+    switchView(viewFromHash(), { updateHash: true, replaceHash: true });
+  }
+
+  async function handleMFASubmit(event) {
+    event.preventDefault();
+    const code = (el.mfaCode.value || "").trim();
+    if (!code) {
+      setLoginError("请输入动态码或恢复码。");
+      return;
+    }
+    if (!state.mfaToken) {
+      resetMFAStep();
+      setLoginError("两步验证会话已失效，请重新登录。");
+      return;
+    }
+    setLoginError("");
+    el.mfaSubmit.disabled = true;
+    if (el.mfaSpinner) el.mfaSpinner.hidden = false;
+    if (el.mfaSubmitText) el.mfaSubmitText.textContent = "验证中…";
+    try {
+      const data = await api("/auth/mfa/verify", {
+        method: "POST",
+        body: { mfa_token: state.mfaToken, code },
+      });
+      el.mfaCode.value = "";
+      finishLogin(data, (data.user && data.user.name) || "");
+      if (data.used_recovery_code) {
+        const remaining = Number(data.recovery_codes_remaining) || 0;
+        showToast(`已使用一次性恢复码，剩余 ${remaining} 个；请尽快在“安全设置”中重新生成。`);
+      } else {
+        showToast("验证成功，已登录");
+      }
+    } catch (error) {
+      if (error && error.code === "invalid_mfa_token") {
+        resetMFAStep();
+        setLoginError("两步验证挑战已失效，请重新登录。");
+      } else if (error && error.status === 401) {
+        setLoginError("动态码或恢复码不正确，请重试。");
+        if (el.mfaCode) el.mfaCode.select();
+      } else {
+        setLoginError(error.message || "验证失败，请稍后重试。");
+      }
+    } finally {
+      el.mfaSubmit.disabled = false;
+      if (el.mfaSpinner) el.mfaSpinner.hidden = true;
+      if (el.mfaSubmitText) el.mfaSubmitText.textContent = "验证并登录";
+    }
+  }
+
+  async function handleLDAPSubmit(event) {
+    event.preventDefault();
+    const username = (el.ldapUsername.value || "").trim();
+    const password = el.ldapPassword.value || "";
+    if (!username || !password) {
+      setLoginError("请输入 LDAP 账号和口令。");
+      return;
+    }
+    setLoginError("");
+    el.ldapSubmit.disabled = true;
+    if (el.ldapSpinner) el.ldapSpinner.hidden = false;
+    if (el.ldapSubmitText) el.ldapSubmitText.textContent = "登录中…";
+    try {
+      const data = await api("/auth/ldap/login", {
+        method: "POST",
+        body: { username, password },
+      });
+      el.ldapPassword.value = "";
+      if (data.mfa_required) {
+        showMFAStep(data);
+        return;
+      }
+      finishLogin(data, username);
+    } catch (error) {
+      const retrySeconds = Math.max(1, Math.ceil(Number(error && error.retryAfter) || 0));
+      if (error && error.code === "login_locked") {
+        setLoginError(`登录失败次数过多，账号已临时锁定，请 ${retrySeconds} 秒后重试。`);
+      } else if (error && error.status === 401) {
+        setLoginError("LDAP 账号或口令不正确，请重试。");
+      } else if (error && error.code === "ldap_unavailable") {
+        setLoginError("目录服务暂时不可用，请稍后重试或联系管理员。");
+      } else if (error && error.code === "ldap_account_not_provisioned") {
+        setLoginError("该目录账号尚未开通控制台账号，请联系管理员。");
+      } else if (error && error.code === "license_seat_limit_exceeded") {
+        setLoginError("许可证席位已用尽，无法自动开通账号，请联系管理员。");
+      } else if (error && error.code === "sso_not_enabled") {
+        setLoginError("LDAP 登录未启用。");
+      } else {
+        setLoginError((error && error.message) || "LDAP 登录失败，请稍后重试。");
+      }
+    } finally {
+      el.ldapSubmit.disabled = false;
+      if (el.ldapSpinner) el.ldapSpinner.hidden = true;
+      if (el.ldapSubmitText) el.ldapSubmitText.textContent = "LDAP 登录";
+    }
+  }
+
+  async function handleSSOCode(code) {
+    resetMFAStep();
+    setLoginError("");
+    try {
+      const data = await api("/auth/sso/exchange", {
+        method: "POST",
+        body: { code },
+      });
+      if (data.mfa_required) {
+        showMFAStep(data);
+        return;
+      }
+      finishLogin(data, (data.user && data.user.name) || "");
+    } catch (error) {
+      if (error && error.code === "invalid_sso_code") {
+        setLoginError("单点登录一次性凭证已失效，请重新发起登录。");
+      } else {
+        setLoginError((error && error.message) || "单点登录失败，请重试。");
+      }
+    }
+  }
+
+  // consumeSSOParams handles the redirect from an OIDC/SAML callback
+  // (/?sso_code=... or /?sso_error=...). It returns true when it took over
+  // the login flow.
+  function consumeSSOParams() {
+    let params;
+    try {
+      params = new URLSearchParams(window.location.search);
+    } catch (error) {
+      return false;
+    }
+    const errorCode = params.get("sso_error");
+    const code = params.get("sso_code");
+    if (!errorCode && !code) return false;
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+    } catch (error) {
+      // History API may be unavailable in hardened browsers.
+    }
+    if (errorCode) {
+      resetMFAStep();
+      setLoginError(ssoErrorText(errorCode));
+      return true;
+    }
+    void handleSSOCode(code);
+    return true;
+  }
+
+  function showMFAEnrollmentPrompt() {
+    state.mfaEnrollmentRequired = true;
+    if (el.mfaBanner) el.mfaBanner.hidden = false;
+    if (!state.mfaPromptShown) {
+      state.mfaPromptShown = true;
+      openSecurityModal();
+    }
+  }
+
+  async function refreshMFAState() {
+    if (!state.token) return null;
+    try {
+      const status = await api("/auth/mfa");
+      state.mfaStatus = status;
+      const required = status.enrollment_required === true;
+      state.mfaEnrollmentRequired = required;
+      if (el.mfaBanner) el.mfaBanner.hidden = !required;
+      return status;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  async function loadSecuritySummary() {
+    if (el.sysSso) el.sysSso.textContent = "加载中…";
+    try {
+      const status = await api("/auth/sso/status");
+      state.ssoStatus = status;
+      const methods = Array.isArray(status.methods) ? status.methods : [];
+      const labels = { oidc: "OIDC", saml: "SAML", ldap: "LDAP / AD" };
+      if (el.sysSso) {
+        el.sysSso.textContent = methods.length
+          ? `已启用：${methods.map((method) => labels[method] || method).join("、")}`
+          : "未启用（仅本地账号登录）";
+      }
+      if (el.sysMfaPolicy) {
+        const policy = status.mfa_policy || {};
+        if (policy.enforced_for_all) el.sysMfaPolicy.textContent = "全局强制：所有账号";
+        else if (policy.enforced) el.sysMfaPolicy.textContent = `按角色强制：${(policy.required_roles || []).map(roleLabel).join("、")}`;
+        else el.sysMfaPolicy.textContent = "默认关闭（可选）";
+      }
+      if (el.sysWebauthn) {
+        el.sysWebauthn.textContent = status.webauthn_available === true ? "可用" : "未实现（仅数据模型与只读接口）";
+      }
+    } catch (error) {
+      if (el.sysSso) el.sysSso.textContent = "加载失败";
+    }
+    try {
+      const mfa = await api("/auth/mfa");
+      state.mfaStatus = mfa;
+      if (el.sysMfaEncryption) {
+        el.sysMfaEncryption.textContent = mfa.encryption_configured
+          ? "已启用（AES-GCM 加密存储）"
+          : "未配置密钥（明文存储；请设置 RH_MFA_ENCRYPTION_KEY）";
+      }
+    } catch (error) {
+      if (el.sysMfaEncryption) el.sysMfaEncryption.textContent = "—";
+    }
+  }
+
+  function mfaCredentialBody(input) {
+    const value = String(input || "").trim();
+    if (/^\d{6}$/.test(value) || /^[A-Za-z0-9]{5}-?[A-Za-z0-9]{5}$/.test(value)) {
+      return { code: value };
+    }
+    return { password: value };
+  }
+
+  function recoveryCodesHTML(codes, notice) {
+    const items = (codes || [])
+      .map((code) => `<div class="recovery-code">${escapeHtml(code)}</div>`)
+      .join("");
+    return `<div class="result-section">
+      <h3>一次性恢复码</h3>
+      <p class="modal-note">${escapeHtml(notice || "请立即保存这些恢复码；关闭后无法再次查看，每个恢复码只能使用一次。")}</p>
+      <div class="recovery-grid">${items}</div>
+    </div>`;
+  }
+
+  async function openSecurityModal() {
+    let status;
+    try {
+      status = await api("/auth/mfa");
+    } catch (error) {
+      if (handleAuthError(error)) return;
+      showToast((error && error.message) || "无法加载安全设置");
+      return;
+    }
+    state.mfaStatus = status;
+    renderSecurityModal(status, "");
+  }
+
+  function renderSecurityModal(status, extraHTML) {
+    const enabled = status.enabled === true;
+    const policy = status.policy || {};
+    let policyText = "默认关闭（可选）";
+    if (policy.enforced_for_all) policyText = "全局强制：所有账号";
+    else if (policy.enforced) policyText = `按角色强制：${(policy.required_roles || []).map(roleLabel).join("、")}`;
+    const encryptionText = status.encryption_configured
+      ? "TOTP 密钥已使用 AES-GCM 加密存储"
+      : "未配置 RH_MFA_ENCRYPTION_KEY：TOTP 密钥以明文存储，请管理员尽快配置环境密钥";
+    const recoveryText = enabled
+      ? `恢复码剩余 ${Number(status.recovery_codes_remaining) || 0} / ${Number(status.recovery_codes_total) || 0} 个`
+      : "尚未启用两步验证";
+    const setupArea = enabled
+      ? ""
+      : `<div id="secSetupArea">
+          <p class="modal-note">启用后，登录时需要输入身份验证器（如 Microsoft Authenticator、Google Authenticator）中的 6 位动态码，或使用一次性恢复码。TOTP 密钥只会在绑定步骤中显示一次。</p>
+          <button type="button" class="btn btn-primary btn-sm" id="secStartSetup">开始绑定身份验证器</button>
+        </div>`;
+    const manageArea = enabled
+      ? `<div class="mfield">
+          <label for="secCode">当前动态码 / 恢复码 / 账号口令（用于重新生成恢复码或停用）</label>
+          <input id="secCode" class="text-input" autocomplete="off" placeholder="6 位动态码、XXXXX-XXXXX 恢复码或账号口令" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-sm" id="secRegenerate">重新生成恢复码</button>
+          <button type="button" class="btn btn-danger btn-sm" id="secDisable">停用两步验证</button>
+          <button type="button" class="btn btn-sm" id="secRefresh">刷新状态</button>
+        </div>`
+      : `<div class="modal-actions"><button type="button" class="btn btn-sm" id="secRefresh">刷新状态</button></div>`;
+    const body = `
+      ${extraHTML || ""}
+      <dl class="kv kv-detail">
+        <div><dt>两步验证</dt><dd>${enabled ? '<span class="badge badge-success">已启用</span>' : '<span class="badge">未启用</span>'}</dd></div>
+        <div><dt>MFA 强制策略</dt><dd>${escapeHtml(policyText)}</dd></div>
+        <div><dt>恢复码</dt><dd>${escapeHtml(recoveryText)}</dd></div>
+        <div><dt>密钥存储</dt><dd>${escapeHtml(encryptionText)}</dd></div>
+        <div><dt>WebAuthn / Passkey</dt><dd>本版本仅提供数据模型与只读接口，尚未启用登录验证</dd></div>
+      </dl>
+      ${setupArea}
+      ${manageArea}
+      <div id="secRecoveryArea"></div>`;
+    openModal({
+      title: "安全设置 · 两步验证",
+      confirmText: "关闭",
+      hideCancel: true,
+      wide: true,
+      body,
+      onSubmit: async () => true,
+    });
+    bindSecurityModalEvents();
+  }
+
+  function bindSecurityModalEvents() {
+    const start = $("secStartSetup");
+    if (start) {
+      start.addEventListener("click", async () => {
+        start.disabled = true;
+        try {
+          const setup = await api("/auth/mfa/setup", { method: "POST" });
+          const area = $("secSetupArea");
+          if (!area) return;
+          area.innerHTML = `<p class="modal-note">请用身份验证器扫描或手动录入以下密钥（或使用 otpauth 链接），然后输入当前 6 位动态码完成绑定。密钥只显示一次。</p>
+            <div class="mfield"><label>密钥（手动录入）</label><div class="secret-box" id="secSecret">${escapeHtml(setup.secret)}</div></div>
+            <div class="mfield"><label>otpauth 链接</label><div class="secret-box">${escapeHtml(setup.otpauth_url)}</div></div>
+            <div class="mfield"><label for="secEnableCode">动态码</label><input id="secEnableCode" class="text-input" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位动态码" /></div>
+            <button type="button" class="btn btn-primary btn-sm" id="secEnable">绑定并启用</button>`;
+          const enableButton = $("secEnable");
+          if (enableButton) {
+            enableButton.addEventListener("click", async () => {
+              const code = ($("secEnableCode").value || "").trim();
+              if (!code) {
+                showModalError("请输入 6 位动态码。");
+                return;
+              }
+              enableButton.disabled = true;
+              try {
+                const result = await api("/auth/mfa/enable", {
+                  method: "POST",
+                  body: { code, generate_recovery_codes: true },
+                });
+                state.mfaEnrollmentRequired = false;
+                if (el.mfaBanner) el.mfaBanner.hidden = true;
+                showToast("已启用两步验证");
+                const status = await api("/auth/mfa");
+                state.mfaStatus = status;
+                renderSecurityModal(status, recoveryCodesHTML(result.recovery_codes || [], "两步验证已启用。请立即保存以下一次性恢复码；关闭后无法再次查看，每个恢复码只能使用一次。"));
+              } catch (error) {
+                showModalError((error && error.message) || "启用失败，请重试。");
+                enableButton.disabled = false;
+              }
+            });
+          }
+        } catch (error) {
+          showModalError((error && error.message) || "初始化失败，请重试。");
+          start.disabled = false;
+        }
+      });
+    }
+    const regenerate = $("secRegenerate");
+    if (regenerate) {
+      regenerate.addEventListener("click", async () => {
+        const input = ($("secCode").value || "").trim();
+        if (!input) {
+          showModalError("请输入当前动态码、恢复码或账号口令。");
+          return;
+        }
+        regenerate.disabled = true;
+        try {
+          const result = await api("/auth/mfa/recovery-codes", {
+            method: "POST",
+            body: mfaCredentialBody(input),
+          });
+          const status = await api("/auth/mfa");
+          state.mfaStatus = status;
+          renderSecurityModal(status, recoveryCodesHTML(result.recovery_codes || [], "已重新生成恢复码，旧的恢复码已全部失效。请立即保存新恢复码；关闭后无法再次查看。"));
+        } catch (error) {
+          showModalError((error && error.message) || "生成恢复码失败，请重试。");
+          regenerate.disabled = false;
+        }
+      });
+    }
+    const disable = $("secDisable");
+    if (disable) {
+      disable.addEventListener("click", async () => {
+        const input = ($("secCode").value || "").trim();
+        if (!input) {
+          showModalError("停用两步验证需要输入当前动态码、恢复码或账号口令。");
+          return;
+        }
+        disable.disabled = true;
+        try {
+          await api("/auth/mfa/disable", {
+            method: "POST",
+            body: mfaCredentialBody(input),
+          });
+          showToast("已停用两步验证");
+          const status = await api("/auth/mfa");
+          state.mfaStatus = status;
+          renderSecurityModal(status, '<div class="inline-result is-ok">两步验证已停用，恢复码已全部作废。</div>');
+        } catch (error) {
+          showModalError((error && error.message) || "停用失败，请重试。");
+          disable.disabled = false;
+        }
+      });
+    }
+    const refresh = $("secRefresh");
+    if (refresh) {
+      refresh.addEventListener("click", () => {
+        void openSecurityModal();
+      });
+    }
+  }
+
   /* ----------------------------- auth flow --------------------------- */
 
   async function handleLoginSubmit(event) {
@@ -1214,19 +1780,11 @@
         method: "POST",
         body: { name, pass: password },
       });
-      writeSession(data.token, data.expires_at);
-      try {
-        if (el.remember.checked) {
-          localStorage.setItem(rememberKey, name);
-        } else {
-          localStorage.removeItem(rememberKey);
-        }
-      } catch (error) {
-        // Storage may be unavailable in hardened browsers.
+      if (data.mfa_required) {
+        showMFAStep(data);
+        return;
       }
-      el.password.value = "";
-      showConsole(data.user, data.expires_at);
-      switchView(viewFromHash(), { updateHash: true, replaceHash: true });
+      finishLogin(data, name);
     } catch (error) {
       const retrySeconds = Math.max(1, Math.ceil(Number(error.retryAfter) || 0));
       setLoginError(
@@ -1280,6 +1838,33 @@
 
   function bindEvents() {
     el.loginForm.addEventListener("submit", handleLoginSubmit);
+    if (el.mfaForm) el.mfaForm.addEventListener("submit", handleMFASubmit);
+    if (el.mfaRecoveryMode) el.mfaRecoveryMode.addEventListener("change", updateMFACodeMode);
+    if (el.mfaBack) {
+      el.mfaBack.addEventListener("click", () => {
+        resetMFAStep();
+        setLoginError("");
+        if (el.name) el.name.focus();
+      });
+    }
+    if (el.ssoLdapToggle) el.ssoLdapToggle.addEventListener("click", showLDAPForm);
+    if (el.ldapCancel) {
+      el.ldapCancel.addEventListener("click", () => {
+        hideLDAPForm();
+        setLoginError("");
+      });
+    }
+    if (el.ldapForm) el.ldapForm.addEventListener("submit", handleLDAPSubmit);
+    if (el.openSecurity) {
+      el.openSecurity.addEventListener("click", () => {
+        void openSecurityModal();
+      });
+    }
+    if (el.mfaBannerAction) {
+      el.mfaBannerAction.addEventListener("click", () => {
+        void openSecurityModal();
+      });
+    }
     el.togglePassword.addEventListener("click", () => {
       const showing = el.password.type === "text";
       el.password.type = showing ? "password" : "text";
@@ -1429,11 +2014,14 @@
       // Storage may be unavailable in hardened browsers.
     }
     void loadHealth();
+    void loadSSOStatus();
     state.loginHealthTimer = setInterval(() => {
       if (el.loginView.hidden) return;
       void loadHealth();
     }, 30000);
-    void restoreSession();
+    if (!consumeSSOParams()) {
+      void restoreSession();
+    }
   }
 
   if (document.readyState === "loading") {

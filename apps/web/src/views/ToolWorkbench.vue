@@ -18,6 +18,8 @@ import {
   FolderOpened,
   InfoFilled,
   Loading,
+  Lock,
+  MagicStick,
   Plus,
   Refresh,
   RefreshLeft,
@@ -54,7 +56,14 @@ import {
 } from "../api";
 import RuleSummary from "../components/RuleSummary.vue";
 import { findPreset, RULE_PRESETS, type PresetRule, type RulePreset } from "../presets";
-import { t } from "../i18n";
+import { locale, t } from "../i18n";
+import {
+  ASSISTANT_EXAMPLES,
+  ASSISTANT_MAX_INSTRUCTION,
+  parseInstruction,
+  type AssistantResult,
+} from "../assistant";
+import { SCRIPT_MAX_BYTES, createRuleFromApi, validateRule, validateScriptText } from "../rules";
 import { describeCode, errorText, formatBytes, formatFileTime, getParentPath, shortenId } from "../utils";
 import type { ToolMode } from "../router";
 
@@ -958,13 +967,15 @@ const rename = reactive({
     | "trim"
     | "parent_name"
     | "regex_replace"
-    | "split_template",
+    | "split_template"
+    | "script",
   cleanPattern: "",
   cleanReplacement: "",
   splitDelimiter: "-",
   splitTemplate: "{1}-{0}",
   splitTrim: false,
   cleanTrimMode: "both" as "both" | "start" | "end",
+  scriptSource: "",
   saveMode: "inplace" as "inplace" | "move" | "copy",
   saveDir: "",
   verifyHash: false,
@@ -974,6 +985,108 @@ const rename = reactive({
 const presetRules = ref<ApiRule[] | null>(null);
 const presetName = ref("");
 const importFileInput = ref<HTMLInputElement | null>(null);
+
+// RULE-018: local deterministic AI rule assistant. The panel only generates
+// controlled DSL rules; applying them adds them to the current rules and
+// triggers the normal live preview. Nothing is executed and no file name or
+// content is read or sent anywhere.
+const assistant = reactive({
+  open: false,
+  instruction: "",
+  result: null as AssistantResult | null,
+  applied: false,
+  appliedRules: [] as ApiRule[],
+  error: "",
+});
+
+const assistantLocale = computed<"zh" | "en">(() => (locale.value === "en" ? "en" : "zh"));
+const assistantExamples = computed(() =>
+  ASSISTANT_EXAMPLES.map((example) => (assistantLocale.value === "en" ? example.en : example.zh)),
+);
+const assistantResultApplied = computed(
+  () =>
+    assistant.applied &&
+    assistant.result?.ok === true &&
+    JSON.stringify(assistant.result.rules) === JSON.stringify(assistant.appliedRules),
+);
+
+const scriptProblem = computed(() => {
+  if (rename.cleanMode !== "script" || !rename.scriptSource.trim()) return null;
+  return validateScriptText(rename.scriptSource);
+});
+const scriptByteCount = computed(() => new TextEncoder().encode(rename.scriptSource).length);
+const scriptExamples = computed(() => [
+  { label: t("wb.script.example1"), script: "return lower(name()) + ext();" },
+  { label: t("wb.script.example2"), script: 'return pad(index() + 1, 3) + "-" + name() + ext();' },
+  {
+    label: t("wb.script.example3"),
+    script: 'return regex(name(), "^([0-9]+)-(.+)$", "$2-$1") + ext();',
+  },
+]);
+
+function toggleAssistant() {
+  assistant.open = !assistant.open;
+}
+
+function generateAssistantRules() {
+  assistant.error = "";
+  const result = parseInstruction(assistant.instruction, assistantLocale.value);
+  assistant.result = result;
+  if (!result.ok) {
+    assistant.error = result.error || t("wb.ai.error");
+  }
+}
+
+function applyAssistantRules() {
+  const result = assistant.result;
+  if (!result || !result.ok || result.rules.length === 0) {
+    assistant.error = t("wb.ai.noRules");
+    return;
+  }
+  const problems = result.rules
+    .map((rule) => validateRule(createRuleFromApi(rule)))
+    .filter((problem): problem is string => Boolean(problem));
+  if (problems.length > 0) {
+    assistant.error = problems[0];
+    ElMessage.warning(problems[0]);
+    return;
+  }
+  // Applying replaces any active template: the AI rules become the current
+  // rule set. They still require the normal preview and explicit execute.
+  if (presetRules.value) {
+    presetRules.value = null;
+    presetName.value = "";
+  }
+  assistant.appliedRules = result.rules.map((rule) => ({ ...rule }));
+  assistant.applied = true;
+  assistant.error = "";
+  preview.overrides = {};
+  ElMessage.success(t("wb.ai.applied", { n: assistant.appliedRules.length }));
+}
+
+function unapplyAssistantRules() {
+  assistant.applied = false;
+  assistant.appliedRules = [];
+  preview.overrides = {};
+}
+
+function clearAssistant() {
+  assistant.instruction = "";
+  assistant.result = null;
+  assistant.applied = false;
+  assistant.appliedRules = [];
+  assistant.error = "";
+  preview.overrides = {};
+}
+
+function useAssistantExample(example: string) {
+  assistant.instruction = example;
+  generateAssistantRules();
+}
+
+function useScriptExample(script: string) {
+  rename.scriptSource = script;
+}
 
 const renameTabs = computed<Array<{ key: RenameTab; label: string }>>(() => [
   { key: "templates", label: t("wb.panel.tab.templates") },
@@ -1035,6 +1148,7 @@ function resetRenamePanel() {
   rename.splitTemplate = "{1}-{0}";
   rename.splitTrim = false;
   rename.cleanTrimMode = "both";
+  rename.scriptSource = "";
   rename.saveMode = "inplace";
   rename.saveDir = "";
   rename.verifyHash = false;
@@ -1043,6 +1157,11 @@ function resetRenamePanel() {
   ruleDisabled.value = [];
   presetRules.value = null;
   presetName.value = "";
+  assistant.instruction = "";
+  assistant.result = null;
+  assistant.applied = false;
+  assistant.appliedRules = [];
+  assistant.error = "";
 }
 
 function hasExtension(text: string): boolean {
@@ -1120,6 +1239,10 @@ function buildRenameRuleEntries(): Array<{ key: string; rule: ApiRule }> {
             trim_fields: rename.splitTrim,
           });
         }
+      } else if (rename.cleanMode === "script") {
+        if (rename.scriptSource.trim()) {
+          add("primary", { type: "script", script: rename.scriptSource });
+        }
       } else if (rename.cleanPattern.trim()) {
         add("primary", {
           type: "regex_replace",
@@ -1139,6 +1262,14 @@ function buildRenameRuleEntries(): Array<{ key: string; rule: ApiRule }> {
         });
       }
     }
+  }
+  // RULE-018: applied AI rules are ordinary controlled DSL rules. They sit
+  // after the tab's primary rule and before the shared modifiers, so the
+  // live preview and execution use exactly the same engine path.
+  if (assistant.applied && assistant.appliedRules.length > 0) {
+    assistant.appliedRules.forEach((rule, index) => {
+      add(`assistant:${index}`, rule);
+    });
   }
   if (rename.numbering.enabled) {
     const numbering = rename.numbering;
@@ -2267,6 +2398,8 @@ function applyPresetFromRoute() {
   if (!preset) return;
   presetRules.value = preset.rules as PresetRule[];
   presetName.value = preset.name;
+  assistant.applied = false;
+  assistant.appliedRules = [];
   ruleOrder.value = [];
   ruleDisabled.value = [];
   ElMessage.success(t("wb.info.presetApplied", { name: preset.name }));
@@ -2353,6 +2486,9 @@ const currentRuleSource = computed(() => {
   if (presetName.value && presetRules.value && presetRules.value.length > 0) {
     return t("wb.rules.sourceTemplate", { name: presetName.value });
   }
+  if (assistant.applied && assistant.appliedRules.length > 0) {
+    return t("wb.rules.sourceAssistant");
+  }
   return currentRuleItems.value.length > 0 ? t("wb.rules.sourceManual") : t("wb.rules.sourceNone");
 });
 
@@ -2434,6 +2570,8 @@ function toggleRuleDisabled(key: string) {
 function applyPreset(preset: RulePreset) {
   presetRules.value = preset.rules as PresetRule[];
   presetName.value = preset.name;
+  assistant.applied = false;
+  assistant.appliedRules = [];
   ruleOrder.value = [];
   ruleDisabled.value = [];
   rename.tab = "templates";
@@ -2656,6 +2794,7 @@ watch(
     rename.splitTemplate,
     rename.splitTrim,
     rename.cleanTrimMode,
+    rename.scriptSource,
   ],
   () => {
     // Switching tabs is a settings change too: a template only stays active
@@ -2674,6 +2813,17 @@ watch(
   [presetRules, presetName, ruleOrder, ruleDisabled],
   () => {
     writeStoredRuleState();
+    preview.overrides = {};
+    scheduleLivePreview();
+  },
+  { deep: true },
+);
+
+// Applying, replacing or clearing AI rules changes the current rule set, so
+// refresh the live preview through the same debounced path as manual edits.
+watch(
+  () => [assistant.applied, assistant.appliedRules],
+  () => {
     preview.overrides = {};
     scheduleLivePreview();
   },
@@ -2981,6 +3131,18 @@ function clearPreset() {
             <el-icon><component :is="isMkdir ? FolderAdd : isExtract ? Download : isTime ? Clock : VideoPlay" /></el-icon>
             <span>{{ isMkdir ? t("wb.panel.mkdir") : isExtract ? t("wb.panel.extract") : isTime ? t("wb.panel.time", { items: itemNoun }) : t("wb.panel.workbench") }}</span>
           </div>
+          <button
+            v-if="isRename"
+            type="button"
+            class="panel-ai-entry"
+            :class="{ 'is-active': assistant.open }"
+            :aria-expanded="assistant.open"
+            aria-controls="aiAssistantPanel"
+            @click="toggleAssistant"
+          >
+            <el-icon><MagicStick /></el-icon>
+            <span>{{ t("wb.ai.entry") }}</span>
+          </button>
           <el-tooltip v-if="isRename" :content="t('wb.panel.reset')" placement="bottom">
             <button type="button" class="panel-reset" :aria-label="t('wb.panel.reset')" @click="resetRenamePanel">
               <el-icon><Refresh /></el-icon>
@@ -2990,6 +3152,111 @@ function clearPreset() {
 
         <!-- Rename workbench -->
         <template v-if="isRename">
+          <div v-if="assistant.open" id="aiAssistantPanel" class="ai-panel">
+            <div class="ai-panel-head">
+              <span class="ai-panel-title">
+                <el-icon><MagicStick /></el-icon>
+                {{ t("wb.ai.title") }}
+              </span>
+              <span class="ai-panel-badge">{{ t("wb.ai.localBadge") }}</span>
+              <button type="button" class="ai-panel-close" :aria-label="t('wb.ai.close')" :title="t('wb.ai.close')" @click="assistant.open = false">×</button>
+            </div>
+            <p class="p-hint ai-panel-hint">{{ t("wb.ai.hint") }}</p>
+            <el-input
+              id="aiInstruction"
+              v-model="assistant.instruction"
+              type="textarea"
+              :rows="3"
+              resize="none"
+              :maxlength="ASSISTANT_MAX_INSTRUCTION"
+              :placeholder="t('wb.ai.placeholder')"
+              @keydown.ctrl.enter.prevent="generateAssistantRules"
+            />
+            <div class="ai-examples">
+              <span class="ai-examples-label">{{ t("wb.ai.examples") }}</span>
+              <button
+                v-for="example in assistantExamples"
+                :key="example"
+                type="button"
+                class="ai-example-chip"
+                @click="useAssistantExample(example)"
+              >
+                {{ example }}
+              </button>
+            </div>
+            <div class="ai-actions">
+              <el-button
+                type="primary"
+                size="small"
+                :icon="MagicStick"
+                :disabled="!assistant.instruction.trim()"
+                @click="generateAssistantRules"
+              >
+                {{ assistant.result ? t("wb.ai.regenerate") : t("wb.ai.generate") }}
+              </el-button>
+              <el-button size="small" :disabled="!assistant.result?.ok" @click="applyAssistantRules">
+                {{ t("wb.ai.apply") }}
+              </el-button>
+              <el-button size="small" :disabled="!assistant.instruction && !assistant.result && !assistant.applied" @click="clearAssistant">
+                {{ t("wb.ai.clear") }}
+              </el-button>
+            </div>
+            <p class="ai-privacy">
+              <el-icon><Lock /></el-icon>
+              <span>{{ t("wb.ai.privacy") }} · {{ t("wb.ai.remoteNote") }}</span>
+            </p>
+            <p v-if="assistant.error" class="ai-error" role="alert">{{ assistant.error }}</p>
+            <p v-if="!assistant.result && !assistant.error" class="p-hint ai-empty">{{ t("wb.ai.empty") }}</p>
+            <div v-if="assistant.result" class="ai-result">
+              <template v-if="assistant.result.ok">
+                <div class="ai-result-head">
+                  <span class="ai-result-title">{{ t("wb.ai.rulesTitle") }} · {{ t("wb.ai.ruleCount", { n: assistant.result.rules.length }) }}</span>
+                  <span v-if="assistantResultApplied" class="ai-applied-tag">{{ t("wb.ai.appliedTag") }}</span>
+                  <span v-else-if="assistant.applied" class="ai-pending-note">{{ t("wb.ai.notApplied") }}</span>
+                </div>
+                <div class="ai-rule-list">
+                  <div v-for="(rule, index) in assistant.result.rules" :key="`g${index}`" class="ai-rule-row">
+                    <span class="rule-chip-index">{{ index + 1 }}</span>
+                    <RuleSummary :rule="rule" />
+                  </div>
+                </div>
+                <div class="ai-explain">
+                  <span class="ai-explain-title">{{ t("wb.ai.explainTitle") }}</span>
+                  <ol>
+                    <li v-for="(line, index) in assistant.result.explanations" :key="`e${index}`">{{ line }}</li>
+                  </ol>
+                </div>
+                <p v-for="(note, index) in assistant.result.notes" :key="`n${index}`" class="p-hint">{{ note }}</p>
+              </template>
+              <template v-else>
+                <p class="ai-error" role="alert">{{ t("wb.ai.error") }}：{{ assistant.result.error }}</p>
+                <div class="ai-suggestions">
+                  <span class="ai-explain-title">{{ t("wb.ai.suggestions") }}</span>
+                  <button
+                    v-for="example in assistant.result.suggestions"
+                    :key="example"
+                    type="button"
+                    class="ai-example-chip"
+                    @click="useAssistantExample(example)"
+                  >
+                    {{ example }}
+                  </button>
+                </div>
+              </template>
+            </div>
+            <div v-if="assistant.applied && assistant.appliedRules.length > 0" class="ai-applied">
+              <div class="ai-result-head">
+                <span class="ai-result-title">{{ t("wb.ai.appliedRulesTitle") }} · {{ t("wb.ai.ruleCount", { n: assistant.appliedRules.length }) }}</span>
+                <button type="button" class="btn-link" @click="unapplyAssistantRules">{{ t("wb.ai.clear") }}</button>
+              </div>
+              <div class="ai-rule-list">
+                <div v-for="(rule, index) in assistant.appliedRules" :key="`a${index}`" class="ai-rule-row">
+                  <span class="rule-chip-index">{{ index + 1 }}</span>
+                  <RuleSummary :rule="rule" />
+                </div>
+              </div>
+            </div>
+          </div>
           <div v-if="presetName" class="preset-banner">
             <el-icon><InfoFilled /></el-icon>
             <span>{{ t("wb.panel.presetBanner", { name: presetName }) }}</span>
@@ -3193,6 +3460,7 @@ function clearPreset() {
                   <el-option :label="t('wb.clean.parentName')" value="parent_name" />
                   <el-option :label="t('wb.clean.splitTemplate')" value="split_template" />
                   <el-option :label="t('wb.clean.regex')" value="regex_replace" />
+                  <el-option :label="t('rule.type.script.label')" value="script" />
                 </el-select>
               </div>
               <template v-if="rename.cleanMode === 'strip_prefix' || rename.cleanMode === 'strip_suffix'">
@@ -3232,6 +3500,44 @@ function clearPreset() {
                   <el-checkbox v-model="rename.splitTrim" />
                   <span>{{ t("wb.clean.splitTrim") }}</span>
                 </label>
+              </template>
+              <template v-else-if="rename.cleanMode === 'script'">
+                <p class="p-hint">{{ t("wb.script.hint") }}</p>
+                <div class="p-field">
+                  <label class="p-label" for="scriptSource">{{ t("wb.script.source") }}</label>
+                  <el-input
+                    id="scriptSource"
+                    v-model="rename.scriptSource"
+                    class="mono-input"
+                    type="textarea"
+                    :rows="5"
+                    resize="none"
+                    :placeholder="t('wb.script.placeholder')"
+                  />
+                  <div class="script-meta">
+                    <span :class="{ 'is-over': scriptByteCount > SCRIPT_MAX_BYTES }">{{ t("wb.script.bytes", { n: scriptByteCount }) }}</span>
+                    <span>{{ t("wb.script.returnNote") }}</span>
+                  </div>
+                  <p v-if="scriptProblem" class="p-hint is-warning" role="alert">{{ scriptProblem }}</p>
+                </div>
+                <div class="script-examples">
+                  <span class="ai-examples-label">{{ t("wb.script.examples") }}</span>
+                  <button
+                    v-for="example in scriptExamples"
+                    :key="example.label"
+                    type="button"
+                    class="ai-example-chip"
+                    @click="useScriptExample(example.script)"
+                  >
+                    {{ example.label }}
+                  </button>
+                </div>
+                <div class="script-docs">
+                  <div class="script-docs-title">{{ t("wb.script.docsTitle") }}</div>
+                  <p>{{ t("wb.script.syntax") }}</p>
+                  <p>{{ t("wb.script.functions") }}</p>
+                  <p>{{ t("wb.script.limits") }}</p>
+                </div>
               </template>
               <template v-else>
                 <div class="p-field">
@@ -5231,5 +5537,297 @@ function clearPreset() {
   .live-row .name-meta {
     display: none;
   }
+}
+
+/* RULE-018 AI assistant panel + RULE-017 restricted script editor */
+.panel-ai-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  margin-left: auto;
+  padding: 0 10px;
+  color: var(--rh-accent-strong);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 13px;
+  cursor: pointer;
+}
+
+.panel-ai-entry .el-icon {
+  font-size: 13px;
+}
+
+.panel-ai-entry:hover,
+.panel-ai-entry.is-active {
+  color: #fff;
+  background: var(--rh-accent);
+  border-color: var(--rh-accent);
+}
+
+.ai-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  max-height: 52vh;
+  padding: 10px 14px 12px;
+  overflow-y: auto;
+  background: var(--rh-surface-2);
+  border-bottom: 1px solid var(--rh-border-soft);
+}
+
+.ai-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--rh-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ai-panel-title .el-icon {
+  color: var(--rh-accent);
+  font-size: 14px;
+}
+
+.ai-panel-badge {
+  padding: 1px 7px;
+  color: var(--rh-accent-strong);
+  font-size: 10px;
+  background: var(--rh-accent-soft);
+  border: 1px solid var(--rh-accent-border);
+  border-radius: 8px;
+}
+
+.ai-panel-close {
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+  padding: 0;
+  color: var(--rh-muted);
+  font-size: 15px;
+  line-height: 1;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.ai-panel-close:hover {
+  color: var(--rh-ink);
+  background: var(--rh-surface-3);
+}
+
+.ai-panel-hint,
+.ai-empty {
+  margin: 0;
+}
+
+.ai-examples,
+.script-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.ai-examples-label {
+  flex-basis: 100%;
+  color: var(--rh-faint);
+  font-size: 10.5px;
+}
+
+.ai-example-chip {
+  max-width: 100%;
+  padding: 2px 8px;
+  color: var(--rh-ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: left;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.ai-example-chip:hover {
+  color: var(--rh-accent-strong);
+  background: var(--rh-accent-soft);
+  border-color: var(--rh-accent-border);
+}
+
+.ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-privacy {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.ai-privacy .el-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--rh-accent);
+}
+
+.ai-error {
+  margin: 0;
+  padding: 5px 8px;
+  color: var(--rh-danger-ink);
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: var(--rh-danger-soft);
+  border: 1px solid var(--rh-danger-border);
+  border-radius: 5px;
+}
+
+.ai-result,
+.ai-applied {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--rh-surface);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 7px;
+}
+
+.ai-result-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.ai-result-title {
+  color: var(--rh-ink-2);
+  font-weight: 600;
+}
+
+.ai-applied-tag {
+  padding: 1px 7px;
+  color: var(--rh-success-ink);
+  font-size: 10px;
+  background: var(--rh-success-soft);
+  border: 1px solid var(--rh-success-border);
+  border-radius: 8px;
+}
+
+.ai-pending-note {
+  color: var(--rh-warning-ink);
+  font-size: 10.5px;
+}
+
+.ai-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 6px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 5px;
+}
+
+.ai-rule-row .rule-chip-index {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--rh-accent-strong);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  background: var(--rh-accent-soft);
+  border-radius: 50%;
+}
+
+.ai-explain {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ai-explain-title {
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.ai-explain ol {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--rh-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.ai-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.script-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 4px;
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.script-meta .is-over {
+  color: var(--rh-danger);
+  font-weight: 600;
+}
+
+.script-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  color: var(--rh-muted);
+  font-size: 10.5px;
+  line-height: 1.55;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 6px;
+}
+
+.script-docs-title {
+  color: var(--rh-ink-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.script-docs p {
+  margin: 0;
 }
 </style>

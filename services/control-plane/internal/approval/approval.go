@@ -17,6 +17,9 @@ const (
 	// ActionRetentionCleanup is the approval action required before retention
 	// cleanup physically deletes records.
 	ActionRetentionCleanup = "retention_cleanup"
+	// ActionBackupRestore is the approval action required for a four-eyes
+	// metadata restore. The approval target_path must be the backup id.
+	ActionBackupRestore = "backup_restore"
 )
 
 // Status values for approvals.

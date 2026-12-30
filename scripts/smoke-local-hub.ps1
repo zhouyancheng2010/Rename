@@ -1,12 +1,16 @@
 [CmdletBinding()]
 param(
-  [int]$Port = 18420
+  [int]$Port = 18420,
+  [int]$LanPort = 18439,
+  [switch]$Lan,
+  [string]$HubExe = '',
+  [string]$WebRoot = ''
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$exe = Join-Path $repoRoot "build\bin\Release\rh-hub.exe"
-$webRoot = Join-Path $repoRoot "engine\web"
+$exe = $(if ($HubExe) { [IO.Path]::GetFullPath($HubExe) } else { Join-Path $repoRoot "build\bin\Release\rh-hub.exe" })
+$webRoot = $(if ($WebRoot) { [IO.Path]::GetFullPath($WebRoot) } else { Join-Path $repoRoot "engine\web" })
 if (-not (Test-Path -LiteralPath $exe)) {
   throw "rh-hub.exe not found at $exe; build the C++ targets first"
 }
@@ -37,6 +41,28 @@ function Invoke-Json {
     $parameters.ContentType = $ContentType
   }
   return Invoke-RestMethod @parameters
+}
+
+function Get-LanIPv4 {
+  $candidates = @()
+  foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+    foreach ($unicast in $nic.GetIPProperties().UnicastAddresses) {
+      if ($unicast.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+      $ip = $unicast.Address.IPAddressToString
+      if ($ip -like '127.*' -or $ip -like '169.254.*' -or $ip -eq '0.0.0.0') { continue }
+      $candidates += $ip
+    }
+  }
+  $preferred = $candidates | Where-Object { $_ -like '192.168.*' } | Select-Object -First 1
+  if (-not $preferred) { $preferred = $candidates | Where-Object { $_ -like '10.*' } | Select-Object -First 1 }
+  if (-not $preferred) { $preferred = $candidates | Select-Object -First 1 }
+  return $preferred
+}
+
+function Get-ErrorStatus {
+  param($ErrorRecord)
+  try { return [int]$ErrorRecord.Exception.Response.StatusCode } catch { return 0 }
 }
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -79,8 +105,20 @@ $result = [ordered]@{
   job_detail_can_undo = $false
   undo_state = $null
   restored = $false
+  lan = [bool]$Lan
+  lan_address = $null
+  lan_token_in_page = $null
+  lan_unauthenticated_status = $null
+  lan_login_status = $null
+  lan_api_status = $null
+  lan_bad_origin_status = $null
+  lan_csrf_status = $null
+  lan_disable_status = $null
+  lan_port_released = $null
   passed = $false
 }
+$lanProcess = $null
+$lanPassed = $true
 
 try {
   $ready = $false
@@ -161,8 +199,120 @@ try {
   if (-not $result.passed) {
     throw "smoke assertions failed"
   }
+
+  if ($Lan) {
+    $lanIp = Get-LanIPv4
+    $result.lan_address = $lanIp
+    if (-not $lanIp) {
+      throw "no non-loopback IPv4 address available for the LAN smoke"
+    }
+    $lanBase = "http://" + $lanIp + ":" + $LanPort
+    $lanDataDir = Join-Path $runDir "data-lan"
+    $lanStdout = Join-Path $runDir "hub-lan.stdout.log"
+    $lanStderr = Join-Path $runDir "hub-lan.stderr.log"
+    New-Item -ItemType Directory -Force -Path $lanDataDir | Out-Null
+    $lanArgs = (@(
+      "--host", "0.0.0.0",
+      "--allow-lan", "--lan-confirm", "ENABLE LAN ACCESS",
+      "--port", [string]$LanPort,
+      "--web-root", $webRoot,
+      "--data-dir", $lanDataDir
+    ) | ForEach-Object { Quote-Arg ([string]$_) }) -join " "
+    $lanProcess = Start-Process -FilePath $exe -ArgumentList $lanArgs -PassThru -WindowStyle Hidden `
+      -RedirectStandardOutput $lanStdout -RedirectStandardError $lanStderr
+
+    $lanReady = $false
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+      try {
+        $lanStatus = Invoke-RestMethod -Uri ($lanBase + "/api/v1/auth/status") -TimeoutSec 2
+        if ($lanStatus.ok -and $lanStatus.data.mode -eq "lan") { $lanReady = $true; break }
+      } catch {
+        Start-Sleep -Milliseconds 250
+      }
+    }
+    if (-not $lanReady) { throw "LAN Hub did not become ready on $lanBase" }
+
+    $lanPage = Invoke-WebRequest -Uri ($lanBase + "/") -UseBasicParsing -TimeoutSec 10
+    $result.lan_token_in_page = [bool]([regex]::IsMatch($lanPage.Content, 'name="rh-token"') -or [regex]::IsMatch($lanPage.Content, '__RH_TOKEN__'))
+
+    try {
+      $null = Invoke-RestMethod -Uri ($lanBase + "/api/v1/drives") -TimeoutSec 5
+      $result.lan_unauthenticated_status = 200
+    } catch {
+      $result.lan_unauthenticated_status = Get-ErrorStatus $_
+    }
+
+    $oncePath = Join-Path $lanDataDir "lan-credentials-once.txt"
+    $onceText = Get-Content -LiteralPath $oncePath -Raw
+    $lanUser = [regex]::Match($onceText, '(?m)^username:\s*(\S+)\s*$').Groups[1].Value
+    $lanPass = [regex]::Match($onceText, '(?m)^password:\s*(\S+)\s*$').Groups[1].Value
+    $loginBody = (@{ username = $lanUser; password = $lanPass } | ConvertTo-Json -Compress)
+    $lanSession = $null
+    try {
+      $loginResponse = Invoke-RestMethod -Uri ($lanBase + "/api/v1/auth/login") -Method "POST" -ContentType "application/json" -Body $loginBody -SessionVariable lanSession -TimeoutSec 10
+      $result.lan_login_status = 200
+    } catch {
+      $result.lan_login_status = Get-ErrorStatus $_
+    }
+
+    try {
+      $lanDrives = Invoke-RestMethod -Uri ($lanBase + "/api/v1/drives") -WebSession $lanSession -TimeoutSec 10
+      $result.lan_api_status = $(if ($lanDrives.ok) { 200 } else { 500 })
+    } catch {
+      $result.lan_api_status = Get-ErrorStatus $_
+    }
+
+    $selectionBody = [Text.Encoding]::UTF8.GetBytes('{"paths":[]}')
+    try {
+      $null = Invoke-RestMethod -Uri ($lanBase + "/api/v1/selection") -Method "POST" -ContentType "application/json" -Body $selectionBody -WebSession $lanSession -Headers @{ Origin = "http://evil.example" } -TimeoutSec 10
+      $result.lan_bad_origin_status = 200
+    } catch {
+      $result.lan_bad_origin_status = Get-ErrorStatus $_
+    }
+    try {
+      $null = Invoke-RestMethod -Uri ($lanBase + "/api/v1/selection") -Method "POST" -ContentType "application/json" -Body $selectionBody -WebSession $lanSession -TimeoutSec 10
+      $result.lan_csrf_status = 200
+    } catch {
+      $result.lan_csrf_status = Get-ErrorStatus $_
+    }
+    try {
+      $null = Invoke-RestMethod -Uri ($lanBase + "/api/v1/lan/disable") -Method "POST" -ContentType "application/json" -Body ([Text.Encoding]::UTF8.GetBytes("{}")) -WebSession $lanSession -Headers @{ Origin = $lanBase } -TimeoutSec 10
+      $result.lan_disable_status = 200
+    } catch {
+      $result.lan_disable_status = Get-ErrorStatus $_
+    }
+    $released = $false
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+      Start-Sleep -Milliseconds 200
+      try {
+        $probe = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $LanPort + "/api/v1/auth/status") -TimeoutSec 1
+        if ($probe.ok -and $probe.data.mode -eq "loopback") {
+          try {
+            $null = Invoke-RestMethod -Uri ($lanBase + "/api/v1/auth/status") -TimeoutSec 1
+          } catch {
+            $released = $true
+            break
+          }
+        }
+      } catch { }
+    }
+    $result.lan_port_released = $released
+    $lanPassed =
+      (-not $result.lan_token_in_page) -and
+      ($result.lan_unauthenticated_status -eq 401) -and
+      ($result.lan_login_status -eq 200) -and
+      ($result.lan_api_status -eq 200) -and
+      ($result.lan_bad_origin_status -eq 403) -and
+      ($result.lan_csrf_status -eq 403) -and
+      ($result.lan_disable_status -eq 200) -and
+      $released
+    if (-not $lanPassed) {
+      throw "LAN smoke assertions failed"
+    }
+  }
   Write-Host "SMOKE_PASS=yes"
 } catch {
+  if ($Lan) { $lanPassed = $false }
   $result.error = $_.Exception.Message
   Write-Host ("SMOKE_FAIL=" + $_.Exception.Message)
   if (Test-Path -LiteralPath $stdoutLog) {
@@ -176,6 +326,9 @@ try {
   if ($process -and -not $process.HasExited) {
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
   }
+  if ($lanProcess -and -not $lanProcess.HasExited) {
+    Stop-Process -Id $lanProcess.Id -Force -ErrorAction SilentlyContinue
+  }
   Start-Sleep -Milliseconds 300
   if (Test-Path -LiteralPath $stdoutLog) {
     Copy-Item -LiteralPath $stdoutLog -Destination (Join-Path $evidenceDir "hub.stdout.log") -Force
@@ -183,12 +336,25 @@ try {
   if (Test-Path -LiteralPath $stderrLog) {
     Copy-Item -LiteralPath $stderrLog -Destination (Join-Path $evidenceDir "hub.stderr.log") -Force
   }
+  if ($Lan -and (Test-Path -LiteralPath $runDir)) {
+    $lanStdout = Join-Path $runDir "hub-lan.stdout.log"
+    $lanStderr = Join-Path $runDir "hub-lan.stderr.log"
+    if (Test-Path -LiteralPath $lanStdout) {
+      Copy-Item -LiteralPath $lanStdout -Destination (Join-Path $evidenceDir "hub-lan.stdout.log") -Force
+    }
+    if (Test-Path -LiteralPath $lanStderr) {
+      Copy-Item -LiteralPath $lanStderr -Destination (Join-Path $evidenceDir "hub-lan.stderr.log") -Force
+    }
+  }
+  if ($Lan) {
+    $result.lan_passed = $lanPassed
+  }
   $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidenceDir "result.json") -Encoding UTF8
   if (Test-Path -LiteralPath $runDir) {
     Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
 
-if (-not $result.passed) {
+if (-not $result.passed -or -not $lanPassed) {
   exit 1
 }

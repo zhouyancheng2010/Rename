@@ -187,8 +187,40 @@ function Get-DestinationRelative {
       if ($base -like 'shell-*') { return ('CTX-001/' + $run + '/' + $inner) }
       return ('PKG-001/' + $run + '/' + $inner)
     }
-    if ($run -match '^\d{8}-\d{6}$') { return ('PKG-001/current-state-' + $run + '/' + $inner) }
+    if ($run -match '^\d{8}-\d{6}$') {
+      # Upgrade/downgrade runs (summary.md notes "Target package: ... kind=...")
+      # are mapped to PKG-002 (MSI) or PKG-003 (NSIS); Collect runs stay under
+      # PKG-001/current-state-<run>.
+      $runSummary = Join-Path (Get-RepoRoot) ('artifacts\release\install-verification\' + $run + '\summary.md')
+      if (Test-Path -LiteralPath $runSummary -PathType Leaf) {
+        try {
+          $summaryText = Get-Content -LiteralPath $runSummary -Raw -Encoding UTF8
+          if ($summaryText -match 'Target package:.*kind=(Msi|Nsis)') {
+            $runKind = $Matches[1]
+            if ($runKind -eq 'Msi') { return ('PKG-002/upgrade-msi-' + $run + '/' + $inner) }
+            if ($runKind -eq 'Nsis') { return ('PKG-003/upgrade-nsis-' + $run + '/' + $inner) }
+          }
+        } catch { }
+      }
+      return ('PKG-001/current-state-' + $run + '/' + $inner)
+    }
     return ('PKG-001/' + $run + '/' + $inner)
+  }
+
+  if ($s -match '^artifacts/release/docker-verification/([^/]+)/(.+)$') {
+    return ('WEB-008/docker-verification-' + $Matches[1] + '/' + $Matches[2])
+  }
+  if ($s -match '^artifacts/release/shell-verification/([^/]+)/(.+)$') {
+    return ('CTX-001/shell-verification-' + $Matches[1] + '/' + $Matches[2])
+  }
+  if ($s -match '^artifacts/release/lan-access-verification/([^/]+)/(.+)$') {
+    return ('WEB-007/lan-access-' + $Matches[1] + '/' + $Matches[2])
+  }
+  if ($s -match '^artifacts/release/portable-verification/([^/]+)/(.+)$') {
+    return ('PKG-004/portable-zip-' + $Matches[1] + '/' + $Matches[2])
+  }
+  if ($s -match '^artifacts/release/signing-verification/([^/]+)/(.+)$') {
+    return ('SEC-004/signing-readiness-' + $Matches[1] + '/' + $Matches[2])
   }
 
   if ($s -match '^artifacts/test-runs/([^/]+)/(.+)$') {
@@ -444,6 +476,11 @@ $sourceSpecs = @(
   @{ root = "artifacts/smoke-local-hub"; group = "smoke-local-hub" },
   @{ root = "artifacts/rule-smoke"; group = "rule-smoke" },
   @{ root = "artifacts/release/install-verification"; group = "install-verification" },
+  @{ root = "artifacts/release/portable-verification"; group = "portable-verification" },
+  @{ root = "artifacts/release/docker-verification"; group = "docker-verification" },
+  @{ root = "artifacts/release/shell-verification"; group = "shell-verification" },
+  @{ root = "artifacts/release/lan-access-verification"; group = "lan-access-verification" },
+  @{ root = "artifacts/release/signing-verification"; group = "signing-verification" },
   @{ root = "artifacts/reviews"; group = "reviews" }
 )
 
@@ -702,7 +739,7 @@ Add-Line ('| 候选 | ' + (MdCode $CandidateId) + '（**未创建**；本索引�
 Add-Line ('| 版本 | 0.1.0（来源 ' + (MdCode 'VERSION') + '） |')
 Add-Line ('| 生成时间 | ' + $timestamp + ' |')
 Add-Line ('| 基线提交 | ' + $(if ($git.commit) { MdCode $git.commit + '（' + $git.commit_time + '）' } else { '未知' }) + ' |')
-Add-Line ('| 工作区 | ' + $(if ($git.dirty) { '不干净（' + $git.dirty_file_count + ' 个变更路径；第 1 轮并行任务进行中）' } elseif ($null -eq $git.dirty) { '未知' } else { '干净' }) + ' |')
+Add-Line ('| 工作区 | ' + $(if ($git.dirty) { '不干净（' + $git.dirty_file_count + ' 个变更路径；第 2 轮并行开发进行中）' } elseif ($null -eq $git.dirty) { '未知' } else { '干净' }) + ' |')
 Add-Line ('| 暂存目录 | ' + (MdCode ('artifacts/release/evidence/' + $CandidateId + '/')) + ' |')
 Add-Line ('| 机读清单 | ' + (MdCode ('artifacts/release/evidence/' + $CandidateId + '/evidence-collection.json')) + '（SHA256 ' + (MdCode $collectionSha) + '） |')
 Add-Line ('| 生成脚本 | ' + (MdCode 'scripts/release-evidence.ps1') + '（本地只读源；不联网；不创建候选/不上传/不签字） |')
@@ -710,7 +747,7 @@ Add-Line ('| 结论 | **本地证据暂存与索引；未上传平台；未创�
 Add-Line ''
 Add-Line '> **重要**：本索引由脚本生成，用于把本地可交付证据按用例归档、脱敏并标记缺口。**不是 AcceptanceHub 验收结论**；`verify/close/sign` 由平台 `qs/admin` 完成。'
 Add-Line '> 所有文本证据均经过秘密扫描；命中高风险模式的文件**未复制**。文本中的仓库根路径、`H:` 路径、主机名、用户名已替换为占位符；原始/脱敏后 SHA256 记录在 `evidence-collection.json`。图片/截图无法自动扫描，已标记 `manual-review`，上传前必须人工检查是否含账号/口令/邀请码/真实业务文件名。'
-Add-Line '> 当前所有测试/安装/UI/性能证据均早于 HEAD `d959e8f`（15:07）或来自 76432bb 构建；**不能直接作为最终候选的正式通过证据**，需在最终提交重建后重采。'
+Add-Line '> 本索引包含截至生成时间的本地证据（含 2026-12-30 18:40–20:00 的安装/升级/便携/Docker/签名证据）；部分早期测试/安装/UI/性能证据来自 76432bb 或 d959e8f 旧构建，**不能直接作为最终候选的正式通过证据**。当前包体为二进制 `2b278be` + HEAD `842e0c0`，工作区不干净（第 2 轮并行开发）；最终候选需在干净提交重建后重采。'
 Add-Line ''
 
 Add-Line '## 1. 汇总'
@@ -839,14 +876,14 @@ Add-Line '## 5. 当前证据缺口（未因本脚本而消失）'
 Add-Line ''
 Add-Line '| 缺口 | 现状 | 需要的动作 |'
 Add-Line '|---|---|---|'
-Add-Line '| 候选最终提交与干净工作区 | HEAD `d959e8f`；工作区不干净；第 1 轮进行中 | 收尾 → 提交 → 确认 `git status` 干净 |'
-Add-Line '| 当前候选包体/重建 | 包体 14:18–14:33（76432bb），早于 HEAD | 从最终提交重建五形态；核对 `/health` commit=HEAD |'
-Add-Line '| MSI 卸载/安装稳定性 | MSI 前两次 1603、第三次成功；无 MSI 卸载日志 | 干净环境复现/修复并归档 |'
-Add-Line '| 干净 Win11 / Win10 22H2 安装/服务/右键/Web | 当前为开发机；Collect 审计仅当前状态（MSI 76432bb）；Win10 未测 | 干净环境执行 PKG/COMP/SVC/CTX/WEB 并归档 |'
+Add-Line '| 候选最终提交与干净工作区 | HEAD `842e0c0`；二进制提交 `2b278be`；工作区不干净（第 2 轮并行开发） | 收尾 → 提交 → 确认 `git status` 干净 |'
+Add-Line '| 当前候选包体/重建 | 包体 18:11–18:27（二进制 `2b278be` + 当时工作区的 wxs 修复），早于 HEAD `842e0c0` | 从最终提交重建五形态；核对 `/health` commit=HEAD |'
+Add-Line '| MSI 卸载/安装稳定性 | MSI 安装/同版本重装/卸载已实测（`initial-uninstall-msi.log` 已归档）；早期两次 1603 为 360 主动防御干扰；NSIS 卸载残留 1 文件复测未复现但未最终证实（F-06） | 干净环境复测并定位 F-06；补 MSI 空目录残留说明 |'
+Add-Line '| 干净 Win11 / Win10 22H2 安装/服务/右键/Web | 当前为开发机（NSIS 0.1.0 `2b278be`）；Win10 未测 | 干净环境执行 PKG/COMP/SVC/CTX/WEB 并归档 |'
 Add-Line '| 右键 Explorer 菜单/多选/文件夹/背景/稳定性 | 仅注册表/调用日志；无菜单截图/视频 | 按 CTX-001…006 补证 |'
 Add-Line '| 500GB 真实执行/撤销、100 万条目、全盘无界遍历 | 仅 `H:` 只读受控采样 + 合成 200/1k/10k | 独立测试卷补测；否则列未测 |'
-Add-Line '| 第 1 轮新增代码测试 | 暂停/取消、自动化运行时/UI、企业功能/MFA/SSO 配置、安全语义、元数据扩展、虚拟列表等未构建/未归档 | 构建、测试、UI/权限/安全验证并归档 |'
-Add-Line '| 签名/SBOM 法务复核/素材授权 | 未签名；SBOM/许可证草稿；素材无授权记录 | 证书签名；法务复核；补 LICENSE/授权 |'
+Add-Line '| 第 1 轮新增代码测试 | 第 1 轮测试已运行但归档不全；第 2 轮新增（sandbox/AI、MSIX、Hub 认证/局域网、i18n/UI 等）未提交/未验证 | 收尾后构建、测试并归档 |'
+Add-Line '| 签名/SBOM 法务复核/素材授权 | 未签名（`unsigned-test`）；自签名测试证书流程已验证（非正式签名）；SBOM/许可证草稿；素材无授权记录 | 正式证书签名；法务复核；补 LICENSE/授权 |'
 Add-Line '| 平台候选/工单/上传/签字 | 截至 acceptance-plan 12:53：0 候选/0 工单；本脚本未查询平台 | 平台建单；Lead 按角色执行；dev 不签字 |'
 Add-Line ''
 Add-Line '> 详细失败/未测/未实现项见 `artifacts/release/M0-D11-known-issues.md` 与 `artifacts/release/V1.0-gap-list.md`；本索引不替代它们。'

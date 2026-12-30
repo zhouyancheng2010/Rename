@@ -479,7 +479,7 @@ if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
   $cacheLine = Select-String -LiteralPath $cachePath -Pattern '^RH_GIT_COMMIT:STRING=(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($cacheLine) { $cmakeCommit = $cacheLine.Matches[0].Groups[1].Value.Trim() }
 }
-Add-ProductEntry (New-Entry -Ref ("product:hub@" + $Version) -Type "application" -Name "RenameHub Local Hub (C++ engine + HTTP hub)" -Version $Version -Description "C++20 rule engine, planner, executor, SQLite job history and local loopback HTTP hub." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "hub" -Scope "required" -Note "First-party component. No project LICENSE file is present in the repository; product licensing terms must be confirmed by legal review." -Path "build/bin/Release/rh-hub.exe" -Hashes $hubHashes -Extra ([ordered]@{ "renamehub:cmake_git_commit" = $(if ($cmakeCommit) { $cmakeCommit } else { "unknown" }); "renamehub:built_at" = $(if ($hubMeta) { $hubMeta.modified_at } else { "" }) }))
+Add-ProductEntry (New-Entry -Ref ("product:hub@" + $Version) -Type "application" -Name "RenameHub Local Hub (C++ engine + HTTP hub)" -Version $Version -Description "C++20 rule engine, planner, executor, SQLite job history and local loopback HTTP hub. Includes round-1 job pause/cancel/retry/queue, automation runtime, Windows file semantics (long paths, case-only rename, reparse points, ADS/ACL, read-only, locks) and advanced metadata readers." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "hub" -Scope "required" -Note "First-party component. No project LICENSE file is present in the repository; product licensing terms must be confirmed by legal review." -Path "build/bin/Release/rh-hub.exe" -Hashes $hubHashes -Extra ([ordered]@{ "renamehub:cmake_git_commit" = $(if ($cmakeCommit) { $cmakeCommit } else { "unknown" }); "renamehub:built_at" = $(if ($hubMeta) { $hubMeta.modified_at } else { "" }) }))
 
 # Service
 $svcMeta = Get-FileMeta -RepoRoot $repoRoot -Path $servicePath
@@ -500,7 +500,7 @@ $cpHashes = @()
 if ($cpWinMeta) { $cpHashes += [ordered]@{ alg = "SHA-256"; content = $cpWinMeta.sha256 } }
 if ($cpLinuxMeta) { $cpHashes += [ordered]@{ alg = "SHA-256"; content = $cpLinuxMeta.sha256 } }
 if (-not $cpWinMeta -and -not $cpLinuxMeta) { $warnings.Add("Missing Go control-plane build outputs under build/bin/control-plane/") }
-Add-ProductEntry (New-Entry -Ref ("product:control-plane@" + $Version) -Type "application" -Name "RenameHub central control plane (Go rh-server)" -Version $Version -Description "Go HTTP control plane with PostgreSQL store, sessions, RBAC, audit chain and agent registry." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "control-plane" -Scope "required" -Note "First-party component; product license not declared. Docker image digest is listed separately." -Path "build/bin/control-plane/" -Hashes $cpHashes -Extra ([ordered]@{ "renamehub:go_module" = "renamehub.local/control-plane"; "renamehub:go_version" = "1.27.5" }))
+Add-ProductEntry (New-Entry -Ref ("product:control-plane@" + $Version) -Type "application" -Name "RenameHub central control plane (Go rh-server)" -Version $Version -Description "Go HTTP control plane with PostgreSQL store, sessions, RBAC, audit chain and agent registry. Includes round-1 enterprise features: organizations/scopes, approvals, offline license, MFA/TOTP, rule/template catalog, reports, backups/retention, task queue and agent dispatch." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "control-plane" -Scope "required" -Note "First-party component; product license not declared. Docker image digest is listed separately." -Path "build/bin/control-plane/" -Hashes $cpHashes -Extra ([ordered]@{ "renamehub:go_module" = "renamehub.local/control-plane"; "renamehub:go_version" = "1.27.5" }))
 
 # SPA
 $spaIndex = Join-Path $spaRoot "index.html"
@@ -508,10 +508,42 @@ $spaTree = Get-TreeHash -Root $spaRoot
 $spaHashes = @()
 $spaIndexMeta = Get-FileMeta -RepoRoot $repoRoot -Path $spaIndex
 if ($spaIndexMeta) { $spaHashes += [ordered]@{ alg = "SHA-256"; content = $spaIndexMeta.sha256 } } else { $warnings.Add("Missing built SPA: apps/web/dist/index.html") }
-Add-ProductEntry (New-Entry -Ref ("product:web-spa@" + $Version) -Type "application" -Name "RenameHub web workbench (Vue 3 SPA)" -Version $Version -Description "Vue 3 + Element Plus SPA shared by the local hub web UI and the Electron desktop shell." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "web-spa" -Scope "required" -Note "First-party component; built assets under apps/web/dist; product license not declared." -Path "apps/web/dist" -Hashes $spaHashes -Extra ([ordered]@{ "renamehub:tree_sha256" = $(if ($spaTree) { $spaTree.sha256 } else { "" }); "renamehub:tree_file_count" = $(if ($spaTree) { [string]$spaTree.file_count } else { "" }); "renamehub:tree_hash_method" = $(if ($spaTree) { $spaTree.algorithm } else { "" }); "renamehub:built_at" = $(if ($spaIndexMeta) { $spaIndexMeta.modified_at } else { "" }) }))
+Add-ProductEntry (New-Entry -Ref ("product:web-spa@" + $Version) -Type "application" -Name "RenameHub web workbench (Vue 3 SPA)" -Version $Version -Description "Vue 3 + Element Plus SPA shared by the local hub web UI and the Electron desktop shell. Includes round-1 jobs/automation/settings views, virtual list, drag reorder, zh/en i18n and collect/flatten/move-copy tools." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "web-spa" -Scope "required" -Note "First-party component; built assets under apps/web/dist; product license not declared." -Path "apps/web/dist" -Hashes $spaHashes -Extra ([ordered]@{ "renamehub:tree_sha256" = $(if ($spaTree) { $spaTree.sha256 } else { "" }); "renamehub:tree_file_count" = $(if ($spaTree) { [string]$spaTree.file_count } else { "" }); "renamehub:tree_hash_method" = $(if ($spaTree) { $spaTree.algorithm } else { "" }); "renamehub:built_at" = $(if ($spaIndexMeta) { $spaIndexMeta.modified_at } else { "" }) }))
 
 # Desktop shell
-Add-ProductEntry (New-Entry -Ref ("product:desktop-shell@" + $Version) -Type "application" -Name "RenameHub desktop shell (Electron)" -Version $Version -Description "Electron shell: single instance, tray, frameless menu bar, local hub launch/attach." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "desktop-shell" -Scope "required" -Note "First-party source; Electron runtime and Chromium are listed separately." -Path "apps/desktop" -Extra ([ordered]@{ "renamehub:electron_version" = "45.8.2"; "renamehub:chromium_version" = "156.0.8078.159"; "renamehub:embedded_node_version" = "24.24.0" }))
+Add-ProductEntry (New-Entry -Ref ("product:desktop-shell@" + $Version) -Type "application" -Name "RenameHub desktop shell (Electron)" -Version $Version -Description "Electron shell: single instance, tray, frameless menu bar, local hub launch/attach. Round-1 adds LAN-access config/fallback handling and packaged/portable smoke scripts." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "desktop-shell" -Scope "required" -Note "First-party source; Electron runtime and Chromium are listed separately." -Path "apps/desktop" -Extra ([ordered]@{ "renamehub:electron_version" = "45.8.2"; "renamehub:chromium_version" = "156.0.8078.159"; "renamehub:embedded_node_version" = "24.24.0" }))
+
+# First-party source inventory (round-1 modules, scripts and packaging). This is
+# traceability data, not a build artifact; it is added to $entries directly so it
+# is not treated as a runtime dependency of the root component.
+$srcTrees = @(
+  @{ key = "engine_src"; path = "engine/src"; note = "C++20 engine, local hub, job store, automation runtime, metadata, safety, rules" },
+  @{ key = "engine_include"; path = "engine/include/renamehub"; note = "C++ public headers" },
+  @{ key = "engine_tests"; path = "engine/tests"; note = "C++ unit tests" },
+  @{ key = "engine_shell"; path = "engine/shell"; note = "classic Explorer context-menu COM server" },
+  @{ key = "control_plane"; path = "services/control-plane"; note = "Go control plane (cmd, internal, web assets, Dockerfile)" },
+  @{ key = "web_spa_src"; path = "apps/web/src"; note = "Vue 3 SPA source" },
+  @{ key = "web_ui_scripts"; path = "apps/web/scripts"; note = "UI automation scripts" },
+  @{ key = "desktop_src"; path = "apps/desktop/src"; note = "Electron desktop shell source" },
+  @{ key = "desktop_scripts"; path = "apps/desktop/scripts"; note = "desktop / packaged / LAN smoke scripts" },
+  @{ key = "scripts"; path = "scripts"; note = "build, install verification, Docker verification, release compliance and signing scripts" },
+  @{ key = "packaging"; path = "packaging"; note = "Windows / Docker packaging templates and documentation" }
+)
+$srcExtra = [ordered]@{ "renamehub:source_inventory" = "first-party source trees (not build artifacts); tree hash = SHA-256 of sorted '<sha256>  <relative-path>' lines" }
+foreach ($t in $srcTrees) {
+  $srcPath = Join-Path $repoRoot ($t.path.Replace('/', '\'))
+  $treeHash = Get-TreeHash -Root $srcPath
+  if ($treeHash) {
+    $srcExtra["renamehub:tree_" + $t.key + "_path"] = $t.path
+    $srcExtra["renamehub:tree_" + $t.key + "_sha256"] = $treeHash.sha256
+    $srcExtra["renamehub:tree_" + $t.key + "_file_count"] = [string]$treeHash.file_count
+  } else {
+    $warnings.Add("Missing first-party source tree: " + $t.path)
+  }
+}
+$srcExtra["renamehub:round1_modules"] = "engine/src: automation_runtime.cpp, job_store.cpp, filesystem.cpp, metadata.cpp, rules.cpp, planner.cpp, local_hub.cpp, main.cpp; services/control-plane: approval, auth/totp, license, pathscope, catalog, organizations, mfa, reports, backups, tasks, agents; apps/web: AutomationView.vue, JobsView.vue, ToolWorkbench.vue (virtual list), i18n.ts, automation-api.ts, Collect/Flatten/MoveCopy views; scripts: verify-install-*.ps1, install-verify-common.ps1, verify-docker-compose.ps1, verify-shell-context-menu.ps1, toggle-lan-access.ps1, sign-windows-release.ps1, release-*.ps1"
+$srcExtra["renamehub:source_inventory_note"] = "Tree hashes are computed from the working tree at SBOM generation time; see release-manifest.json for the Git commit and dirty state. Uncommitted round-2 work is not part of the 0.1.0 packages."
+$entries.Add((New-Entry -Ref ("product:source-inventory@" + $Version) -Type "application" -Name "RenameHub first-party source inventory (round-1 modules, scripts and packaging)" -Version $Version -Description "Inventory of the first-party source trees used to build the 0.1.0 packages, including the round-1 job-control/automation/enterprise/UI modules and the release/verification/signing scripts." -License "NOASSERTION" -LicenseStatus "not-declared" -Category "product" -Role "source-inventory" -Scope "required" -Note "Source inventory for traceability; not a build artifact and not distributed in the packages." -Path "engine/src; engine/include; services/control-plane; apps/web/src; apps/desktop; scripts; packaging" -Extra $srcExtra))
 
 # Windows installers
 $winPkgs = @(
@@ -992,7 +1024,7 @@ $bom = [ordered]@{
       [ordered]@{ name = "renamehub:generated_at"; value = $timestamp },
       [ordered]@{ name = "renamehub:git_commit"; value = $(if ($git.commit) { $git.commit } else { "unknown" }) },
       [ordered]@{ name = "renamehub:git_dirty"; value = $(if ($null -ne $git.dirty) { [string]$git.dirty } else { "unknown" }) },
-      [ordered]@{ name = "renamehub:sbom_scope"; value = "product components, C++ third-party headers, derived data, Go modules, Node packages, Electron/Chromium runtime, Docker images and non-code assets" },
+      [ordered]@{ name = "renamehub:sbom_scope"; value = "product components, first-party source inventory (round-1 modules/scripts/packaging), C++ third-party headers, derived data, Go modules, Node packages, Electron/Chromium runtime, Docker images and non-code assets" },
       [ordered]@{ name = "renamehub:license_file"; value = "THIRD_PARTY_LICENSES.md" },
       [ordered]@{ name = "renamehub:legal_review"; value = "required" },
       [ordered]@{ name = "renamehub:warnings"; value = $warningText }

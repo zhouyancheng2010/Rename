@@ -210,5 +210,56 @@ func enterpriseSchemaStatements() []string {
 			updated_by TEXT NOT NULL DEFAULT '',
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`,
+
+		// --- SSO login state (one-time OIDC/SAML request bindings) ---
+		`CREATE TABLE IF NOT EXISTS sso_login_states (
+			state_hash TEXT PRIMARY KEY,
+			provider TEXT NOT NULL,
+			request_id TEXT NOT NULL DEFAULT '',
+			nonce TEXT NOT NULL DEFAULT '',
+			code_verifier TEXT NOT NULL DEFAULT '',
+			redirect_uri TEXT NOT NULL DEFAULT '',
+			relay_state TEXT NOT NULL DEFAULT '',
+			organization_id TEXT NOT NULL DEFAULT '',
+			expires_at TIMESTAMPTZ NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			used_at TIMESTAMPTZ
+		)`,
+		`CREATE INDEX IF NOT EXISTS sso_login_states_expires_idx ON sso_login_states (expires_at)`,
+		`CREATE TABLE IF NOT EXISTS sso_exchange_codes (
+			code_hash TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			organization_id TEXT NOT NULL DEFAULT '',
+			provider TEXT NOT NULL DEFAULT '',
+			expires_at TIMESTAMPTZ NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			used_at TIMESTAMPTZ
+		)`,
+		`CREATE INDEX IF NOT EXISTS sso_exchange_codes_expires_idx ON sso_exchange_codes (expires_at)`,
+
+		// --- MFA recovery codes (one-time, salted SHA-256 hashes only) ---
+		`CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			code_hash TEXT NOT NULL,
+			used_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			PRIMARY KEY (user_id, code_hash)
+		)`,
+		`CREATE INDEX IF NOT EXISTS mfa_recovery_codes_user_idx ON mfa_recovery_codes (user_id)`,
+
+		// --- WebAuthn / passkey credential model (interface only in this release) ---
+		`CREATE TABLE IF NOT EXISTS webauthn_credentials (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			credential_id TEXT NOT NULL UNIQUE,
+			public_key TEXT NOT NULL DEFAULT '',
+			sign_count BIGINT NOT NULL DEFAULT 0,
+			name TEXT NOT NULL DEFAULT '',
+			transports JSONB NOT NULL DEFAULT '[]'::jsonb,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			last_used_at TIMESTAMPTZ,
+			revoked_at TIMESTAMPTZ
+		)`,
+		`CREATE INDEX IF NOT EXISTS webauthn_credentials_user_idx ON webauthn_credentials (user_id)`,
 	}
 }

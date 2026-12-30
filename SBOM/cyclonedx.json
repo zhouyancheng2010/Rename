@@ -1,10 +1,10 @@
 {
     "bomFormat":  "CycloneDX",
     "specVersion":  "1.5",
-    "serialNumber":  "urn:uuid:68bf5399-31f5-413e-9d53-cc8269adf6b5",
+    "serialNumber":  "urn:uuid:28dc4160-2bf4-4743-879b-da3f250b1687",
     "version":  1,
     "metadata":  {
-                     "timestamp":  "2026-12-30T16:29:36+08:00",
+                     "timestamp":  "2026-12-30T19:44:02+08:00",
                      "tools":  {
                                    "components":  [
                                                       {
@@ -64,7 +64,7 @@
                                                           },
                                                           {
                                                               "name":  "renamehub:git_commit",
-                                                              "value":  "d959e8f2be808d244bbcbc279e3aef2e92299244"
+                                                              "value":  "842e0c0b25ef88106ac595c0750f0db6235f563d"
                                                           },
                                                           {
                                                               "name":  "renamehub:git_dirty",
@@ -72,7 +72,7 @@
                                                           },
                                                           {
                                                               "name":  "renamehub:generated_at",
-                                                              "value":  "2026-12-30T16:29:36+08:00"
+                                                              "value":  "2026-12-30T19:44:02+08:00"
                                                           },
                                                           {
                                                               "name":  "renamehub:legal_review",
@@ -87,11 +87,11 @@
                                         },
                                         {
                                             "name":  "renamehub:generated_at",
-                                            "value":  "2026-12-30T16:29:36+08:00"
+                                            "value":  "2026-12-30T19:44:02+08:00"
                                         },
                                         {
                                             "name":  "renamehub:git_commit",
-                                            "value":  "d959e8f2be808d244bbcbc279e3aef2e92299244"
+                                            "value":  "842e0c0b25ef88106ac595c0750f0db6235f563d"
                                         },
                                         {
                                             "name":  "renamehub:git_dirty",
@@ -99,7 +99,7 @@
                                         },
                                         {
                                             "name":  "renamehub:sbom_scope",
-                                            "value":  "product components, C++ third-party headers, derived data, Go modules, Node packages, Electron/Chromium runtime, Docker images and non-code assets"
+                                            "value":  "product components, first-party source inventory (round-1 modules/scripts/packaging), C++ third-party headers, derived data, Go modules, Node packages, Electron/Chromium runtime, Docker images and non-code assets"
                                         },
                                         {
                                             "name":  "renamehub:license_file",
@@ -111,7 +111,7 @@
                                         },
                                         {
                                             "name":  "renamehub:warnings",
-                                            "value":  "26 component(s) have NOASSERTION/unknown or non-standard license status; see THIRD_PARTY_LICENSES.md and legal review section."
+                                            "value":  "27 component(s) have NOASSERTION/unknown or non-standard license status; see THIRD_PARTY_LICENSES.md and legal review section."
                                         }
                                     ]
                  },
@@ -121,7 +121,7 @@
                            "type":  "application",
                            "name":  "RenameHub Local Hub (C++ engine + HTTP hub)",
                            "version":  "0.1.0",
-                           "description":  "C++20 rule engine, planner, executor, SQLite job history and local loopback HTTP hub.",
+                           "description":  "C++20 rule engine, planner, executor, SQLite job history and local loopback HTTP hub. Includes round-1 job pause/cancel/retry/queue, automation runtime, Windows file semantics (long paths, case-only rename, reparse points, ADS/ACL, read-only, locks) and advanced metadata readers.",
                            "licenses":  [
                                             {
                                                 "license":  {
@@ -132,7 +132,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "2345ba005a9967dab9fa8b69dd6c37a55789314e0904e23f3ba5c801efb54412"
+                                              "content":  "f710bbda547f204f63ca931e70f7fe91ca8c12e2992fb0851cdc1ba9e4abb27e"
                                           }
                                       ],
                            "properties":  [
@@ -162,11 +162,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:cmake_git_commit",
-                                                  "value":  "76432bb"
+                                                  "value":  "2b278be"
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T14:15:21+08:00"
+                                                  "value":  "2026-12-30T18:06:28+08:00"
                                               }
                                           ]
                        },
@@ -186,7 +186,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "da36ff0114f1d834698fddd35bfcc0b03934c0d3813ba51af096a69143bde930"
+                                              "content":  "41ea61c55a1016941c573f4e577ab858a16431d7e1062215f0b9d6bee01c7428"
                                           }
                                       ],
                            "properties":  [
@@ -232,7 +232,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "a69d6992425fa5542b978208d96b4eb27037e270405340a2bf42dd26db4b359b"
+                                              "content":  "bbb3cb2d5d36c44678740b373c268a1745f3a5de3e3668c7e4c9e8f7febdfb49"
                                           }
                                       ],
                            "properties":  [
@@ -267,7 +267,7 @@
                            "type":  "application",
                            "name":  "RenameHub central control plane (Go rh-server)",
                            "version":  "0.1.0",
-                           "description":  "Go HTTP control plane with PostgreSQL store, sessions, RBAC, audit chain and agent registry.",
+                           "description":  "Go HTTP control plane with PostgreSQL store, sessions, RBAC, audit chain and agent registry. Includes round-1 enterprise features: organizations/scopes, approvals, offline license, MFA/TOTP, rule/template catalog, reports, backups/retention, task queue and agent dispatch.",
                            "licenses":  [
                                             {
                                                 "license":  {
@@ -278,7 +278,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "4b1f9678085d13c93ba5edeabcbeaa24b1b6a2ea24f54738fcb186be5caa1e0e"
+                                              "content":  "245b19ffd173b17c835a6d7361b93bed374e9d0fd157a325b3bd6023503c388d"
                                           },
                                           {
                                               "alg":  "SHA-256",
@@ -325,7 +325,7 @@
                            "type":  "application",
                            "name":  "RenameHub web workbench (Vue 3 SPA)",
                            "version":  "0.1.0",
-                           "description":  "Vue 3 + Element Plus SPA shared by the local hub web UI and the Electron desktop shell.",
+                           "description":  "Vue 3 + Element Plus SPA shared by the local hub web UI and the Electron desktop shell. Includes round-1 jobs/automation/settings views, virtual list, drag reorder, zh/en i18n and collect/flatten/move-copy tools.",
                            "licenses":  [
                                             {
                                                 "license":  {
@@ -336,7 +336,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "f64ee73839df240476d5a2e94afd60222cd547907de587f4a6bdfc99c819eb5e"
+                                              "content":  "8a24b72efc880c0f726396fb4095eb185a949ce01b6de7795cfd2e73115e737c"
                                           }
                                       ],
                            "properties":  [
@@ -366,11 +366,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_sha256",
-                                                  "value":  "60e16dba6c4dee2162f6709c01bd368547aa978ba9d5467893ed71015d3452c2"
+                                                  "value":  "dc9a5cf458a8dfac8fab3f350eb9b68c736da93aabe6cb20f8247807868477e9"
                                               },
                                               {
                                                   "name":  "renamehub:tree_file_count",
-                                                  "value":  "20"
+                                                  "value":  "22"
                                               },
                                               {
                                                   "name":  "renamehub:tree_hash_method",
@@ -378,7 +378,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T13:25:01+08:00"
+                                                  "value":  "2026-12-30T17:45:35+08:00"
                                               }
                                           ]
                        },
@@ -387,7 +387,7 @@
                            "type":  "application",
                            "name":  "RenameHub desktop shell (Electron)",
                            "version":  "0.1.0",
-                           "description":  "Electron shell: single instance, tray, frameless menu bar, local hub launch/attach.",
+                           "description":  "Electron shell: single instance, tray, frameless menu bar, local hub launch/attach. Round-1 adds LAN-access config/fallback handling and packaged/portable smoke scripts.",
                            "licenses":  [
                                             {
                                                 "license":  {
@@ -435,6 +435,190 @@
                                           ]
                        },
                        {
+                           "bom-ref":  "product:source-inventory@0.1.0",
+                           "type":  "application",
+                           "name":  "RenameHub first-party source inventory (round-1 modules, scripts and packaging)",
+                           "version":  "0.1.0",
+                           "description":  "Inventory of the first-party source trees used to build the 0.1.0 packages, including the round-1 job-control/automation/enterprise/UI modules and the release/verification/signing scripts.",
+                           "licenses":  [
+                                            {
+                                                "license":  {
+                                                                "name":  "NOASSERTION"
+                                                            }
+                                            }
+                                        ],
+                           "properties":  [
+                                              {
+                                                  "name":  "renamehub:category",
+                                                  "value":  "product"
+                                              },
+                                              {
+                                                  "name":  "renamehub:role",
+                                                  "value":  "source-inventory"
+                                              },
+                                              {
+                                                  "name":  "renamehub:scope",
+                                                  "value":  "required"
+                                              },
+                                              {
+                                                  "name":  "renamehub:path",
+                                                  "value":  "engine/src; engine/include; services/control-plane; apps/web/src; apps/desktop; scripts; packaging"
+                                              },
+                                              {
+                                                  "name":  "renamehub:license_status",
+                                                  "value":  "not-declared"
+                                              },
+                                              {
+                                                  "name":  "renamehub:note",
+                                                  "value":  "Source inventory for traceability; not a build artifact and not distributed in the packages."
+                                              },
+                                              {
+                                                  "name":  "renamehub:source_inventory",
+                                                  "value":  "first-party source trees (not build artifacts); tree hash = SHA-256 of sorted \u0027\u003csha256\u003e  \u003crelative-path\u003e\u0027 lines"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_src_path",
+                                                  "value":  "engine/src"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_src_sha256",
+                                                  "value":  "0687d8df52c3c41dcea29d9100c3d06b99483f1ff5c33fc7fb7cb1a1ebf7584e"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_src_file_count",
+                                                  "value":  "13"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_include_path",
+                                                  "value":  "engine/include/renamehub"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_include_sha256",
+                                                  "value":  "32bb3a513d24943241f02386ae1a3a0d2ab0bddca80a263768ef571848e48744"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_include_file_count",
+                                                  "value":  "13"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_tests_path",
+                                                  "value":  "engine/tests"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_tests_sha256",
+                                                  "value":  "48e66c0d5ac83ee1bf4e6ff54d977513c23e9aa70fe02ab6dcb2a2ab20e0af1c"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_tests_file_count",
+                                                  "value":  "10"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_shell_path",
+                                                  "value":  "engine/shell"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_shell_sha256",
+                                                  "value":  "9016628a8deb5303126412815c4655bdd070cec35d05aa97a7c863aff9908683"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_engine_shell_file_count",
+                                                  "value":  "3"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_control_plane_path",
+                                                  "value":  "services/control-plane"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_control_plane_sha256",
+                                                  "value":  "c55d0c69ef780a2684ef146ab3c60a826ad8ff0697f5c1bd74527a8a2c251431"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_control_plane_file_count",
+                                                  "value":  "84"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_web_spa_src_path",
+                                                  "value":  "apps/web/src"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_web_spa_src_sha256",
+                                                  "value":  "814f143e67d4531c8edba63b006267aa715a2055948e8ce0d04dbd227bd2d0b5"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_web_spa_src_file_count",
+                                                  "value":  "27"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_web_ui_scripts_path",
+                                                  "value":  "apps/web/scripts"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_web_ui_scripts_sha256",
+                                                  "value":  "a0d89c16a4ec239fd16320b4a58d75fec3795c3174e4e310dd878607ca60f9a1"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_web_ui_scripts_file_count",
+                                                  "value":  "24"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_desktop_src_path",
+                                                  "value":  "apps/desktop/src"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_desktop_src_sha256",
+                                                  "value":  "a6edb2caff1b19f89c16e13b6e1793cad729da61ce287f26a54d5a27d7854828"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_desktop_src_file_count",
+                                                  "value":  "3"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_desktop_scripts_path",
+                                                  "value":  "apps/desktop/scripts"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_desktop_scripts_sha256",
+                                                  "value":  "a7f955dacf43ed5ab199cfc0b950a9b590f996112f986083800c435c533e4a97"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_desktop_scripts_file_count",
+                                                  "value":  "5"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_scripts_path",
+                                                  "value":  "scripts"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_scripts_sha256",
+                                                  "value":  "cb69e96d4cfc2b96745dfc085b0d08ca1b05435fd2200b0c7287fc1593334e57"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_scripts_file_count",
+                                                  "value":  "27"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_packaging_path",
+                                                  "value":  "packaging"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_packaging_sha256",
+                                                  "value":  "83f3af2b3eb544779e43000db21402571581d18d5a8f53a35f2b3c913f4dc766"
+                                              },
+                                              {
+                                                  "name":  "renamehub:tree_packaging_file_count",
+                                                  "value":  "19"
+                                              },
+                                              {
+                                                  "name":  "renamehub:round1_modules",
+                                                  "value":  "engine/src: automation_runtime.cpp, job_store.cpp, filesystem.cpp, metadata.cpp, rules.cpp, planner.cpp, local_hub.cpp, main.cpp; services/control-plane: approval, auth/totp, license, pathscope, catalog, organizations, mfa, reports, backups, tasks, agents; apps/web: AutomationView.vue, JobsView.vue, ToolWorkbench.vue (virtual list), i18n.ts, automation-api.ts, Collect/Flatten/MoveCopy views; scripts: verify-install-*.ps1, install-verify-common.ps1, verify-docker-compose.ps1, verify-shell-context-menu.ps1, toggle-lan-access.ps1, sign-windows-release.ps1, release-*.ps1"
+                                              },
+                                              {
+                                                  "name":  "renamehub:source_inventory_note",
+                                                  "value":  "Tree hashes are computed from the working tree at SBOM generation time; see release-manifest.json for the Git commit and dirty state. Uncommitted round-2 work is not part of the 0.1.0 packages."
+                                              }
+                                          ]
+                       },
+                       {
                            "bom-ref":  "product:installer-nsis@0.1.0",
                            "type":  "application",
                            "name":  "RenameHub NSIS installer (setup.exe)",
@@ -449,7 +633,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "0592be171669e8ba86a129ed63af08babaf2d1a9be8cbc9daa6ea7b8febd501c"
+                                              "content":  "15d976dcd86fd0ea3071c9bd15ff143021c8bf208b284579ed19018e274ff2ef"
                                           }
                                       ],
                            "properties":  [
@@ -479,7 +663,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T14:24:31+08:00"
+                                                  "value":  "2026-12-30T18:11:37+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -502,7 +686,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "86158d698597241de535ab38b9733bbc794ee493a0f779936d2075a33eda4931"
+                                              "content":  "0d19d822e3cc37a5859a557054a864215ce5c065cd6021bed14793d1341c73b6"
                                           }
                                       ],
                            "properties":  [
@@ -532,7 +716,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T14:29:48+08:00"
+                                                  "value":  "2026-12-30T18:15:41+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -555,7 +739,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "2e0a74a9471fcbfa41bc5a337bf68dd5a533521b9583a4a213ce10a86c06fb41"
+                                              "content":  "9f7fd179a119d3faf1e101ff0ae81951eb873c571421707bd379944b1e9f89ac"
                                           }
                                       ],
                            "properties":  [
@@ -585,7 +769,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T14:32:54+08:00"
+                                                  "value":  "2026-12-30T18:26:58+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -608,7 +792,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "4b0070de8b0101fd2078118eb85c473149fd8cf8e9f92e4da4d8cda5aa1269f5"
+                                              "content":  "ecb078b506c88e98bd3a2ad1e0e328cb58d4c3935138447d1f018449e9fd67ff"
                                           }
                                       ],
                            "properties":  [
@@ -638,7 +822,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T14:33:29+08:00"
+                                                  "value":  "2026-12-30T18:19:26+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",

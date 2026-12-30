@@ -20,10 +20,12 @@
 
   const routes = {
     orgs: "/organizations",
+    org: (id) => `/organizations/${enc(id)}`,
     orgMembers: (id) => `/organizations/${enc(id)}/members`,
     orgMember: (id, userId) => `/organizations/${enc(id)}/members/${enc(userId)}`,
     userScopes: (id) => `/users/${enc(id)}/scopes`,
     approvals: "/approvals",
+    approval: (id) => `/approvals/${enc(id)}`,
     approvalDecide: (id) => `/approvals/${enc(id)}/decide`,
     license: "/license",
     licenseActivate: "/license/activate",
@@ -38,6 +40,7 @@
     backup: (id) => `/backups/${enc(id)}`,
     backupVerify: (id) => `/backups/${enc(id)}/verify`,
     backupDownload: (id) => `/backups/${enc(id)}/download`,
+    backupRestore: (id) => `/backups/${enc(id)}/restore`,
     retention: "/retention",
     tasks: "/tasks",
     taskRetry: (id) => `/tasks/${enc(id)}/retry`,
@@ -61,6 +64,7 @@
   const APPROVAL_ACTIONS = [
     { value: "high_risk_task", label: "高风险任务" },
     { value: "retention_cleanup", label: "保留清理" },
+    { value: "backup_restore", label: "恢复备份" },
     { value: "rule_change", label: "规则变更" },
     { value: "template_change", label: "模板变更" },
     { value: "path_scope_change", label: "路径范围变更" },
@@ -288,6 +292,22 @@
     invalid_retention: "保留天数或保留份数超出允许范围（天数 1–3650，份数 1–1000）。",
     backup_failed: "备份创建失败，请检查后端日志与备份目录权限。",
     invalid_label: "备份标签无效。",
+    confirmation_required: "需要二次确认：请勾选确认并输入与备份一致的 SHA256，或填写已批准的四眼审批 ID。",
+    confirmation_mismatch: "二次确认信息与备份不一致，请核对备份 ID 与 SHA256。",
+    backup_checksum_mismatch: "备份文件与记录的 SHA256/大小不一致，已拒绝恢复。",
+    backup_invalid: "备份文件结构、版本或内容不合法，无法恢复（例如缺少管理员账号）。",
+    backup_unavailable: "备份文件缺失或无法读取，无法恢复。",
+    restore_failed: "恢复失败并已回滚，数据库保持原状；请检查后端日志。",
+    organization_in_use: "组织仍有关联成员、任务、审批或规则/模板；请先清理，或使用强制删除并输入组织名称确认。",
+    organization_has_children: "组织仍有下级组织，不能删除；请先删除或移动下级组织。",
+    organization_has_active_tasks: "组织仍有排队、执行中或已领取的任务，不能强制删除；请先完成或取消任务。",
+    organization_has_pending_approvals: "组织仍有待审批记录，不能强制删除；请先批准或拒绝。",
+    license_seat_limit_exceeded: "许可证席位已用尽，无法创建或自动开通更多账号。",
+    license_agent_limit_exceeded: "许可证 Agent 数量已达上限，无法创建更多 Agent。",
+    license_endpoint_limit_exceeded: "许可证端点数量已达上限，无法注册更多 Agent 端点。",
+    license_limit_denied: "许可证资源上限已满，操作被拒绝。",
+    invalid_sso_code: "单点登录一次性凭证已失效，请重新发起登录。",
+    webauthn_not_implemented: "WebAuthn / Passkey 验证尚未实现，请使用 TOTP 或恢复码。",
     invalid_kind: "报表数据类型无效。",
     invalid_format: "报表导出格式无效。",
     forbidden: "权限不足，当前角色无法执行该操作。",
@@ -487,12 +507,17 @@
         const desc = pick(org, ["description", "desc", "note"], "");
         const count = memberCountOf(org);
         const selected = es.selectedOrgId && String(es.selectedOrgId) === String(id);
+        const actions = [`<button type="button" class="btn-link" data-org-view="${esc(id)}">${selected ? "收起" : "成员"}</button>`];
+        if (canManage) {
+          actions.push(`<button type="button" class="btn-link" data-org-rename="${esc(id)}" data-name="${esc(name)}">改名</button>`);
+          actions.push(`<button type="button" class="btn-link-danger" data-org-delete="${esc(id)}" data-name="${esc(name)}">删除</button>`);
+        }
         return `<tr class="${selected ? "is-selected" : ""}">
           <td><div class="cell-strong">${esc(name)}${kind && ORG_KIND_LABELS[kind] ? ` ${badge(ORG_KIND_LABELS[kind], "badge-brand")}` : ""}</div>${id && id !== name ? `<div class="cell-sub mono">${esc(id)}</div>` : ""}</td>
           <td class="cell-wrap">${desc ? esc(desc) : '<span class="cell-muted">—</span>'}</td>
           <td>${count === null ? "—" : count}</td>
           <td class="col-login cell-nowrap">${core.formatDateTime(pick(org, ["created_at", "created"], ""))}</td>
-          <td class="col-action"><button type="button" class="btn-link" data-org-view="${esc(id)}">${selected ? "收起" : "成员"}</button></td>
+          <td class="col-action"><span class="action-group">${actions.join("")}</span></td>
         </tr>`;
       })
       .join("");
@@ -846,6 +871,130 @@
     });
   }
 
+  function openOrgRenameModal(id) {
+    if (!can("manageOrgs")) return;
+    const org = es.orgs.find((item) => String(idOf(item)) === String(id));
+    if (!org) {
+      setAlert("orgs", "未找到该组织，请刷新列表。", "action");
+      return;
+    }
+    const name = String(pick(org, ["name", "title"], ""));
+    const slug = String(pick(org, ["slug"], ""));
+    const desc = String(pick(org, ["description"], ""));
+    const kind = lower(pick(org, ["kind"], "company"));
+    core.openModal({
+      title: `组织改名 · ${name || id}`,
+      confirmText: "保存修改",
+      body: `
+        <p class="modal-note">修改组织名称、标识、描述或类型；名称与 slug 必须唯一。上级组织调整会校验循环与存在性。</p>
+        <div class="mfield">
+          <label for="orgEditName">组织名称</label>
+          <input id="orgEditName" class="text-input" maxlength="80" value="${esc(name)}" />
+        </div>
+        <div class="mfield">
+          <label for="orgEditSlug">组织标识（slug，小写字母/数字/连字符）</label>
+          <input id="orgEditSlug" class="text-input" maxlength="64" value="${esc(slug)}" />
+        </div>
+        <div class="mfield">
+          <label for="orgEditDesc">描述（可选）</label>
+          <input id="orgEditDesc" class="text-input" maxlength="500" value="${esc(desc)}" />
+        </div>
+        <div class="mfield">
+          <label for="orgEditKind">类型</label>
+          <select id="orgEditKind" class="select-input">
+            <option value="company"${kind === "company" ? " selected" : ""}>公司</option>
+            <option value="department"${kind === "department" ? " selected" : ""}>部门</option>
+            <option value="project"${kind === "project" ? " selected" : ""}>项目</option>
+          </select>
+        </div>`,
+      onSubmit: async () => {
+        const newName = $("orgEditName").value.trim();
+        const newSlug = $("orgEditSlug").value.trim().toLowerCase();
+        const newDesc = $("orgEditDesc").value.trim();
+        const newKind = $("orgEditKind").value;
+        if (!newName) throw new Error("请输入组织名称。");
+        if (newSlug && !/^[a-z0-9][a-z0-9-]{1,63}$/.test(newSlug)) {
+          throw new Error("组织标识必须为 2-64 位小写字母、数字或连字符。");
+        }
+        const body = {};
+        if (newName !== name) body.name = newName;
+        if (newSlug && newSlug !== slug) body.slug = newSlug;
+        if (newDesc !== desc) body.description = newDesc;
+        if (newKind !== kind) body.kind = newKind;
+        if (!Object.keys(body).length) throw new Error("未修改任何字段。");
+        try {
+          await core.api(routes.org(id), { method: "PUT", body });
+        } catch (error) {
+          if (core.handleAuthError(error)) {
+            core.closeModal();
+            return false;
+          }
+          throw new Error(errorMessage(error, "组织改名"));
+        }
+        clearAlert("orgs");
+        core.showToast("组织信息已更新");
+        await loadOrgs();
+        return true;
+      },
+    });
+  }
+
+  function confirmDeleteOrg(id) {
+    if (!can("manageOrgs")) return;
+    const org = es.orgs.find((item) => String(idOf(item)) === String(id));
+    if (!org) {
+      setAlert("orgs", "未找到该组织，请刷新列表。", "action");
+      return;
+    }
+    const name = String(pick(org, ["name", "title"], ""));
+    core.openModal({
+      title: `删除组织 · ${name || id}`,
+      confirmText: "删除组织",
+      danger: true,
+      wide: true,
+      body: `
+        <p class="modal-note">安全策略：存在下级组织时禁止删除；存在成员、任务、审批或规则/模板时默认拒绝。勾选“强制删除”并输入组织名称后，将同时删除成员关系与组织内规则/模板；历史任务、审批与审计事件保留。</p>
+        <p class="modal-note">存在排队/执行中任务或待审批记录时，即使强制删除也会被拒绝，请先处理。</p>
+        <div class="mfield">
+          <label for="orgDeleteConfirm">请输入组织名称以确认</label>
+          <input id="orgDeleteConfirm" class="text-input" autocomplete="off" placeholder="${esc(name)}" />
+        </div>
+        <label class="remember" for="orgForceDelete">
+          <input id="orgForceDelete" type="checkbox" />
+          <span>强制删除（同时删除成员关系与组织内规则/模板）</span>
+        </label>`,
+      onSubmit: async () => {
+        const force = $("orgForceDelete").checked;
+        const confirmName = $("orgDeleteConfirm").value.trim();
+        const body = {};
+        if (force) {
+          if (!confirmName || confirmName !== name) {
+            throw new Error("强制删除需要输入与组织名称完全一致的确认文本。");
+          }
+          body.force = true;
+          body.confirm_name = confirmName;
+        }
+        try {
+          await core.api(routes.org(id), { method: "DELETE", body });
+        } catch (error) {
+          if (core.handleAuthError(error)) {
+            core.closeModal();
+            return false;
+          }
+          throw new Error(errorMessage(error, "删除组织"));
+        }
+        clearAlert("orgs");
+        core.showToast(`已删除组织 ${name || id}`);
+        if (String(es.selectedOrgId) === String(id)) {
+          es.selectedOrgId = "";
+          hideOrgDetail();
+        }
+        await loadOrgs();
+        return true;
+      },
+    });
+  }
+
   /* --------------------------- path scopes --------------------------- */
 
   function parseScopeRows(data) {
@@ -1161,8 +1310,23 @@
       .join("");
   }
 
-  function openApprovalDetail(id) {
-    const approval = es.approvals.find((item) => idOf(item) === String(id));
+  async function openApprovalDetail(id) {
+    let approval = es.approvals.find((item) => idOf(item) === String(id)) || null;
+    // Prefer the single-item endpoint (GET /approvals/{id}) so the detail view
+    // reflects the latest state even if the list is stale.
+    try {
+      const data = await core.api(routes.approval(id));
+      const fetched = data && data.approval ? data.approval : data;
+      if (fetched && typeof fetched === "object") {
+        approval = Object.assign({}, approval || {}, fetched);
+      }
+    } catch (error) {
+      if (core.handleAuthError(error)) return;
+      if (!approval) {
+        setAlert("approvals", errorMessage(error, "审批详情"), "action");
+        return;
+      }
+    }
     if (!approval) {
       setAlert("approvals", "未找到该审批记录，请刷新列表。", "action");
       return;
@@ -2506,6 +2670,12 @@
       if (lic.new_tasks_allowed !== undefined) extras.push(["新建任务", lic.new_tasks_allowed ? "允许" : "禁止"]);
       const enforcementReason = lic.enforcement && typeof lic.enforcement === "object" ? pick(lic.enforcement, ["reason"], "") : "";
       if (enforcementReason) extras.push(["执行策略", String(enforcementReason)]);
+      if (lic.usage && typeof lic.usage === "object") {
+        extras.push(["当前用量", `席位 ${Number(lic.usage.seats) || 0} · Agent ${Number(lic.usage.agents) || 0} · 端点 ${Number(lic.usage.endpoints) || 0}`]);
+      }
+      if (Array.isArray(lic.limits_exceeded) && lic.limits_exceeded.length) {
+        extras.push(["上限状态", `已达上限：${lic.limits_exceeded.join("、")}（创建新用户/Agent/端点将被拒绝；0 表示不限）`]);
+      }
       if (lic.note) extras.push(["备注", String(lic.note)]);
       extraEl.innerHTML = extras.map(([key, value]) => `<div><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`).join("");
       extraEl.hidden = !extras.length;
@@ -3050,6 +3220,7 @@
           actions.push(`<button type="button" class="btn-link" data-backup-view="${esc(id)}">详情</button>`);
           actions.push(`<button type="button" class="btn-link" data-backup-verify="${esc(id)}">校验</button>`);
           if (canManage) actions.push(`<button type="button" class="btn-link" data-backup-download="${esc(id)}">下载</button>`);
+          if (canManage) actions.push(`<button type="button" class="btn-link-danger" data-backup-restore="${esc(id)}" data-name="${esc(name)}">恢复</button>`);
         }
         return `<tr>
           <td><div class="cell-strong">${esc(name)}</div>${filename ? `<div class="cell-sub mono">${esc(filename)}</div>` : ""}</td>
@@ -3125,11 +3296,12 @@
     ];
     const actions = [`<button type="button" class="btn btn-sm" data-backup-verify="${esc(backupId)}">校验完整性</button>`];
     if (can("manageBackups")) actions.push(`<button type="button" class="btn btn-sm" data-backup-download="${esc(backupId)}">下载备份</button>`);
+    if (can("manageBackups")) actions.push(`<button type="button" class="btn btn-danger btn-sm" data-backup-restore="${esc(backupId)}">恢复此备份</button>`);
     const body = `<dl class="kv kv-detail">${rows
       .map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`)
       .join("")}</dl>
       <div class="modal-actions">${actions.join("")}</div>
-      <p class="modal-note">备份包含凭据哈希，下载与保管请遵循组织的数据安全要求；恢复为人工/离线流程，控制台不提供破坏性恢复操作。</p>`;
+      <p class="modal-note">备份包含凭据哈希，下载与保管请遵循组织的数据安全要求。恢复需管理员二次确认（核对 SHA256）或已批准的四眼审批（action=backup_restore，payload.backup_id=备份 ID）；恢复前自动创建安全备份，仅恢复元数据表，不覆盖审计哈希链。</p>`;
     core.openModal({
       title: `备份详情 · ${nameOf(pick(backup, ["label", "name", "filename"], backupId), "备份")}`,
       confirmText: "关闭",
@@ -3182,6 +3354,101 @@
       if (core.handleAuthError(error)) return;
       setAlert("backups", errorMessage(error, "下载备份"), "action");
     }
+  }
+
+  async function openBackupRestoreModal(id) {
+    if (!can("manageBackups")) return;
+    let backup = es.backups.find((item) => idOf(item) === String(id)) || null;
+    if (!backup) {
+      try {
+        const data = await core.api(routes.backup(id));
+        backup = data && data.backup ? data.backup : data;
+      } catch (error) {
+        if (core.handleAuthError(error)) return;
+        setAlert("backups", errorMessage(error, "加载备份"), "action");
+        return;
+      }
+    }
+    if (!backup) {
+      setAlert("backups", "未找到该备份，请刷新列表。", "action");
+      return;
+    }
+    const backupId = idOf(backup) || String(id);
+    const sha = String(pick(backup, ["sha256"], ""));
+    const label = nameOf(pick(backup, ["label", "name", "filename"], backupId), "备份");
+    core.openModal({
+      title: `恢复备份 · ${label}`,
+      confirmText: "执行恢复",
+      danger: true,
+      wide: true,
+      body: `
+        <p class="modal-note">恢复将用该备份覆盖控制面<strong>元数据表</strong>（用户、会话、组织、成员、审批、任务、规则/模板、许可证、保留策略、MFA、身份提供方）；<strong>不会修改审计哈希链</strong>。恢复前会自动创建一个安全备份；恢复失败时事务回滚。</p>
+        <p class="modal-note">恢复接口会先校验 SHA256、大小、格式版本、表结构与管理员账号。恢复期间请勿执行其他写操作。</p>
+        <div class="mfield"><label>备份 ID</label><div class="secret-box">${esc(backupId)}</div></div>
+        <div class="mfield"><label>备份 SHA256（复制/粘贴以二次确认）</label><div class="secret-box" id="restoreSha">${esc(sha)}</div></div>
+        <div class="mfield">
+          <label for="restoreShaInput">输入 SHA256 以确认</label>
+          <input id="restoreShaInput" class="text-input" autocomplete="off" spellcheck="false" placeholder="粘贴上方 64 位 SHA256" />
+        </div>
+        <label class="remember" for="restoreConfirm">
+          <input id="restoreConfirm" type="checkbox" />
+          <span>我确认使用该备份恢复控制面元数据</span>
+        </label>
+        <div class="mfield">
+          <label for="restoreApprovalId">或使用已批准的四眼审批 ID（可选，填写后优先）</label>
+          <input id="restoreApprovalId" class="text-input" autocomplete="off" placeholder="审批 action=backup_restore，payload.backup_id=${esc(backupId)}" />
+        </div>`,
+      onSubmit: async () => {
+        const approvalId = $("restoreApprovalId").value.trim();
+        const confirm = $("restoreConfirm").checked;
+        const shaInput = $("restoreShaInput").value.trim().toLowerCase();
+        let body;
+        if (approvalId) {
+          body = { approval_id: approvalId };
+        } else {
+          if (!confirm) throw new Error("请勾选确认恢复。");
+          if (!shaInput) throw new Error("请输入备份 SHA256 以完成二次确认。");
+          body = { confirm: true, confirm_sha256: shaInput, confirm_backup_id: backupId };
+        }
+        let data;
+        try {
+          data = await core.api(routes.backupRestore(backupId), { method: "POST", body });
+        } catch (error) {
+          if (core.handleAuthError(error)) {
+            core.closeModal();
+            return false;
+          }
+          throw new Error(errorMessage(error, "恢复备份"));
+        }
+        clearAlert("backups");
+        core.showToast("备份已恢复，已自动创建恢复前安全备份");
+        await loadBackups();
+        const safety = data && data.safety_backup ? data.safety_backup : {};
+        const rows = [
+          ["恢复来源", backupId],
+          ["恢复方式", data && data.mode === "approval" ? "四眼审批" : "管理员二次确认"],
+          ["恢复前安全备份", nameOf(pick(safety, ["id"], "—"), "—")],
+          ["恢复表行数", formatTableCounts(pick(data, ["tables"], {}))],
+          ["当前会话保留", data && data.preserved_session === true ? "是" : "否"],
+          ["审计链保留", data && data.audit_chain_preserved === true ? "是" : "否"],
+          ["审计链校验", data && data.audit_chain_valid === true ? "通过" : "未通过（请立即检查审计页）"],
+          ["恢复时间", core.formatDateTime(pick(data, ["restored_at"], ""))],
+        ];
+        core.openModal({
+          title: "备份恢复完成",
+          confirmText: "关闭",
+          hideCancel: true,
+          wide: true,
+          body: `<div class="inline-result is-ok">元数据已恢复；审计事件未被覆盖。</div>
+            <dl class="kv kv-detail">${rows
+              .map(([labelText, value]) => `<div><dt>${esc(labelText)}</dt><dd>${esc(value)}</dd></div>`)
+              .join("")}</dl>
+            <p class="modal-note">如恢复结果不符合预期，可使用“恢复前安全备份”再次恢复以回退。</p>`,
+          onSubmit: async () => true,
+        });
+        return false;
+      },
+    });
   }
 
   /* ------------------------- lifecycle / wiring ---------------------- */
@@ -3308,6 +3575,16 @@
       void selectOrg(orgView.dataset.orgView);
       return;
     }
+    const orgRename = target.closest("[data-org-rename]");
+    if (orgRename) {
+      openOrgRenameModal(orgRename.dataset.orgRename);
+      return;
+    }
+    const orgDelete = target.closest("[data-org-delete]");
+    if (orgDelete) {
+      confirmDeleteOrg(orgDelete.dataset.orgDelete);
+      return;
+    }
     const memberScope = target.closest("[data-org-member-scope]");
     if (memberScope) {
       void openScopeModal(memberScope.dataset.orgMemberScope, memberScope.dataset.name || "账号");
@@ -3335,7 +3612,7 @@
     }
     const approvalView = target.closest("[data-approval-view]");
     if (approvalView) {
-      openApprovalDetail(approvalView.dataset.approvalView);
+      void openApprovalDetail(approvalView.dataset.approvalView);
       return;
     }
     const taskView = target.closest("[data-task-view]");
@@ -3376,6 +3653,11 @@
     const backupDownload = target.closest("[data-backup-download]");
     if (backupDownload) {
       void downloadBackup(backupDownload.dataset.backupDownload);
+      return;
+    }
+    const backupRestore = target.closest("[data-backup-restore]");
+    if (backupRestore) {
+      void openBackupRestoreModal(backupRestore.dataset.backupRestore);
     }
   }
 

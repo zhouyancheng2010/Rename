@@ -32,7 +32,182 @@ var backupTables = []string{
 	"license_state",
 	"retention_settings",
 	"mfa_credentials",
+	"mfa_recovery_codes",
+	"webauthn_credentials",
 	"auth_providers",
+}
+
+// restoreInsertOrder lists the metadata tables restored from a backup in
+// parent-before-child order. login_events (the append-only audit hash chain)
+// is deliberately excluded so a restore can never rewrite audit history.
+var restoreInsertOrder = []string{
+	"users",
+	"agents",
+	"organizations",
+	"organization_members",
+	"user_path_scopes",
+	"sessions",
+	"mfa_credentials",
+	"mfa_recovery_codes",
+	"webauthn_credentials",
+	"auth_providers",
+	"license_state",
+	"retention_settings",
+	"catalog_items",
+	"catalog_versions",
+	"tasks",
+	"approvals",
+}
+
+// restoreDeleteOrder clears metadata tables child-before-parent before rows
+// from the backup are inserted. Ephemeral MFA challenges and SSO exchange
+// codes are cleared as well; sso_login_states carry no user reference.
+var restoreDeleteOrder = []string{
+	"catalog_versions",
+	"catalog_items",
+	"approvals",
+	"tasks",
+	"webauthn_credentials",
+	"mfa_recovery_codes",
+	"mfa_credentials",
+	"auth_providers",
+	"user_path_scopes",
+	"organization_members",
+	"organizations",
+	"license_state",
+	"retention_settings",
+	"mfa_challenges",
+	"sso_exchange_codes",
+	"sessions",
+	"agents",
+	"users",
+}
+
+// ErrRestoreInvalid is returned when a backup document cannot be restored.
+var ErrRestoreInvalid = errors.New("backup document is not restorable")
+
+// ErrRestoreNoAdmin is returned when a backup does not contain any admin
+// account; restoring it would leave the control plane unadministrable.
+var ErrRestoreNoAdmin = errors.New("backup does not contain an administrator account")
+
+// RestoreResult reports the outcome of a metadata restore.
+type RestoreResult struct {
+	Tables              map[string]int `json:"tables"`
+	PreservedSession    bool           `json:"preserved_session"`
+	AuditChainPreserved bool           `json:"audit_chain_preserved"`
+	RestoredAt          time.Time      `json:"restored_at"`
+}
+
+// RestoreMetadata restores the metadata tables from a validated backup inside
+// a single transaction. Only tables in restoreInsertOrder are touched;
+// login_events (the audit chain) is never modified. The current admin session
+// identified by preserveSessionTokenHash is preserved so the operator who
+// triggered the restore stays logged in. On any error the transaction rolls
+// back and the database is left untouched.
+func (s *Store) RestoreMetadata(ctx context.Context, tables map[string]json.RawMessage, preserveSessionTokenHash string, now time.Time) (RestoreResult, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	allowed := make(map[string]bool, len(restoreInsertOrder))
+	for _, table := range restoreInsertOrder {
+		allowed[table] = true
+	}
+	for table := range tables {
+		if !allowed[table] {
+			return RestoreResult{}, fmt.Errorf("%w: unknown table %q", ErrRestoreInvalid, table)
+		}
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("begin restore: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Serialise restores so two operators cannot interleave.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey+1); err != nil {
+		return RestoreResult{}, fmt.Errorf("lock restore: %w", err)
+	}
+	type sessionRow struct {
+		tokenHash      string
+		userID         string
+		createdAt      time.Time
+		expiresAt      time.Time
+		lastSeenAt     time.Time
+		ip             string
+		userAgent      string
+		organizationID string
+	}
+	var preserved sessionRow
+	hasPreserved := false
+	if preserveSessionTokenHash != "" {
+		err := tx.QueryRow(ctx,
+			`SELECT token_hash, user_id, created_at, expires_at, last_seen_at, ip, user_agent, organization_id
+			 FROM sessions WHERE token_hash = $1`, preserveSessionTokenHash).
+			Scan(&preserved.tokenHash, &preserved.userID, &preserved.createdAt, &preserved.expiresAt,
+				&preserved.lastSeenAt, &preserved.ip, &preserved.userAgent, &preserved.organizationID)
+		if err == nil {
+			hasPreserved = true
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return RestoreResult{}, fmt.Errorf("snapshot current session: %w", err)
+		}
+	}
+	for _, table := range restoreDeleteOrder {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+table); err != nil {
+			return RestoreResult{}, fmt.Errorf("clear table %s: %w", table, err)
+		}
+	}
+	result := RestoreResult{
+		Tables:              make(map[string]int, len(restoreInsertOrder)),
+		AuditChainPreserved: true,
+		RestoredAt:          now,
+	}
+	for _, table := range restoreInsertOrder {
+		raw, present := tables[table]
+		if !present {
+			result.Tables[table] = 0
+			continue
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			result.Tables[table] = 0
+			continue
+		}
+		if trimmed[0] != '[' {
+			return RestoreResult{}, fmt.Errorf("%w: table %q is not a JSON array", ErrRestoreInvalid, table)
+		}
+		insertSQL := fmt.Sprintf(
+			`INSERT INTO %s SELECT * FROM json_populate_recordset(NULL::%s, $1::json)`, table, table)
+		tag, execErr := tx.Exec(ctx, insertSQL, string(trimmed))
+		if execErr != nil {
+			return RestoreResult{}, fmt.Errorf("restore table %s: %w", table, execErr)
+		}
+		result.Tables[table] = int(tag.RowsAffected())
+	}
+	if hasPreserved {
+		tag, restoreErr := tx.Exec(ctx,
+			`INSERT INTO sessions(token_hash, user_id, created_at, expires_at, last_seen_at, ip, user_agent, organization_id)
+			 SELECT $1, $2, $3, $4, $5, $6, $7, $8 WHERE EXISTS(SELECT 1 FROM users WHERE id = $2)
+			 ON CONFLICT (token_hash) DO UPDATE
+			 SET expires_at = GREATEST(sessions.expires_at, EXCLUDED.expires_at),
+			     last_seen_at = EXCLUDED.last_seen_at`,
+			preserved.tokenHash, preserved.userID, preserved.createdAt, preserved.expiresAt,
+			preserved.lastSeenAt, preserved.ip, preserved.userAgent, preserved.organizationID)
+		if restoreErr != nil {
+			return RestoreResult{}, fmt.Errorf("preserve current session: %w", restoreErr)
+		}
+		result.PreservedSession = tag.RowsAffected() > 0
+	}
+	var adminCount int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM users WHERE role = 'admin'`).Scan(&adminCount); err != nil {
+		return RestoreResult{}, fmt.Errorf("verify restored administrators: %w", err)
+	}
+	if adminCount == 0 {
+		return RestoreResult{}, ErrRestoreNoAdmin
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RestoreResult{}, fmt.Errorf("commit restore: %w", err)
+	}
+	return result, nil
 }
 
 // TableSnapshot is the JSON rows of one table inside a backup snapshot.
@@ -242,6 +417,9 @@ type CleanupCounts struct {
 	TasksDeleted             int64 `json:"tasks_deleted"`
 	ApprovalsDeleted         int64 `json:"approvals_deleted"`
 	BackupsDeleted           int64 `json:"backups_deleted"`
+	MFAChallengesDeleted     int64 `json:"mfa_challenges_deleted"`
+	LoginAttemptsDeleted     int64 `json:"login_attempts_deleted"`
+	SSOStatesDeleted         int64 `json:"sso_states_deleted"`
 	AuditEventsOlderThanDays int64 `json:"audit_events_older_than_days"`
 }
 
@@ -309,6 +487,37 @@ func (s *Store) CleanupMetadata(ctx context.Context, settings RetentionSettings,
 		counts.ApprovalsDeleted = tag.RowsAffected()
 	}
 
+	// Expired ephemeral rows: MFA login challenges, SSO login states and
+	// exchange codes, and stale login-attempt counters older than the session
+	// retention window. None of these are audit records.
+	ephemeral := []struct {
+		name    string
+		pred    string
+		cutoff  time.Time
+		counter *int64
+	}{
+		{"mfa_challenges", `expires_at < $1`, now, &counts.MFAChallengesDeleted},
+		{"sso_login_states", `expires_at < $1`, now, &counts.SSOStatesDeleted},
+		{"sso_exchange_codes", `expires_at < $1`, now, &counts.SSOStatesDeleted},
+		{"login_attempts", `updated_at < $1`, cutoff(settings.SessionsDays), &counts.LoginAttemptsDeleted},
+	}
+	for _, item := range ephemeral {
+		if dryRun {
+			var count int64
+			if err := tx.QueryRow(ctx,
+				`SELECT count(*) FROM `+item.name+` WHERE `+item.pred, item.cutoff).Scan(&count); err != nil {
+				return counts, nil, fmt.Errorf("count %s for cleanup: %w", item.name, err)
+			}
+			*item.counter += count
+			continue
+		}
+		tag, execErr := tx.Exec(ctx,
+			`DELETE FROM `+item.name+` WHERE `+item.pred, item.cutoff)
+		if execErr != nil {
+			return counts, nil, fmt.Errorf("cleanup %s: %w", item.name, execErr)
+		}
+		*item.counter += tag.RowsAffected()
+	}
 	// Audit events are append-only: report how many are older than the policy
 	// window but never delete them.
 	if err := tx.QueryRow(ctx,
