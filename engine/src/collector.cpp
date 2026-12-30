@@ -1,0 +1,1 @@
+﻿#include "renamehub/collector.hpp"

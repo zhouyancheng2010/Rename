@@ -5,6 +5,8 @@ add_library(rh_core STATIC
   src/job_store.cpp
   src/local_hub.cpp
   src/metadata.cpp
+  src/collector.cpp
+  src/automation.cpp
 )
 
 target_compile_features(rh_core PUBLIC cxx_std_20)
@@ -36,6 +38,26 @@ if(BUILD_TESTING)
   target_link_libraries(rh_core_tests PRIVATE rh_core)
   target_include_directories(rh_core_tests SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
   add_test(NAME rh_core_tests COMMAND rh_core_tests)
+
+  foreach(test_target IN ITEMS
+      rh_rules_v2_tests
+      rh_metadata_v2_tests
+      rh_collector_tests
+      rh_automation_tests)
+    if(test_target STREQUAL "rh_rules_v2_tests")
+      set(test_source tests/test_rules_v2.cpp)
+    elseif(test_target STREQUAL "rh_metadata_v2_tests")
+      set(test_source tests/test_metadata_v2.cpp)
+    elseif(test_target STREQUAL "rh_collector_tests")
+      set(test_source tests/test_collector.cpp)
+    else()
+      set(test_source tests/test_automation.cpp)
+    endif()
+    add_executable(${test_target} ${test_source})
+    target_link_libraries(${test_target} PRIVATE rh_core)
+    target_include_directories(${test_target} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    add_test(NAME ${test_target} COMMAND ${test_target})
+  endforeach()
 endif()
 
 if(WIN32)
