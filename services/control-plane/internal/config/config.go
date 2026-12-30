@@ -21,6 +21,7 @@ type Config struct {
 	LoginMaxFailures       int
 	LoginLockDuration      time.Duration
 	AgentRegistrationTTL   time.Duration
+	AllowSelfRegistration  bool
 }
 
 func envOrDefault(name, fallback string) string {
@@ -68,6 +69,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.AgentRegistrationTTL = time.Duration(agentTTLHours) * time.Hour
+	cfg.AllowSelfRegistration = envBool("RH_ALLOW_SELF_REGISTRATION", false)
 	return cfg, nil
 }
 
@@ -78,4 +80,19 @@ func envInt(name string, fallback, minimum, maximum int) (int, error) {
 		return 0, fmt.Errorf("%s must be an integer between %d and %d", name, minimum, maximum)
 	}
 	return value, nil
+}
+
+func envBool(name string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+	if raw == "" {
+		return fallback
+	}
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

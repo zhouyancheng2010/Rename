@@ -74,4 +74,8 @@ if(WIN32)
 
   add_executable(rh_shell_ext_test tests/shell_ext_test.cpp)
   target_link_libraries(rh_shell_ext_test PRIVATE ole32 shell32 shlwapi)
+  if(BUILD_TESTING)
+    add_test(NAME rh_shell_ext_lifecycle
+      COMMAND rh_shell_ext_test --lifecycle $<TARGET_FILE:RenameHubShellExt>)
+  endif()
 endif()

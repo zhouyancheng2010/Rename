@@ -25,8 +25,8 @@ const (
 
 // HashPassword validates and hashes a password for storage.
 func HashPassword(password string) (string, error) {
-	if len(password) < 8 {
-		return "", errors.New("password must be at least 8 characters")
+	if len(password) < 6 {
+		return "", errors.New("password must be at least 6 characters")
 	}
 	if len(password) > 72 {
 		return "", errors.New("password must be at most 72 bytes")

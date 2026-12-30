@@ -25,10 +25,11 @@ Unicode true
 
 !define SHELL_EXT_CLSID "{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}"
 !define VERB_TITLE "使用 RenameHub 重命名"
+!define DEFAULT_INSTALL_DIR "D:\Program Files\RenameHub"
 
 Name "RenameHub"
 OutFile "${OUT_FILE}"
-InstallDir "$PROGRAMFILES64\RenameHub"
+InstallDir "${DEFAULT_INSTALL_DIR}"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 BrandingText "RenameHub ${APP_VERSION}"
@@ -45,11 +46,11 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "RenameHub"
 !define MUI_UNICON "${APP_ICON}"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 RenameHub"
-!define MUI_WELCOMEPAGE_TEXT "本程序将安装 RenameHub 桌面端、本机 Hub、RenameHubAgent Windows 服务与经典资源管理器右键组件。$\r$\n$\r$\n安装需要管理员权限，会写入 Program Files 并注册系统服务。"
+!define MUI_WELCOMEPAGE_TEXT "本程序将安装 RenameHub 桌面端、本机 Hub 与 RenameHubAgent Windows 服务。$\r$\n$\r$\n安装需要管理员权限，默认写入 D:\Program Files\RenameHub。经典资源管理器右键菜单当前为实验性功能，默认不注册；可在安装后按 README 手动启用。"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\README.txt"
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "查看使用说明"
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
-!define MUI_FINISHPAGE_TEXT "RenameHub 已安装。$\r$\n$\r$\n已注册 RenameHubAgent 服务（延迟自动启动、失败重启）与经典资源管理器右键菜单。$\r$\n请从开始菜单或桌面快捷方式以普通用户身份启动 RenameHub；不要以管理员身份运行桌面端。$\r$\n用户数据保存在 %APPDATA%\RenameHub 与 %LOCALAPPDATA%\RenameHub\data。"
+!define MUI_FINISHPAGE_TEXT "RenameHub 已安装。$\r$\n$\r$\n已注册 RenameHubAgent 服务（延迟自动启动、失败重启）。经典资源管理器右键菜单默认未启用；如需启用，请在安装目录运行 scripts\renamehub-service.ps1 -Action RegisterContextMenu -Scope Machine（管理员）。$\r$\n请从开始菜单或桌面快捷方式以普通用户身份启动 RenameHub；不要以管理员身份运行桌面端。$\r$\n用户数据保存在 %APPDATA%\RenameHub 与 %LOCALAPPDATA%\RenameHub\data。"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载 RenameHub"
 !define MUI_UNCONFIRMPAGE_TEXT_LOCATION "将停止并删除 RenameHubAgent 服务、清理右键菜单与程序文件；用户数据默认保留。"
 
@@ -96,11 +97,20 @@ Function .onInit
     MessageBox MB_ICONSTOP "RenameHub 仅支持 64 位 Windows 10/11。"
     Abort
   ${EndIf}
+  ; D: is the default install target on this deployment; fall back to C: when
+  ; the D: drive is not available.
+  IfFileExists "D:\*.*" 0 on_init_use_c
+    Goto on_init_prev
+  on_init_use_c:
+    StrCpy $INSTDIR "$PROGRAMFILES64\RenameHub"
+  on_init_prev:
   ; Remember a custom install directory from an earlier install, unless /D was used.
   ReadRegStr $0 HKLM "Software\RenameHub" "InstallDir"
   ${If} $0 != ""
-  ${AndIf} $INSTDIR == "$PROGRAMFILES64\RenameHub"
-    StrCpy $INSTDIR $0
+    ${If} $INSTDIR == "${DEFAULT_INSTALL_DIR}"
+    ${OrIf} $INSTDIR == "$PROGRAMFILES64\RenameHub"
+      StrCpy $INSTDIR $0
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -235,8 +245,6 @@ Section "RenameHub" SecMain
   WriteRegStr HKLM "Software\RenameHub" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\RenameHub" "AppPath" "$INSTDIR\RenameHub.exe"
   WriteRegStr HKCU "Software\RenameHub" "AppPath" "$INSTDIR\RenameHub.exe"
-
-  Call RegisterContextMenuMachine
 
   ; Register the Windows service through the same entry point used by manual
   ; verification. It writes HKLM\Software\RenameHubAgent, configures delayed

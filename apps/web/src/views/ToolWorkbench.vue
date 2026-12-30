@@ -17,6 +17,7 @@ import {
   FolderChecked,
   FolderOpened,
   InfoFilled,
+  Loading,
   Plus,
   Refresh,
   RefreshLeft,
@@ -84,8 +85,18 @@ const targetNoun = computed(() =>
   isMixed.value ? "文件/文件夹" : isFolderMode.value ? "文件夹" : "文件",
 );
 const primaryLabel = computed(() => {
-  if (isRename.value) return "开始命名";
-  if (isTime.value) return "开始修改";
+  if (isRename.value) {
+    if (preview.summary.ready > 0 && preview.summary.conflict === 0 && preview.summary.error === 0) {
+      return `执行 ${preview.summary.ready} 项改名`;
+    }
+    return "开始命名";
+  }
+  if (isTime.value) {
+    if (preview.summary.ready > 0 && preview.summary.error === 0) {
+      return `应用 ${preview.summary.ready} 项修改`;
+    }
+    return "开始修改";
+  }
   if (isExtract.value) return "开始提取";
   return "开始生成";
 });
@@ -1072,7 +1083,7 @@ function importFromText() {
   importFileInput.value?.click();
 }
 
-/* --------------------------- preview modal -------------------------- */
+/* --------------------------- live preview --------------------------- */
 
 interface PreviewRow {
   source: string;
@@ -1082,55 +1093,263 @@ interface PreviewRow {
   reason: string;
 }
 
+const EMPTY_SUMMARY = { ready: 0, conflict: 0, error: 0, unchanged: 0, skipped: 0 };
+
 const preview = reactive({
-  open: false,
-  title: "",
-  subtitle: "",
+  loading: false,
+  error: "",
   rules: [] as ApiRule[],
   ruleSource: "",
   rows: [] as PreviewRow[],
   overrides: {} as Record<string, string>,
   editable: false,
-  summary: { ready: 0, conflict: 0, error: 0, unchanged: 0, skipped: 0 },
-  confirmLabel: "执行",
-  canConfirm: false,
+  summary: { ...EMPTY_SUMMARY },
   busy: false,
 });
-let previewConfirmHandler: (() => Promise<void>) | null = null;
 
-function closePreview() {
-  if (preview.busy) return;
-  preview.open = false;
-  previewConfirmHandler = null;
+const applying = ref(false);
+let livePreviewTimer: number | undefined;
+let livePreviewSequence = 0;
+
+const previewRowsBySource = computed(() => {
+  const map = new Map<string, PreviewRow>();
+  for (const row of preview.rows) map.set(row.source, row);
+  return map;
+});
+const blockerCount = computed(() => preview.summary.conflict + preview.summary.error);
+const hasRules = computed(() => (isRename.value ? currentRules.value.length > 0 : true));
+
+function previewRowFor(path: string): PreviewRow | null {
+  return previewRowsBySource.value.get(path) ?? null;
 }
 
-async function confirmPreview() {
-  if (!previewConfirmHandler || preview.busy) return;
-  preview.busy = true;
-  try {
-    await previewConfirmHandler();
-  } catch (error) {
-    ElMessage.error(errorText(error));
-  } finally {
-    preview.busy = false;
+function inlineRow(item: BatchItem): PreviewRow | null {
+  return previewRowFor(item.path);
+}
+
+function isPreviewEditable(item: BatchItem): boolean {
+  const row = previewRowFor(item.path);
+  return isRename.value && !!row && row.status !== "skipped";
+}
+
+function runPrimary() {
+  if (isRename.value) void executeRename();
+  else if (isTime.value) void executeTime();
+  else if (isExtract.value) void startExtract();
+  else void executeMkdir();
+}
+
+function previewRowClass(path: string): string {
+  const row = previewRowFor(path);
+  return row ? `preview-row-${row.status}` : "";
+}
+
+function inlineStatusClass(path: string): string {
+  const row = previewRowFor(path);
+  if (!row) return "is-info";
+  switch (row.status) {
+    case "ready":
+      return "is-success";
+    case "conflict":
+      return "is-warning";
+    case "error":
+      return "is-danger";
+    default:
+      return "is-info";
   }
 }
 
-function rowStatusClass(status: string): string {
-  switch (status) {
-    case "ready":
-    case "existing":
-      return "is-ready";
-    case "conflict":
-      return "is-conflict";
-    case "error":
-      return "is-error";
-    case "unchanged":
-      return "is-unchanged";
-    case "skipped":
-      return "is-skipped";
-    default:
-      return "";
+function inlineStatusLabel(path: string): string {
+  const row = previewRowFor(path);
+  if (!row) {
+    if (isExtract.value) return "待提取";
+    return hasRules.value ? "计算中" : "待处理";
+  }
+  return planStatusLabel(row.status as Parameters<typeof planStatusLabel>[0]);
+}
+
+function inlineReason(path: string): string {
+  const row = previewRowFor(path);
+  if (row) return row.reason || (isTime.value ? row.old : "—");
+  if (isExtract.value) return "将写入导出文件";
+  return "—";
+}
+
+function inlineNewValue(item: BatchItem): string {
+  const row = previewRowFor(item.path);
+  if (row) return row.new;
+  if (isExtract.value) return "导出";
+  return "—";
+}
+
+function renameConflict() {
+  return rename.conflictPolicy === "fail" ? undefined : { policy: rename.conflictPolicy };
+}
+
+function scheduleLivePreview() {
+  window.clearTimeout(livePreviewTimer);
+  livePreviewTimer = window.setTimeout(() => {
+    void runLivePreview();
+  }, 240);
+}
+
+function onInlineNameChange(item: BatchItem, value: string) {
+  const next = String(value ?? "").trim();
+  if (!next) return;
+  preview.overrides = { ...preview.overrides, [item.path]: next };
+  void runLivePreview();
+}
+
+function scrollToPreview() {
+  document.querySelector(".live-table")?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function runLivePreview() {
+  window.clearTimeout(livePreviewTimer);
+  const sequence = ++livePreviewSequence;
+  const paths = items.value.map((item) => item.path);
+  if (paths.length === 0) {
+    preview.loading = false;
+    preview.error = "";
+    preview.rows = [];
+    preview.summary = { ...EMPTY_SUMMARY };
+    preview.rules = [];
+    preview.ruleSource = "";
+    return;
+  }
+  if (isExtract.value) {
+    preview.loading = false;
+    preview.error = "";
+    preview.rules = [];
+    preview.ruleSource = "";
+    preview.editable = false;
+    preview.rows = items.value.map((item) => ({
+      source: item.path,
+      old: item.name,
+      new: "导出",
+      status: "ready",
+      reason: "将写入导出文件",
+    }));
+    preview.summary = { ready: items.value.length, conflict: 0, error: 0, unchanged: 0, skipped: 0 };
+    return;
+  }
+  preview.loading = true;
+  preview.error = "";
+  try {
+    if (isRename.value) {
+      const rules = currentRules.value;
+      if (rules.length === 0) {
+        if (sequence === livePreviewSequence) {
+          preview.rows = [];
+          preview.summary = { ...EMPTY_SUMMARY };
+          preview.rules = [];
+          preview.ruleSource = currentRuleSource.value;
+          preview.editable = true;
+        }
+        return;
+      }
+      const outputProblem = validateRenameOutput();
+      if (outputProblem) {
+        if (sequence === livePreviewSequence) {
+          preview.error = outputProblem;
+          preview.rows = [];
+          preview.summary = { ...EMPTY_SUMMARY };
+        }
+        return;
+      }
+      const plan = await previewChanges(
+        paths,
+        rules,
+        renameFilters(),
+        itemKind.value,
+        renameOutput(),
+        renameConflict(),
+        preview.overrides,
+      );
+      if (sequence !== livePreviewSequence) return;
+      preview.rules = rules;
+      preview.ruleSource = currentRuleSource.value;
+      preview.editable = true;
+      preview.rows = plan.items.map((item) => ({
+        source: item.source,
+        old: item.old_name,
+        new: item.new_name || item.old_name,
+        status: item.status,
+        reason: item.code ? describeCode(item.code, item.message) : "",
+      }));
+      preview.summary = { ...plan.summary };
+    } else if (isTime.value) {
+      const attributeChanged =
+        timeForm.readonly !== "unchanged" || timeForm.hidden !== "unchanged";
+      const anyTime = timeForm.setCreated || timeForm.setAccessed || timeForm.setModified;
+      if (!anyTime && !attributeChanged) {
+        if (sequence === livePreviewSequence) {
+          preview.rows = [];
+          preview.summary = { ...EMPTY_SUMMARY };
+          preview.rules = [];
+          preview.ruleSource = "";
+          preview.editable = false;
+        }
+        return;
+      }
+      const data = (await timeAttributes({ paths, preview: true })) as {
+        items: TimeAttributeItem[];
+        count: number;
+      };
+      if (sequence !== livePreviewSequence) return;
+      preview.rules = [];
+      preview.ruleSource = "";
+      preview.editable = false;
+      preview.rows = data.items.map((item) => {
+        const oldParts: string[] = [];
+        const newParts: string[] = [];
+        if (timeForm.setCreated) {
+          oldParts.push(`创建 ${item.created || "—"}`);
+          newParts.push(`创建 ${timeForm.created.replace("T", " ")}`);
+        }
+        if (timeForm.setModified) {
+          oldParts.push(`修改 ${item.modified || "—"}`);
+          newParts.push(`修改 ${timeForm.modified.replace("T", " ")}`);
+        }
+        if (timeForm.setAccessed) {
+          oldParts.push(`访问 ${item.accessed || "—"}`);
+          newParts.push(`访问 ${timeForm.accessed.replace("T", " ")}`);
+        }
+        if (timeForm.readonly !== "unchanged") {
+          oldParts.push(`只读 ${item.readonly ? "是" : "否"}`);
+          newParts.push(`只读 ${timeForm.readonly === "on" ? "是" : "否"}`);
+        }
+        if (timeForm.hidden !== "unchanged") {
+          oldParts.push(`隐藏 ${item.hidden ? "是" : "否"}`);
+          newParts.push(`隐藏 ${timeForm.hidden === "on" ? "是" : "否"}`);
+        }
+        return {
+          source: item.path,
+          old: item.exists ? oldParts.join(" / ") : "路径不存在",
+          new: item.exists ? newParts.join(" / ") : "—",
+          status: item.exists ? "ready" : "error",
+          reason: "",
+        };
+      });
+      const errorCount = preview.rows.filter((row) => row.status === "error").length;
+      preview.summary = {
+        ready: preview.rows.length - errorCount,
+        conflict: 0,
+        error: errorCount,
+        unchanged: 0,
+        skipped: 0,
+      };
+    }
+  } catch (error) {
+    if (sequence === livePreviewSequence) {
+      preview.error = errorText(error);
+      preview.rows = [];
+      preview.summary = { ...EMPTY_SUMMARY };
+    }
+  } finally {
+    if (sequence === livePreviewSequence) {
+      preview.loading = false;
+    }
   }
 }
 
@@ -1181,7 +1400,7 @@ function renameFilters() {
   return Object.keys(filters).length > 0 ? filters : undefined;
 }
 
-async function startRename() {
+async function executeRename() {
   if (items.value.length === 0) {
     ElMessage.warning(`请先添加要改名的${itemNoun.value}`);
     return;
@@ -1218,123 +1437,67 @@ async function startRename() {
     ElMessage.warning(outputProblem);
     return;
   }
-  const paths = items.value.map((item) => item.path);
-  const kind = itemKind.value;
-  const output = renameOutput();
-  const conflict =
-    rename.conflictPolicy === "fail" ? undefined : { policy: rename.conflictPolicy };
+  if (preview.loading || preview.rows.length === 0) {
+    await runLivePreview();
+  }
+  if (preview.error) {
+    ElMessage.warning(preview.error);
+    return;
+  }
+  if (preview.summary.conflict > 0 || preview.summary.error > 0) {
+    ElMessage.warning(`存在 ${blockerCount.value} 项冲突或错误，请先调整右侧设置或处理列表中的问题项`);
+    return;
+  }
+  if (preview.summary.ready === 0) {
+    ElMessage.info("当前列表没有可执行的改名项");
+    return;
+  }
+  const actionLabel =
+    rename.saveMode === "move" ? "改名并移动" : rename.saveMode === "copy" ? "改名并另存" : "改名";
   try {
-    const plan: PlanResult = await previewChanges(
+    await ElMessageBox.confirm(
+      `将执行 ${preview.summary.ready} 项${actionLabel}${rename.saveMode === "inplace" ? "" : `，目标目录：${rename.saveDir.trim()}`}。执行后可撤销，是否继续？`,
+      "确认执行改名",
+      {
+        confirmButtonText: "执行改名",
+        cancelButtonText: "再检查一下",
+        type: "warning",
+        distinguishCancelAndClose: true,
+      },
+    );
+  } catch {
+    return;
+  }
+  const paths = items.value.map((item) => item.path);
+  applying.value = true;
+  try {
+    const job = await applyChanges(
       paths,
       rules,
       renameFilters(),
-      kind,
-      output,
-      conflict,
-    );
-    preview.title =
-      rename.saveMode === "move"
-        ? `预览${targetNoun.value}改名并移动`
-        : rename.saveMode === "copy"
-          ? `预览${targetNoun.value}改名并另存`
-          : `预览${targetNoun.value}改名`;
-    const presetNote = presetName.value ? `已套用模板「${presetName.value}」；` : "";
-    const conflictNote =
-      rename.conflictPolicy === "skip"
-        ? "；冲突处理：目标已存在时跳过"
-        : rename.conflictPolicy === "suffix"
-          ? "；冲突处理：目标已存在时自动加序号"
-          : rename.conflictPolicy === "replace"
-            ? "；冲突处理：目标已存在时先备份再替换"
-            : "";
-    preview.subtitle =
-      presetNote +
-      (rename.saveMode === "inplace"
-        ? `核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销${conflictNote}。`
-        : `核对每个新名称；执行后${rename.saveMode === "move" ? "文件会移动到" : "副本会保存到"}：${rename.saveDir.trim()}${conflictNote}。`);
-    preview.rules = rules;
-    preview.ruleSource = currentRuleSource.value;
-    preview.overrides = {};
-    preview.editable = true;
-    preview.rows = plan.items.map((item) => ({
-      source: item.source,
-      old: item.old_name,
-      new: item.new_name || item.old_name,
-      status: item.status,
-      reason: item.code ? describeCode(item.code, item.message) : "",
-    }));
-    preview.summary = { ...plan.summary };
-    preview.confirmLabel = `执行 ${plan.summary.ready} 项改名`;
-    preview.canConfirm = plan.summary.ready > 0 && plan.summary.conflict === 0 && plan.summary.error === 0;
-    previewConfirmHandler = async () => {
-      const job = await applyChanges(
-        paths,
-        rules,
-        renameFilters(),
-        kind,
-        output,
-        conflict,
-        { ...preview.overrides },
-      );
-      lastJob.value = job;
-      preview.open = false;
-      previewConfirmHandler = null;
-      if (job.state === "succeeded") {
-        const action = rename.saveMode === "move" ? "改名并移动" : rename.saveMode === "copy" ? "改名并另存" : "改名";
-        resultText.value = `已完成 ${job.summary.done ?? 0} 项${action}${job.summary.unchanged ? `，${job.summary.unchanged} 项未变化` : ""}`;
-        ElMessage.success(resultText.value);
-        items.value = [];
-      } else if (job.state === "partial") {
-        resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
-        ElMessage.warning(resultText.value);
-      } else {
-        resultText.value = `改名失败：${job.summary.failed ?? 0} 项`;
-        ElMessage.error(resultText.value);
-      }
-    };
-    preview.open = true;
-  } catch (error) {
-    ElMessage.error(errorText(error));
-  }
-}
-
-async function revalidatePreview() {
-  const paths = items.value.map((item) => item.path);
-  if (paths.length === 0) return;
-  const output = renameOutput();
-  const conflict =
-    rename.conflictPolicy === "fail" ? undefined : { policy: rename.conflictPolicy };
-  try {
-    const plan = await previewChanges(
-      paths,
-      currentRules.value,
-      renameFilters(),
       itemKind.value,
-      output,
-      conflict,
-      preview.overrides,
+      renameOutput(),
+      renameConflict(),
+      { ...preview.overrides },
     );
-    preview.rows = plan.items.map((item) => ({
-      source: item.source,
-      old: item.old_name,
-      new: item.new_name || item.old_name,
-      status: item.status,
-      reason: item.code ? describeCode(item.code, item.message) : "",
-    }));
-    preview.summary = { ...plan.summary };
-    preview.confirmLabel = `执行 ${plan.summary.ready} 项改名`;
-    preview.canConfirm =
-      plan.summary.ready > 0 && plan.summary.conflict === 0 && plan.summary.error === 0;
+    lastJob.value = job;
+    if (job.state === "succeeded") {
+      resultText.value = `已完成 ${job.summary.done ?? 0} 项${actionLabel}${job.summary.unchanged ? `，${job.summary.unchanged} 项未变化` : ""}`;
+      ElMessage.success(resultText.value);
+      items.value = [];
+      preview.overrides = {};
+    } else if (job.state === "partial") {
+      resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      ElMessage.warning(resultText.value);
+    } else {
+      resultText.value = `改名失败：${job.summary.failed ?? 0} 项`;
+      ElMessage.error(resultText.value);
+    }
   } catch (error) {
     ElMessage.error(errorText(error));
+  } finally {
+    applying.value = false;
   }
-}
-
-function onPreviewNameChange(row: PreviewRow, value: string) {
-  const next = String(value ?? "").trim();
-  if (!next) return;
-  preview.overrides = { ...preview.overrides, [row.source]: next };
-  void revalidatePreview();
 }
 
 /* ------------------------------ time flow --------------------------- */
@@ -1355,7 +1518,7 @@ const timeForm = reactive({
   hidden: "unchanged" as "unchanged" | "on" | "off",
 });
 
-async function startTime() {
+async function executeTime() {
   if (items.value.length === 0) {
     ElMessage.warning(`请先添加要修改时间属性的${itemNoun.value}`);
     return;
@@ -1371,95 +1534,66 @@ async function startTime() {
     ElMessage.warning("请至少勾选一个要修改的时间或文件属性");
     return;
   }
-  const paths = items.value.map((item) => item.path);
+  if (preview.loading || preview.rows.length === 0) {
+    await runLivePreview();
+  }
+  if (preview.summary.error > 0) {
+    ElMessage.warning(`有 ${preview.summary.error} 项路径不存在或无法读取，无法修改`);
+    return;
+  }
+  if (preview.summary.ready === 0) {
+    ElMessage.info("当前列表没有可修改的项目");
+    return;
+  }
   try {
-    const data = (await timeAttributes({ paths, preview: true })) as { items: TimeAttributeItem[]; count: number };
-    const rows: PreviewRow[] = data.items.map((item) => {
-      const oldParts: string[] = [];
-      const newParts: string[] = [];
-      if (timeForm.setCreated) {
-        oldParts.push(`创建 ${item.created || "—"}`);
-        newParts.push(`创建 ${timeForm.created.replace("T", " ")}`);
-      }
+    await ElMessageBox.confirm(
+      `将修改 ${preview.summary.ready} 项${itemNoun.value}的时间或文件属性；修改后不可撤销，是否继续？`,
+      "确认修改属性",
+      { confirmButtonText: "应用修改", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
+  const paths = items.value.map((item) => item.path);
+  applying.value = true;
+  try {
+    const requestBody: {
+      paths: string[];
+      set_created?: boolean;
+      set_accessed?: boolean;
+      set_modified?: boolean;
+      created?: string;
+      accessed?: string;
+      modified?: string;
+      readonly?: "unchanged" | "on" | "off";
+      hidden?: "unchanged" | "on" | "off";
+    } = { paths };
+    if (timeForm.setCreated) {
+      requestBody.set_created = true;
+      requestBody.created = timeForm.created;
+    }
     if (timeForm.setModified) {
-      oldParts.push(`修改 ${item.modified || "—"}`);
-      newParts.push(`修改 ${timeForm.modified.replace("T", " ")}`);
+      requestBody.set_modified = true;
+      requestBody.modified = timeForm.modified;
     }
     if (timeForm.setAccessed) {
-      oldParts.push(`访问 ${item.accessed || "—"}`);
-      newParts.push(`访问 ${timeForm.accessed.replace("T", " ")}`);
+      requestBody.set_accessed = true;
+      requestBody.accessed = timeForm.accessed;
     }
-    if (timeForm.readonly !== "unchanged") {
-      oldParts.push(`只读 ${item.readonly ? "是" : "否"}`);
-      newParts.push(`只读 ${timeForm.readonly === "on" ? "是" : "否"}`);
-    }
-    if (timeForm.hidden !== "unchanged") {
-      oldParts.push(`隐藏 ${item.hidden ? "是" : "否"}`);
-      newParts.push(`隐藏 ${timeForm.hidden === "on" ? "是" : "否"}`);
-    }
-      return {
-        source: item.path,
-        old: item.exists ? oldParts.join(" / ") : "路径不存在",
-        new: item.exists ? newParts.join(" / ") : "—",
-        status: item.exists ? "ready" : "error",
-        reason: item.error || "",
-      };
-    });
-    preview.title = isFolderMode.value ? "预览文件夹时间属性" : "预览文件时间属性";
-    preview.subtitle = "时间与文件属性修改后不可撤销，请核对后再执行。";
-    preview.rules = [];
-    preview.ruleSource = "";
-    preview.overrides = {};
-    preview.editable = false;
-    preview.rows = rows;
-    preview.summary = {
-      ready: rows.filter((row) => row.status === "ready").length,
-      conflict: 0,
-      error: rows.filter((row) => row.status === "error").length,
-      unchanged: 0,
-      skipped: 0,
+    requestBody.readonly = timeForm.readonly;
+    requestBody.hidden = timeForm.hidden;
+    const applied = (await timeAttributes(requestBody)) as {
+      updated: number;
+      failed: { path: string; message: string }[];
     };
-    preview.confirmLabel = `应用 ${preview.summary.ready} 项修改`;
-    preview.canConfirm = preview.summary.ready > 0 && preview.summary.error === 0;
-    previewConfirmHandler = async () => {
-      const requestBody: {
-        paths: string[];
-        set_created?: boolean;
-        set_accessed?: boolean;
-        set_modified?: boolean;
-        created?: string;
-        accessed?: string;
-        modified?: string;
-        readonly?: "unchanged" | "on" | "off";
-        hidden?: "unchanged" | "on" | "off";
-      } = { paths };
-      if (timeForm.setCreated) {
-        requestBody.set_created = true;
-        requestBody.created = timeForm.created;
-      }
-      if (timeForm.setModified) {
-        requestBody.set_modified = true;
-        requestBody.modified = timeForm.modified;
-      }
-      if (timeForm.setAccessed) {
-        requestBody.set_accessed = true;
-        requestBody.accessed = timeForm.accessed;
-      }
-      requestBody.readonly = timeForm.readonly;
-      requestBody.hidden = timeForm.hidden;
-      const applied = (await timeAttributes(requestBody)) as {
-        updated: number;
-        failed: { path: string; message: string }[];
-      };
-      preview.open = false;
-      previewConfirmHandler = null;
-      resultText.value = `已更新 ${applied.updated} 项时间/文件属性${applied.failed.length ? `，${applied.failed.length} 项失败` : ""}`;
-      if (applied.failed.length > 0) ElMessage.warning(resultText.value);
-      else ElMessage.success(resultText.value);
-    };
-    preview.open = true;
+    resultText.value = `已更新 ${applied.updated} 项时间/文件属性${applied.failed.length ? `，${applied.failed.length} 项失败` : ""}`;
+    if (applied.failed.length > 0) ElMessage.warning(resultText.value);
+    else ElMessage.success(resultText.value);
+    await runLivePreview();
   } catch (error) {
     ElMessage.error(errorText(error));
+  } finally {
+    applying.value = false;
   }
 }
 
@@ -1599,7 +1733,7 @@ function scheduleMkdirPreview() {
   }, 320);
 }
 
-async function startMkdir() {
+async function executeMkdir() {
   if (!mkdir.parent.trim()) {
     ElMessage.warning("请选择创建目录");
     return;
@@ -1609,39 +1743,32 @@ async function startMkdir() {
     ElMessage.warning("请检查创建名称、数量与编号设置");
     return;
   }
-  const rows: PreviewRow[] = mkdirPreview.value.map((entry) => ({
-    source: "",
-    old: entry.name,
-    new: entry.name,
-    status: entry.exists ? "existing" : "ready",
-    reason: entry.exists ? "已存在，将跳过" : "待创建",
-  }));
   const itemLabel = mkdir.kind === "file" ? "空文件" : "文件夹";
-  preview.title = `预览新建${itemLabel}`;
-  preview.subtitle = `将按以下名称在目标目录中创建${itemLabel}；已存在的同名项会被跳过。`;
-  preview.rules = [];
-  preview.ruleSource = "";
-  preview.overrides = {};
-  preview.editable = false;
-  preview.rows = rows;
-  preview.summary = {
-    ready: rows.filter((row) => row.status === "ready").length,
-    conflict: 0,
-    error: 0,
-    unchanged: rows.filter((row) => row.status === "existing").length,
-    skipped: 0,
-  };
-  preview.confirmLabel = `创建 ${preview.summary.ready} 个${itemLabel}`;
-  preview.canConfirm = preview.summary.ready > 0;
-  previewConfirmHandler = async () => {
+  const readyCount = mkdirPreview.value.filter((entry) => !entry.exists).length;
+  if (readyCount === 0) {
+    ElMessage.info(`目标目录中已存在全部同名${itemLabel}，无需创建`);
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将在 ${mkdir.parent.trim()} 创建 ${readyCount} 个${itemLabel}；已存在的同名项会被跳过。是否继续？`,
+      `确认新建${itemLabel}`,
+      { confirmButtonText: `创建${itemLabel}`, cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
+  applying.value = true;
+  try {
     const result = await makeFolders(mkdirRequest(false));
-    preview.open = false;
-    previewConfirmHandler = null;
     resultText.value = `已创建 ${result.created?.length ?? 0} 个${itemLabel}${result.existing?.length ? `，${result.existing.length} 个已存在` : ""}`;
     ElMessage.success(resultText.value);
     await refreshMkdirPreview();
-  };
-  preview.open = true;
+  } catch (error) {
+    ElMessage.error(errorText(error));
+  } finally {
+    applying.value = false;
+  }
 }
 
 /* ------------------------------ lifecycle --------------------------- */
@@ -1746,7 +1873,7 @@ function applyPreset(preset: RulePreset) {
     return;
   }
   ElMessage.success(`已套用模板：${preset.name}`);
-  void startRename();
+  void runLivePreview();
 }
 
 async function applySelectionFromHub() {
@@ -1811,6 +1938,7 @@ onMounted(async () => {
     await applyPathFromRoute();
   }
   applyPresetFromRoute();
+  void runLivePreview();
   if (isMkdir.value) {
     void refreshMkdirPreview();
   }
@@ -1888,6 +2016,19 @@ watch(
     rename.extension.text,
     rename.includeFilter,
     rename.excludeFilter,
+    rename.filterIncludeRegex,
+    rename.filterExcludeRegex,
+    rename.filterExtensions,
+    rename.filterMinSizeMb,
+    rename.filterMaxSizeMb,
+    rename.filterModifiedAfter,
+    rename.filterModifiedBefore,
+    rename.filterReadonly,
+    rename.filterHidden,
+    rename.saveMode,
+    rename.saveDir,
+    rename.verifyHash,
+    rename.conflictPolicy,
     rename.cleanMode,
     rename.cleanPattern,
     rename.cleanReplacement,
@@ -1901,7 +2042,35 @@ watch(
       presetRules.value = null;
       presetName.value = "";
     }
+    preview.overrides = {};
+    scheduleLivePreview();
   },
+);
+
+watch(
+  [presetRules, presetName, ruleOrder, ruleDisabled],
+  () => {
+    preview.overrides = {};
+    scheduleLivePreview();
+  },
+  { deep: true },
+);
+
+watch(
+  items,
+  () => {
+    preview.overrides = {};
+    scheduleLivePreview();
+  },
+  { deep: true },
+);
+
+watch(
+  timeForm,
+  () => {
+    scheduleLivePreview();
+  },
+  { deep: true },
 );
 
 watch(
@@ -1913,6 +2082,7 @@ watch(
 
 onBeforeUnmount(() => {
   window.clearTimeout(mkdirTimer);
+  window.clearTimeout(livePreviewTimer);
 });
 
 function clearPreset() {
@@ -1929,7 +2099,7 @@ function clearPreset() {
           <div class="center-title">
             <h1>{{ isMkdir ? "文件夹" : itemNoun }} <span class="count">{{ isMkdir ? mkdirPreview.length : items.length }}</span></h1>
             <span v-if="isMkdir && mkdir.parent" class="center-sub" :title="mkdir.parent">{{ mkdir.parent }}</span>
-            <span v-else-if="!isMkdir && items.length > 0" class="center-sub">共 {{ items.length }} 项 · 预览后才会执行</span>
+            <span v-else-if="!isMkdir && items.length > 0" class="center-sub">共 {{ items.length }} 项 · 调整右侧设置即实时预览，确认后执行</span>
           </div>
           <div class="center-actions">
             <template v-if="!isMkdir">
@@ -1951,8 +2121,8 @@ function clearPreset() {
               type="primary"
               :icon="VideoPlay"
               :disabled="primaryDisabled"
-              :loading="extracting || mkdirLoading"
-              @click="isRename ? startRename() : isTime ? startTime() : isExtract ? startExtract() : startMkdir()"
+              :loading="extracting || mkdirLoading || applying"
+              @click="runPrimary"
             >
               {{ primaryLabel }}
             </el-button>
@@ -1976,6 +2146,33 @@ function clearPreset() {
           <el-button size="small" @click="openOutputFolder">打开目录</el-button>
         </div>
 
+        <!-- live preview summary (rename / time / extract) -->
+        <div v-if="!isMkdir && items.length > 0" class="live-bar" :class="{ 'is-loading': preview.loading }">
+          <div class="preview-summary">
+            <span class="summary-pill is-ready">{{ preview.summary.ready }} {{ isTime ? "可修改" : isExtract ? "待提取" : "可执行" }}</span>
+            <span v-if="preview.summary.unchanged" class="summary-pill is-muted">{{ preview.summary.unchanged }} 未变化</span>
+            <span v-if="preview.summary.conflict" class="summary-pill is-conflict">{{ preview.summary.conflict }} 冲突</span>
+            <span v-if="preview.summary.error" class="summary-pill is-error">{{ preview.summary.error }} 错误</span>
+            <span v-if="preview.summary.skipped" class="summary-pill is-muted">{{ preview.summary.skipped }} 已过滤</span>
+            <span v-if="preview.loading" class="live-loading"><el-icon class="is-loading"><Loading /></el-icon>正在计算预览…</span>
+          </div>
+          <div v-if="preview.error" class="live-error">
+            <el-icon><Warning /></el-icon>
+            <span>{{ preview.error }}</span>
+          </div>
+          <div v-if="isRename && preview.rules.length > 0" class="preview-rules">
+            <span class="preview-rules-label">执行规则</span>
+            <span v-for="(rule, index) in preview.rules" :key="index" class="rule-chip">
+              <span class="rule-chip-index">{{ index + 1 }}</span>
+              <RuleSummary :rule="rule" />
+            </span>
+            <span class="preview-rules-source">来源：{{ preview.ruleSource }}</span>
+          </div>
+          <div v-else-if="isRename && !preview.loading && preview.rules.length === 0" class="live-hint">
+            在右侧选择模板或设置改名规则，列表会实时显示新名称；可直接在“新名称”列修改单项。
+          </div>
+        </div>
+
         <!-- mkdir preview list -->
         <template v-if="isMkdir">
           <div v-if="mkdirPreview.length === 0" class="empty-zone is-mkdir">
@@ -1985,11 +2182,13 @@ function clearPreset() {
           </div>
           <div v-else class="batch-table">
             <div class="batch-row is-head">
+              <span class="col-index">#</span>
               <span class="col-name">文件夹名称</span>
               <span class="col-path">位置</span>
               <span class="col-status">状态</span>
             </div>
-            <div v-for="entry in mkdirPreview" :key="entry.name" class="batch-row">
+            <div v-for="(entry, index) in mkdirPreview" :key="entry.name" class="batch-row">
+              <span class="col-index">{{ index + 1 }}</span>
               <span class="col-name"><el-icon class="row-icon"><Folder /></el-icon>{{ entry.name }}</span>
               <span class="col-path" :title="mkdir.parent">{{ mkdir.parent }}</span>
               <span class="col-status">
@@ -1999,14 +2198,14 @@ function clearPreset() {
           </div>
         </template>
 
-        <!-- batch list -->
+        <!-- live batch list with inline new names -->
         <template v-else>
           <div v-if="items.length === 0" class="empty-zone" :class="{ 'is-dragging': dragging }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
             <span class="empty-art"><el-icon><component :is="isFolderMode ? FolderOpened : isMixed ? FolderChecked : Document" /></el-icon></span>
             <strong>点击添加 / 拖拽{{ itemNoun }}到此区域</strong>
             <p>
               {{ isFolderMode ? "选择要批量处理的文件夹；" : isMixed ? "可同时选择文件和文件夹，按同一套规则一起改名；" : "选择要批量处理的文件；" }}
-              {{ isExtract ? "提取结果将导出为 CSV 文件。" : isTime ? "时间属性修改前会先预览。" : isMixed ? "文件和文件夹可改成同一名称（如文件 报告.pdf 与文件夹 报告）。" : "支持插入、替换、删除、编号与导入名称表。" }}
+              {{ isExtract ? "提取结果将导出为 CSV 文件。" : isTime ? "添加后会在列表中实时显示新的时间与属性。" : isMixed ? "文件和文件夹可改成同一名称（如文件 报告.pdf 与文件夹 报告）。" : "支持插入、替换、删除、编号与导入名称表；列表实时预览新名称。" }}
             </p>
             <div class="empty-actions">
               <el-button v-if="!isFolderMode" type="primary" plain :icon="Plus" @click="openBrowser('file')">添加文件</el-button>
@@ -2015,20 +2214,47 @@ function clearPreset() {
               </el-button>
             </div>
           </div>
-          <div v-else class="batch-table" :class="{ 'is-dragging': dragging }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
-            <div class="batch-row is-head">
-              <span class="col-name">名称</span>
-              <span class="col-path">路径</span>
+          <div v-else class="batch-table live-table" :class="{ 'is-dragging': dragging }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+            <div class="batch-row is-head live-row">
+              <span class="col-index">#</span>
+              <span class="col-old">原名称</span>
+              <span v-if="isTime" class="col-current">当前时间 / 属性</span>
+              <span v-if="isTime" class="col-new">新时间 / 属性</span>
+              <span v-else-if="isExtract" class="col-new">提取内容</span>
+              <span v-else class="col-new">新名称</span>
               <span class="col-status">状态</span>
               <span class="col-action">操作</span>
             </div>
-            <div v-for="item in items" :key="item.path" class="batch-row">
-              <span class="col-name">
+            <div
+              v-for="(item, index) in items"
+              :key="item.path"
+              class="batch-row live-row preview-row"
+              :class="previewRowClass(item.path)"
+            >
+              <span class="col-index">{{ index + 1 }}</span>
+              <span class="col-old" :title="item.path">
                 <el-icon class="row-icon"><component :is="item.is_directory ? Folder : Document" /></el-icon>
-                <span class="name-text" :title="item.name">{{ item.name }}</span>
+                <span class="old-copy">
+                  <span class="name-text" :title="item.name">{{ item.name }}</span>
+                  <span class="name-sub" :title="item.path">{{ item.path }}</span>
+                </span>
               </span>
-              <span class="col-path" :title="item.path">{{ item.path }}</span>
-              <span class="col-status"><span class="status-tag is-info">待处理</span></span>
+              <span v-if="isTime" class="col-current" :title="previewRowFor(item.path)?.old || ''">{{ previewRowFor(item.path)?.old || "—" }}</span>
+              <span class="col-new" :title="inlineNewValue(item)">
+                <el-input
+                  v-if="isPreviewEditable(item)"
+                  v-model="inlineRow(item)!.new"
+                  size="small"
+                  class="preview-name-input"
+                  @change="onInlineNameChange(item, inlineRow(item)!.new)"
+                />
+                <span v-else class="new-text" :class="{ 'is-muted': previewRowFor(item.path)?.status === 'skipped' }">{{ inlineNewValue(item) }}</span>
+              </span>
+              <span class="col-status">
+                <span class="status-tag" :class="inlineStatusClass(item.path)">{{ inlineStatusLabel(item.path) }}</span>
+                <span v-if="previewRowFor(item.path)?.reason" class="status-reason" :title="previewRowFor(item.path)?.reason">{{ previewRowFor(item.path)?.reason }}</span>
+                <span v-else-if="preview.loading" class="status-reason">计算中…</span>
+              </span>
               <span class="col-action">
                 <el-tooltip content="从列表移除" placement="top">
                   <button type="button" class="row-remove" aria-label="从列表移除" @click="removeItem(item.path)">
@@ -2143,7 +2369,7 @@ function clearPreset() {
                   </span>
                 </div>
                 <div class="template-active-actions">
-                  <el-button type="primary" plain size="small" @click="startRename">预览效果</el-button>
+                  <el-button type="primary" plain size="small" :loading="preview.loading" @click="runLivePreview">刷新预览</el-button>
                 </div>
               </div>
               <div class="template-list">
@@ -2765,72 +2991,6 @@ function clearPreset() {
       </div>
     </div>
 
-    <!-- Preview / confirm modal -->
-    <div v-if="preview.open" class="modal-mask">
-      <div class="modal preview-modal" role="dialog" aria-modal="true" :aria-label="preview.title">
-        <div class="modal-head">
-          <div>
-            <h2>{{ preview.title }}</h2>
-            <p class="modal-sub">{{ preview.subtitle }}</p>
-          </div>
-          <button type="button" class="modal-close" aria-label="关闭" :disabled="preview.busy" @click="closePreview">×</button>
-        </div>
-        <div class="preview-summary">
-          <span class="summary-pill is-ready">{{ preview.summary.ready }} 可执行</span>
-          <span v-if="preview.summary.unchanged" class="summary-pill is-muted">{{ preview.summary.unchanged }} 未变化</span>
-          <span v-if="preview.summary.conflict" class="summary-pill is-conflict">{{ preview.summary.conflict }} 冲突</span>
-          <span v-if="preview.summary.error" class="summary-pill is-error">{{ preview.summary.error }} 错误</span>
-          <span v-if="preview.summary.skipped" class="summary-pill is-muted">{{ preview.summary.skipped }} 已过滤</span>
-        </div>
-        <div v-if="preview.rules.length > 0" class="preview-rules">
-          <span class="preview-rules-label">执行规则</span>
-          <span v-for="(rule, index) in preview.rules" :key="index" class="rule-chip">
-            <span class="rule-chip-index">{{ index + 1 }}</span>
-            <RuleSummary :rule="rule" />
-          </span>
-          <span class="preview-rules-source">来源：{{ preview.ruleSource }}</span>
-        </div>
-        <div class="preview-table">
-          <div class="preview-row is-head">
-            <span class="p-old">{{ isTime ? "当前时间" : "原名称" }}</span>
-            <span class="p-new">{{ isTime ? "新时间" : isMkdir ? "文件夹名称" : "新名称" }}</span>
-            <span class="p-reason">说明</span>
-            <span class="p-status">状态</span>
-          </div>
-          <div v-for="(row, index) in preview.rows" :key="index" class="preview-row">
-            <span class="p-old" :title="row.old">{{ row.old }}</span>
-            <span class="p-new" :title="row.new">
-              <el-input
-                v-if="isRename && preview.editable && row.status !== 'skipped'"
-                v-model="row.new"
-                size="small"
-                class="preview-name-input"
-                @change="onPreviewNameChange(row, row.new)"
-              />
-              <template v-else>{{ row.new }}</template>
-            </span>
-            <span class="p-reason" :title="row.reason">{{ row.reason || "—" }}</span>
-            <span class="p-status">
-              <span class="status-tag" :class="rowStatusClass(row.status)">
-                {{ row.status === "existing" ? "已存在" : row.status === "ready" ? (isMkdir ? "待创建" : "可执行") : row.status === "conflict" ? "冲突" : row.status === "error" ? "错误" : row.status === "unchanged" ? "未变化" : "已过滤" }}
-              </span>
-            </span>
-          </div>
-          <div v-if="preview.rows.length === 0" class="preview-empty">没有可显示的项目</div>
-        </div>
-        <div class="modal-foot">
-          <span v-if="!preview.canConfirm" class="preview-warn">
-            <el-icon><Warning /></el-icon>
-            {{ preview.summary.conflict || preview.summary.error ? "存在冲突或错误，请先调整设置" : "没有可执行的项目" }}
-          </span>
-          <span v-else class="browser-note">执行前会再次校验文件身份与目标占用</span>
-          <el-button :disabled="preview.busy" @click="closePreview">取消</el-button>
-          <el-button type="primary" :loading="preview.busy" :disabled="!preview.canConfirm" @click="confirmPreview">
-            {{ preview.confirmLabel }}
-          </el-button>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -3134,7 +3294,7 @@ function clearPreset() {
 }
 
 .tool-page.mode-mkdir .batch-row {
-  grid-template-columns: minmax(180px, 1fr) minmax(200px, 2fr) 100px;
+  grid-template-columns: 38px minmax(180px, 1fr) minmax(200px, 2fr) 100px;
 }
 
 /* Panel */
@@ -3678,10 +3838,6 @@ function clearPreset() {
   height: min(640px, calc(100vh - 36px));
 }
 
-.preview-modal {
-  width: min(880px, 100%);
-}
-
 .modal-head {
   display: flex;
   align-items: flex-start;
@@ -3869,7 +4025,6 @@ function clearPreset() {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 16px 0;
 }
 
 .preview-rules {
@@ -3877,7 +4032,6 @@ function clearPreset() {
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
-  padding: 8px 16px 0;
   font-size: 11px;
 }
 
@@ -3921,83 +4075,198 @@ function clearPreset() {
   background: var(--rh-danger-soft);
 }
 
-.preview-table {
-  flex: 1;
-  min-height: 120px;
-  max-height: 52vh;
-  margin: 10px 16px 12px;
-  overflow-y: auto;
+/* Live preview bar + inline list */
+.live-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  background: var(--rh-surface-2);
   border: 1px solid var(--rh-border-soft);
   border-radius: 6px;
 }
 
-.preview-row {
-  display: grid;
-  grid-template-columns: minmax(160px, 1.2fr) minmax(160px, 1.2fr) minmax(110px, 1fr) 84px;
+.live-bar.is-loading {
+  border-color: var(--rh-accent-border);
+}
+
+.live-loading {
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--rh-border-soft);
-  font-size: 12.5px;
-}
-
-.preview-row.is-head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
+  gap: 5px;
   color: var(--rh-muted);
   font-size: 11.5px;
-  font-weight: 500;
-  background: var(--rh-surface-2);
 }
 
-.preview-row:last-child {
-  border-bottom: 0;
-}
-
-.preview-row .p-old {
-  overflow: hidden;
-  color: var(--rh-ink-2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.preview-row .p-new {
-  overflow: hidden;
-  color: var(--rh-accent-strong);
-  font-weight: 550;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.preview-name-input :deep(.el-input__inner) {
-  color: var(--rh-accent-strong);
+.live-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 10px;
+  color: var(--rh-danger-ink);
   font-size: 12px;
-  font-weight: 550;
+  line-height: 1.5;
+  background: var(--rh-danger-soft);
+  border: 1px solid var(--rh-danger-border);
+  border-radius: 5px;
 }
 
-.preview-row .p-reason {
-  overflow: hidden;
-  color: var(--rh-muted);
+.live-error .el-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.live-hint {
+  color: var(--rh-faint);
   font-size: 11.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.5;
 }
 
-.preview-row .p-status {
+.live-table {
+  margin-top: 10px;
+}
+
+.live-row {
+  grid-template-columns: 38px minmax(140px, 1.02fr) minmax(160px, 1.25fr) 124px 42px;
+}
+
+.tool-page.mode-time-files .live-row,
+.tool-page.mode-time-folders .live-row {
+  grid-template-columns: 38px minmax(130px, 0.9fr) minmax(130px, 1.02fr) minmax(140px, 1.05fr) 112px 42px;
+}
+
+.tool-page.mode-extract-files .live-row,
+.tool-page.mode-extract-folders .live-row {
+  grid-template-columns: 38px minmax(170px, 1.4fr) minmax(100px, 0.75fr) 124px 42px;
+}
+
+.col-index {
+  color: var(--rh-faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
-.preview-empty {
-  padding: 32px 16px;
+.col-old {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.old-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.old-copy .name-text {
+  color: var(--rh-ink);
+  font-weight: 500;
+}
+
+.name-sub {
+  overflow: hidden;
   color: var(--rh-faint);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.col-new {
+  min-width: 0;
+}
+
+.col-new .new-text {
+  display: block;
+  overflow: hidden;
+  color: var(--rh-accent-strong);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.col-new .new-text.is-muted {
+  color: var(--rh-faint);
+  font-weight: 400;
+}
+
+.col-current {
+  overflow: hidden;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-name-input :deep(.el-input__wrapper) {
+  padding: 1px 8px;
+  background: var(--rh-surface);
+}
+
+.preview-name-input :deep(.el-input__inner) {
+  height: 26px;
+  color: var(--rh-accent-strong);
   font-size: 12px;
-  text-align: center;
+  font-weight: 550;
+}
+
+.col-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.status-reason {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--rh-muted);
+  font-size: 10.5px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-row.preview-row-error {
+  background: var(--rh-danger-soft);
+}
+
+.live-row.preview-row-conflict {
+  background: var(--rh-warning-soft);
+}
+
+.live-row.preview-row-skipped {
+  background: var(--rh-surface-2);
+}
+
+.live-row.preview-row-skipped .name-text,
+.live-row.preview-row-skipped .col-new .new-text {
+  color: var(--rh-faint);
+  font-weight: 400;
+}
+
+.live-row.preview-row-ready:hover,
+.live-row.preview-row-unchanged:hover,
+.live-row.preview-row-skipped:hover {
+  background: var(--rh-row-hover);
 }
 
 @media (max-width: 1100px) {
   .tool-panel {
     width: 360px;
+  }
+
+  .live-row {
+    grid-template-columns: 32px minmax(110px, 0.95fr) minmax(120px, 1.1fr) 104px 38px;
+  }
+
+  .tool-page.mode-time-files .live-row,
+  .tool-page.mode-time-folders .live-row {
+    grid-template-columns: 32px minmax(100px, 0.85fr) minmax(100px, 0.95fr) minmax(100px, 0.95fr) 96px 38px;
   }
 }
 
@@ -4028,11 +4297,23 @@ function clearPreset() {
     display: none;
   }
 
-  .preview-row {
-    grid-template-columns: minmax(110px, 1fr) minmax(110px, 1fr) 74px;
+  .tool-page.mode-mkdir .batch-row {
+    grid-template-columns: 32px minmax(140px, 1fr) 84px;
   }
 
-  .preview-row .p-reason {
+  .live-row,
+  .tool-page.mode-time-files .live-row,
+  .tool-page.mode-time-folders .live-row,
+  .tool-page.mode-extract-files .live-row,
+  .tool-page.mode-extract-folders .live-row {
+    grid-template-columns: 28px minmax(120px, 1fr) minmax(130px, 1.15fr) 92px 36px;
+  }
+
+  .live-row .col-current {
+    display: none;
+  }
+
+  .live-row .name-sub {
     display: none;
   }
 }

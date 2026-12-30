@@ -427,6 +427,16 @@ func (s *Store) UpdateUserPassword(ctx context.Context, userID, passwordHash str
 	return nil
 }
 
+// DeleteUserSessions revokes every active session belonging to an account.
+// Used after an administrator password reset so stolen tokens stop working.
+func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
+	if _, err := s.pool.Exec(ctx,
+		`DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+		return fmt.Errorf("delete user sessions: %w", err)
+	}
+	return nil
+}
+
 // FindUserByID looks up an account by its opaque id.
 func (s *Store) FindUserByID(ctx context.Context, userID string) (User, error) {
 	var user User

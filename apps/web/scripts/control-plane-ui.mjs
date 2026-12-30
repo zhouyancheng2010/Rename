@@ -12,6 +12,8 @@ await mkdir(outputDir, { recursive: true });
 
 const envText = await readFile(path.join(repoRoot, ".env"), "utf8");
 const passwordMatch = /^RH_BOOTSTRAP_ADMIN_PASSWORD=(.+)$/m.exec(envText);
+const nameMatch = /^RH_BOOTSTRAP_ADMIN_NAME=(.+)$/m.exec(envText);
+const adminName = process.env.RH_ADMIN_NAME || (nameMatch ? nameMatch[1].trim() : "admin");
 const adminPassword = process.env.RH_ADMIN_PASSWORD || (passwordMatch ? passwordMatch[1].trim() : "");
 if (!adminPassword) throw new Error("Admin password was not found");
 
@@ -42,7 +44,7 @@ async function apiLogin() {
   const response = await fetch(`${baseUrl}/api/v1/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "admin", pass: adminPassword }),
+    body: JSON.stringify({ name: adminName, pass: adminPassword }),
   });
   if (!response.ok) throw new Error(`secondary login failed: ${response.status}`);
   const payload = await response.json();
@@ -71,7 +73,7 @@ try {
 
   secondaryToken = await apiLogin();
 
-  await page.locator("#name").fill("admin");
+  await page.locator("#name").fill(adminName);
   await page.locator("#password").fill(adminPassword);
   await page.locator("#loginButton").click();
   await page.locator("#consoleView").waitFor({ timeout: 20000 });
@@ -125,7 +127,7 @@ try {
   await page.locator("#view-users:not([hidden])").waitFor({ timeout: 10000 });
   await page.locator("#usersBody tr").first().waitFor({ timeout: 20000 });
   const usersText = await page.locator("#usersBody").innerText();
-  if (!usersText.includes("admin")) throw new Error("users table missing admin");
+  if (!usersText.includes(adminName)) throw new Error("users table missing admin account");
   await page.screenshot({ path: path.join(outputDir, "console-users.png"), fullPage: false });
 
   await page.locator('.cp-nav-item[data-view="system"]').click();

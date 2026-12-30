@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -60,9 +61,49 @@ func openStoreWithRetry(ctx context.Context, logger *slog.Logger, databaseURL st
 	}
 }
 
+func runResetPassword(ctx context.Context, database *store.Store, name, password string) int {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		fmt.Fprintln(os.Stderr, "reset-password: account name is required")
+		return 2
+	}
+	if password == "" {
+		fmt.Fprintln(os.Stderr, "reset-password: provide -new-password or set RH_NEW_PASSWORD")
+		return 2
+	}
+	user, err := database.FindUserByName(ctx, name)
+	if err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			fmt.Fprintf(os.Stderr, "reset-password: account %q was not found\n", name)
+			return 1
+		}
+		fmt.Fprintln(os.Stderr, "reset-password: could not look up account:", err)
+		return 1
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "reset-password:", err)
+		return 2
+	}
+	if err := database.UpdateUserPassword(ctx, user.ID, hash); err != nil {
+		fmt.Fprintln(os.Stderr, "reset-password: could not update password:", err)
+		return 1
+	}
+	if err := database.ClearLoginFailures(ctx, user.Name); err != nil {
+		fmt.Fprintln(os.Stderr, "reset-password: could not clear login failures:", err)
+	}
+	if err := database.DeleteUserSessions(ctx, user.ID); err != nil {
+		fmt.Fprintln(os.Stderr, "reset-password: could not revoke sessions:", err)
+	}
+	fmt.Printf("password reset for %s\n", user.Name)
+	return 0
+}
+
 func run() int {
 	healthcheckURL := flag.String("healthcheck", "", "check a URL and exit")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	resetPasswordUser := flag.String("reset-password", "", "reset the password for this account and exit")
+	newPassword := flag.String("new-password", "", "new password for -reset-password (or RH_NEW_PASSWORD)")
 	flag.Parse()
 
 	if *showVersion {
@@ -98,6 +139,14 @@ func run() int {
 	if err != nil {
 		logger.Error("database migration failed", "error", err)
 		return 1
+	}
+
+	if *resetPasswordUser != "" {
+		password := *newPassword
+		if password == "" {
+			password = os.Getenv("RH_NEW_PASSWORD")
+		}
+		return runResetPassword(ctx, database, *resetPasswordUser, password)
 	}
 
 	bootstrapCtx, cancelBootstrap := context.WithTimeout(ctx, 20*time.Second)
@@ -155,13 +204,14 @@ func run() int {
 	}
 
 	api := httpapi.New(database, httpapi.Config{
-		WebRoot:              webRoot,
-		Version:              version,
-		BuildID:              buildID,
-		SessionTTL:           cfg.SessionTTL,
-		LoginMaxFailures:     cfg.LoginMaxFailures,
-		LoginLockDuration:    cfg.LoginLockDuration,
-		AgentRegistrationTTL: cfg.AgentRegistrationTTL,
+		WebRoot:               webRoot,
+		Version:               version,
+		BuildID:               buildID,
+		SessionTTL:            cfg.SessionTTL,
+		LoginMaxFailures:      cfg.LoginMaxFailures,
+		LoginLockDuration:     cfg.LoginLockDuration,
+		AgentRegistrationTTL:  cfg.AgentRegistrationTTL,
+		AllowSelfRegistration: cfg.AllowSelfRegistration,
 	})
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -177,7 +227,8 @@ func run() int {
 		logger.Info("control plane listening", "addr", cfg.HTTPAddr, "version", version,
 			"build_id", buildID, "login_max_failures", cfg.LoginMaxFailures,
 			"login_lock_minutes", int(cfg.LoginLockDuration.Minutes()),
-			"agent_registration_ttl_hours", int(cfg.AgentRegistrationTTL.Hours()))
+			"agent_registration_ttl_hours", int(cfg.AgentRegistrationTTL.Hours()),
+			"registration_enabled", cfg.AllowSelfRegistration)
 		errorChannel <- server.ListenAndServe()
 	}()
 

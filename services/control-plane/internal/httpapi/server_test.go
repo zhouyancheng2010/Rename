@@ -108,6 +108,15 @@ func (s *fakeStore) UpdateUserPassword(_ context.Context, userID, passwordHash s
 	return store.ErrUserNotFound
 }
 
+func (s *fakeStore) DeleteUserSessions(_ context.Context, userID string) error {
+	for tokenHash, session := range s.sessions {
+		if session.userID == userID {
+			delete(s.sessions, tokenHash)
+		}
+	}
+	return nil
+}
+
 func (s *fakeStore) FindSessionUser(_ context.Context, tokenHash string) (store.User, error) {
 	session, ok := s.sessions[tokenHash]
 	if !ok || !session.expiresAt.After(s.currentTime()) {
@@ -693,6 +702,11 @@ func TestAdminCanCreateUserAndResetPassword(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("new user could not log in: %d", response.Code)
 	}
+	opsLogin := decodeResponse(t, response)["data"].(map[string]any)
+	opsToken, _ := opsLogin["token"].(string)
+	if opsToken == "" {
+		t.Fatal("ops login did not return a session token")
+	}
 
 	response = performRequest(server, http.MethodGet, "/api/v1/users", "", token)
 	users := decodeResponse(t, response)["data"].(map[string]any)["users"].([]any)
@@ -721,6 +735,72 @@ func TestAdminCanCreateUserAndResetPassword(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("new password should work, got %d", response.Code)
 	}
+	// An administrator password reset must invalidate the target's old sessions.
+	response = performRequest(server, http.MethodGet, "/api/v1/auth/me", "", opsToken)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("old session should be revoked after password reset, got %d", response.Code)
+	}
+}
+
+func TestSelfRegistration(t *testing.T) {
+	server, backend := newTestServerWith(t, func(cfg *Config, _ *fakeStore) {
+		cfg.AllowSelfRegistration = true
+	})
+	health := performRequest(server, http.MethodGet, "/api/v1/health", "", "")
+	expectStatus(t, "health", health, http.StatusOK)
+	if enabled, _ := decodeData(t, health)["registration_enabled"].(bool); !enabled {
+		t.Fatalf("health should report registration_enabled=true, got %v", decodeData(t, health)["registration_enabled"])
+	}
+
+	response := performRequest(server, http.MethodPost, "/api/v1/auth/register",
+		`{"name":"newuser","display_name":"新用户","role":"admin","password":"293930"}`, "")
+	expectStatus(t, "self register", response, http.StatusOK)
+	created := decodeData(t, response)
+	if created["name"] != "newuser" || created["role"] != RoleOperator {
+		t.Fatalf("self-registered account must be operator, got %v", created)
+	}
+	stored, ok := backend.users["newuser"]
+	if !ok || stored.Role != RoleOperator {
+		t.Fatalf("self-registered account not persisted as operator: %+v", stored)
+	}
+
+	// New accounts can log in, including with a 6-character password.
+	login := performRequest(server, http.MethodPost, "/api/v1/auth/login",
+		`{"name":"newuser","pass":"293930"}`, "")
+	expectStatus(t, "self-registered login", login, http.StatusOK)
+
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/register",
+		`{"name":"newuser","password":"another-password"}`, "")
+	if response.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate self-registration, got %d", response.Code)
+	}
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/register",
+		`{"name":"weakuser","password":"123"}`, "")
+	expectStatus(t, "weak self-registration password", response, http.StatusUnprocessableEntity)
+	expectErrorCode(t, "weak self-registration password", response, "weak_password")
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/register",
+		`{"name":"bad name!","password":"another-password"}`, "")
+	expectStatus(t, "invalid self-registration name", response, http.StatusUnprocessableEntity)
+
+	foundRegistered := false
+	for _, event := range backend.events {
+		if event.Event == "user_registered" && event.Target == "newuser" {
+			foundRegistered = true
+			break
+		}
+	}
+	if !foundRegistered {
+		t.Fatal("self-registration did not write a user_registered audit event")
+	}
+
+	// With the opt-in switch off, registration is rejected.
+	disabledServer, _ := newTestServer(t)
+	response = performRequest(disabledServer, http.MethodPost, "/api/v1/auth/register",
+		`{"name":"blocked","password":"another-password"}`, "")
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when registration is disabled, got %d", response.Code)
+	}
+	expectErrorCode(t, "registration disabled", response, "registration_disabled")
 }
 
 func TestRoleBasedAccessControl(t *testing.T) {

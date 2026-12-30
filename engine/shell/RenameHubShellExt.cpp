@@ -1,8 +1,16 @@
 // RenameHub classic Explorer context menu (IExplorerCommand).
 //
-// Registered per-user under HKCU\Software\Classes\*\shell\RenameHub and
-// Directory\shell\RenameHub. Invoking the verb collects every selected item,
-// writes a selection file and starts RenameHub.exe with --selection-file.
+// Registered under Software\Classes\*\shell\RenameHub, Directory\shell and
+// Drive\shell. Invoking the verb collects every selected item, writes a
+// selection file and starts RenameHub.exe with --selection-file.
+//
+// IMPORTANT: COM lifetime rules. Explorer may load, call and unload this DLL
+// many times in one process. Every object keeps its own reference count, and
+// the module lock count is only touched when an object is created/destroyed
+// (or LockServer is called). Sharing one global counter between the object's
+// own refcount and the module count used to drive the counter negative after
+// the first unload, producing a dangling factory pointer on the next load and
+// crashing Explorer (shcore.dll / StackHash). Keep the two counters separate.
 
 #include <windows.h>
 #include <shellapi.h>
@@ -25,7 +33,10 @@ const wchar_t* kVerb = L"RenameHub";
 const wchar_t* kVerbTitle = L"使用 RenameHub 重命名";
 const wchar_t* kVerbTooltip = L"在 RenameHub 中预览并重命名所选项目";
 
-LONG g_objectCount = 0;
+LONG g_moduleRefCount = 0;
+
+const GUID kCanonicalName = {0x5c3a9f2e, 0x7b1d, 0x4e6a,
+                             {0x9f, 0x0c, 0x2d, 0x8b, 0x6a, 0x4e, 0x1c, 0x73}};
 
 std::wstring ModulePath(HMODULE module) {
   wchar_t buffer[MAX_PATH * 4];
@@ -220,8 +231,8 @@ HRESULT AllocString(const std::wstring& value, LPWSTR* output) {
 
 class ShellExt final : public IExplorerCommand {
  public:
-  ShellExt() { ++g_objectCount; }
-  ~ShellExt() { --g_objectCount; }
+  ShellExt() : m_refCount(1) { InterlockedIncrement(&g_moduleRefCount); }
+  ~ShellExt() { InterlockedDecrement(&g_moduleRefCount); }
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
@@ -236,9 +247,11 @@ class ShellExt final : public IExplorerCommand {
     *object = nullptr;
     return E_NOINTERFACE;
   }
-  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&g_objectCount); }
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&m_refCount));
+  }
   ULONG STDMETHODCALLTYPE Release() override {
-    const LONG remaining = InterlockedDecrement(&g_objectCount);
+    const LONG remaining = InterlockedDecrement(&m_refCount);
     if (remaining == 0) {
       delete this;
     }
@@ -247,25 +260,38 @@ class ShellExt final : public IExplorerCommand {
 
   // IExplorerCommand
   HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*, LPWSTR* name) override {
-    return AllocString(kVerbTitle, name);
+    try {
+      return AllocString(kVerbTitle, name);
+    } catch (...) {
+      return E_FAIL;
+    }
   }
   HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*, LPWSTR* icon) override {
     if (icon == nullptr) {
       return E_POINTER;
     }
-    const std::wstring appPath = ResolveAppPath();
-    if (appPath.empty()) {
+    try {
+      const std::wstring appPath = ResolveAppPath();
+      if (appPath.empty()) {
+        *icon = nullptr;
+        return S_OK;
+      }
+      return AllocString(appPath, icon);
+    } catch (...) {
       *icon = nullptr;
-      return S_OK;
+      return E_FAIL;
     }
-    return AllocString(appPath, icon);
   }
   HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*, LPWSTR* tooltip) override {
-    return AllocString(kVerbTooltip, tooltip);
+    try {
+      return AllocString(kVerbTooltip, tooltip);
+    } catch (...) {
+      return E_FAIL;
+    }
   }
   HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* name) override {
     if (name != nullptr) {
-      *name = GUID_NULL;
+      *name = kCanonicalName;
     }
     return S_OK;
   }
@@ -288,10 +314,19 @@ class ShellExt final : public IExplorerCommand {
     if (commands != nullptr) {
       *commands = nullptr;
     }
-    return E_NOTIMPL;
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items, IBindCtx*) override {
+    try {
+      return InvokeImpl(items);
+    } catch (...) {
+      return E_FAIL;
+    }
+  }
+
+ private:
+  HRESULT InvokeImpl(IShellItemArray* items) {
     DebugLog("Invoke entered");
     std::vector<std::wstring> paths;
     if (items != nullptr) {
@@ -351,16 +386,18 @@ class ShellExt final : public IExplorerCommand {
       }
     }
     // Fallback: open the local workbench in the default browser.
-    ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:18420/#/workbench",
+    ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:18420/#/files",
                   nullptr, nullptr, SW_SHOWNORMAL);
     return S_OK;
   }
+
+  LONG m_refCount;
 };
 
 class ClassFactory final : public IClassFactory {
  public:
-  ClassFactory() { ++g_objectCount; }
-  ~ClassFactory() { --g_objectCount; }
+  ClassFactory() : m_refCount(1) { InterlockedIncrement(&g_moduleRefCount); }
+  ~ClassFactory() { InterlockedDecrement(&g_moduleRefCount); }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
     if (object == nullptr) {
@@ -374,9 +411,11 @@ class ClassFactory final : public IClassFactory {
     *object = nullptr;
     return E_NOINTERFACE;
   }
-  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&g_objectCount); }
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&m_refCount));
+  }
   ULONG STDMETHODCALLTYPE Release() override {
-    const LONG remaining = InterlockedDecrement(&g_objectCount);
+    const LONG remaining = InterlockedDecrement(&m_refCount);
     if (remaining == 0) {
       delete this;
     }
@@ -384,6 +423,9 @@ class ClassFactory final : public IClassFactory {
   }
   HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID riid,
                                            void** object) override {
+    if (object == nullptr) {
+      return E_POINTER;
+    }
     if (outer != nullptr) {
       return CLASS_E_NOAGGREGATION;
     }
@@ -397,12 +439,15 @@ class ClassFactory final : public IClassFactory {
   }
   HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
     if (lock) {
-      InterlockedIncrement(&g_objectCount);
+      InterlockedIncrement(&g_moduleRefCount);
     } else {
-      InterlockedDecrement(&g_objectCount);
+      InterlockedDecrement(&g_moduleRefCount);
     }
     return S_OK;
   }
+
+ private:
+  LONG m_refCount;
 };
 
 bool WriteKeyString(HKEY root, const wchar_t* subkey, const wchar_t* name,
@@ -432,24 +477,31 @@ bool RegisterVerb(const std::wstring& base) {
 
 extern "C" HRESULT __stdcall DllGetClassObject(REFCLSID clsid, REFIID riid,
                                                void** object) {
-  if (object == nullptr) {
-    return E_POINTER;
+  try {
+    if (object == nullptr) {
+      return E_POINTER;
+    }
+    if (!IsEqualCLSID(clsid, kShellExtClsid)) {
+      *object = nullptr;
+      return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    ClassFactory* factory = new (std::nothrow) ClassFactory();
+    if (factory == nullptr) {
+      return E_OUTOFMEMORY;
+    }
+    const HRESULT result = factory->QueryInterface(riid, object);
+    factory->Release();
+    return result;
+  } catch (...) {
+    if (object != nullptr) {
+      *object = nullptr;
+    }
+    return E_FAIL;
   }
-  if (!IsEqualCLSID(clsid, kShellExtClsid)) {
-    *object = nullptr;
-    return CLASS_E_CLASSNOTAVAILABLE;
-  }
-  ClassFactory* factory = new (std::nothrow) ClassFactory();
-  if (factory == nullptr) {
-    return E_OUTOFMEMORY;
-  }
-  const HRESULT result = factory->QueryInterface(riid, object);
-  factory->Release();
-  return result;
 }
 
 extern "C" HRESULT __stdcall DllCanUnloadNow() {
-  return g_objectCount == 0 ? S_OK : S_FALSE;
+  return g_moduleRefCount == 0 ? S_OK : S_FALSE;
 }
 
 extern "C" HRESULT __stdcall DllRegisterServer() {

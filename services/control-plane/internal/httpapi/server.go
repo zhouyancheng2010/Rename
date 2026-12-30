@@ -26,6 +26,7 @@ type Store interface {
 	FindUserByID(ctx context.Context, userID string) (store.User, error)
 	CreateUser(ctx context.Context, name, displayName, role, passwordHash string) (store.User, error)
 	UpdateUserPassword(ctx context.Context, userID, passwordHash string) error
+	DeleteUserSessions(ctx context.Context, userID string) error
 	CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time, ip, userAgent string) error
 	FindSessionUser(ctx context.Context, tokenHash string) (store.User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
@@ -49,13 +50,14 @@ type Store interface {
 
 // Config is the HTTP server configuration.
 type Config struct {
-	WebRoot              string
-	Version              string
-	BuildID              string
-	SessionTTL           time.Duration
-	LoginMaxFailures     int
-	LoginLockDuration    time.Duration
-	AgentRegistrationTTL time.Duration
+	WebRoot               string
+	Version               string
+	BuildID               string
+	SessionTTL            time.Duration
+	LoginMaxFailures      int
+	LoginLockDuration     time.Duration
+	AgentRegistrationTTL  time.Duration
+	AllowSelfRegistration bool
 	// Now overrides the clock in tests. Production code leaves it nil.
 	Now func() time.Time
 }
@@ -98,6 +100,7 @@ func New(backend Store, cfg Config) *Server {
 	mux.HandleFunc("POST /api/v1/auth/login", server.handleLogin)
 	mux.HandleFunc("GET /api/v1/auth/me", server.handleMe)
 	mux.HandleFunc("POST /api/v1/auth/logout", server.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/register", server.handleRegister)
 	mux.HandleFunc("GET /api/v1/users", server.handleUsers)
 	mux.HandleFunc("POST /api/v1/users", server.handleCreateUser)
 	mux.HandleFunc("POST /api/v1/users/{id}/password", server.handleResetPassword)
@@ -194,13 +197,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{
-		"status":            "ok",
-		"component":         "control-plane",
-		"version":           s.cfg.Version,
-		"build_id":          s.cfg.BuildID,
-		"db":                "ok",
-		"uptime_s":          int64(time.Since(s.startedAt).Seconds()),
-		"session_ttl_hours": int64(s.cfg.SessionTTL.Hours()),
+		"status":               "ok",
+		"component":            "control-plane",
+		"version":              s.cfg.Version,
+		"build_id":             s.cfg.BuildID,
+		"db":                   "ok",
+		"uptime_s":             int64(time.Since(s.startedAt).Seconds()),
+		"session_ttl_hours":    int64(s.cfg.SessionTTL.Hours()),
+		"registration_enabled": s.cfg.AllowSelfRegistration,
 	})
 }
 
@@ -350,6 +354,77 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Use
 		slog.Warn("could not refresh session activity", "error", err)
 	}
 	return user, tokenHash, true
+}
+
+type registerRequest struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Password    string `json:"password"`
+}
+
+// handleRegister implements opt-in self-registration. The endpoint is only
+// enabled with RH_ALLOW_SELF_REGISTRATION=1; new accounts always receive the
+// operator role, so self-registration cannot create administrators.
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.AllowSelfRegistration {
+		writeError(w, http.StatusForbidden, "registration_disabled",
+			"self-registration is disabled; ask an administrator to create the account")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var request registerRequest
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json",
+			"request body must be valid JSON")
+		return
+	}
+	request.Name = strings.TrimSpace(request.Name)
+	request.DisplayName = strings.TrimSpace(request.DisplayName)
+	if !validUserName(request.Name) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_name",
+			"account name must be 2-32 characters of letters, digits, dot, underscore or hyphen")
+		return
+	}
+	if request.DisplayName == "" {
+		request.DisplayName = request.Name
+	}
+	if len([]rune(request.DisplayName)) > 40 {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_display_name",
+			"display name must be at most 40 characters")
+		return
+	}
+	hash, err := auth.HashPassword(request.Password)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "weak_password",
+			"password must be 6-72 characters")
+		return
+	}
+	if _, err := s.store.FindUserByName(r.Context(), request.Name); err == nil {
+		writeError(w, http.StatusConflict, "user_exists",
+			"an account with this name already exists")
+		return
+	} else if !errors.Is(err, store.ErrUserNotFound) {
+		slog.Error("registration lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not create account")
+		return
+	}
+	user, err := s.store.CreateUser(r.Context(), request.Name, request.DisplayName,
+		RoleOperator, hash)
+	if err != nil {
+		slog.Error("self-registration failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not create account")
+		return
+	}
+	s.recordAudit(r.Context(), user.Name, "user_registered", user.Name, clientIP(r))
+	writeOK(w, map[string]any{
+		"id":           user.ID,
+		"name":         user.Name,
+		"display_name": user.DisplayName,
+		"role":         user.Role,
+		"created_at":   user.CreatedAt.Format(time.RFC3339),
+	})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -512,7 +587,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	hash, err := auth.HashPassword(request.Password)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "weak_password",
-			"password must be 8-72 characters")
+			"password must be 6-72 characters")
 		return
 	}
 	user, err := s.store.CreateUser(r.Context(), request.Name, request.DisplayName, request.Role, hash)
@@ -565,7 +640,7 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	hash, err := auth.HashPassword(request.Password)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "weak_password",
-			"password must be 8-72 characters")
+			"password must be 6-72 characters")
 		return
 	}
 	if err := s.store.UpdateUserPassword(r.Context(), target.ID, hash); err != nil {
@@ -576,6 +651,9 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.ClearLoginFailures(r.Context(), target.Name); err != nil {
 		slog.Warn("could not clear login failures after password reset", "error", err)
+	}
+	if err := s.store.DeleteUserSessions(r.Context(), target.ID); err != nil {
+		slog.Warn("could not revoke sessions after password reset", "error", err)
 	}
 	s.recordAudit(r.Context(), actor.Name, "password_reset", target.Name, clientIP(r))
 	writeOK(w, map[string]any{"reset": true, "user": target.Name})

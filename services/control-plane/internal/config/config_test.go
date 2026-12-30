@@ -12,6 +12,7 @@ func TestLoadDefaults(t *testing.T) {
 		"RH_LOGIN_MAX_FAILURES",
 		"RH_LOGIN_LOCK_MINUTES",
 		"RH_AGENT_REGISTRATION_TTL_HOURS",
+		"RH_ALLOW_SELF_REGISTRATION",
 	} {
 		t.Setenv(name, "")
 	}
@@ -31,6 +32,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AgentRegistrationTTL != 24*time.Hour {
 		t.Fatalf("unexpected agent registration TTL: %v", cfg.AgentRegistrationTTL)
 	}
+	if cfg.AllowSelfRegistration {
+		t.Fatal("self-registration should be disabled by default")
+	}
 }
 
 func TestLoadCustomSecuritySettings(t *testing.T) {
@@ -38,6 +42,7 @@ func TestLoadCustomSecuritySettings(t *testing.T) {
 	t.Setenv("RH_LOGIN_MAX_FAILURES", "7")
 	t.Setenv("RH_LOGIN_LOCK_MINUTES", "30")
 	t.Setenv("RH_AGENT_REGISTRATION_TTL_HOURS", "48")
+	t.Setenv("RH_ALLOW_SELF_REGISTRATION", "true")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
@@ -50,6 +55,9 @@ func TestLoadCustomSecuritySettings(t *testing.T) {
 	}
 	if cfg.AgentRegistrationTTL != 48*time.Hour {
 		t.Fatalf("unexpected agent registration TTL: %v", cfg.AgentRegistrationTTL)
+	}
+	if !cfg.AllowSelfRegistration {
+		t.Fatal("RH_ALLOW_SELF_REGISTRATION=true should enable self-registration")
 	}
 }
 

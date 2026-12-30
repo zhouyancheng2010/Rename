@@ -33,21 +33,40 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-pack
 
 ### NSIS（setup.exe）
 
-- 每机器安装（`RequestExecutionLevel admin`，`%ProgramFiles%\RenameHub`），安装/卸载均会触发 UAC。
-- 安装流程：停止并删除旧的 `RenameHubAgent` 服务 → 清理旧右键注册 → 结束安装目录下的 `RenameHub.exe` / `rh-hub.exe` 进程 → 复制文件 → 写入 `AppPath` → 写入 HKLM 经典右键注册 → 执行 `rh-service.exe install --hub "<安装目录>\resources\hub\rh-hub.exe" --web-root "<安装目录>\resources\hub\web"` → 创建快捷方式与卸载项。
+- 每机器安装（`RequestExecutionLevel admin`，默认 `D:\Program Files\RenameHub`；若 D: 不存在回退 `%ProgramFiles%\RenameHub`），安装/卸载均会触发 UAC。
+- 安装流程：停止并删除旧的 `RenameHubAgent` 服务 → 清理旧右键注册（HKLM/HKCU）→ 结束安装目录下的 `RenameHub.exe` / `rh-hub.exe` 进程 → 复制文件 → 写入 `AppPath` → 执行 `rh-service.exe install --hub "<安装目录>\resources\hub\rh-hub.exe" --web-root "<安装目录>\resources\hub\web"` → 创建快捷方式与卸载项。
 - 服务注册失败时（退出码非 0）回滚已复制的文件、注册表与右键项，并以非 0 退出码结束；静默安装不会静默成功。
-- 右键注册写入 HKLM（`Software\Classes\CLSID\{6F1D2A3B-4C5E-4A7B-9D8C-1E2F3A4B5C6D}`、`*\shell\RenameHub`、`Directory\shell\RenameHub`、`Drive\shell\RenameHub`），并在安装/卸载时清理 HKCU 下的旧注册（此前手动 `regsvr32` 留下的条目）。
+- **经典右键当前默认不注册**（见下方“资源管理器右键（实验性）”）：安装/卸载会清理 HKLM/HKCU 下的旧右键注册，避免旧版本残留导致 Explorer 加载问题。
 - 卸载流程：`rh-service.exe uninstall`（失败时回退 `sc stop/delete`）→ 结束安装目录下的进程 → 删除 HKLM/HKCU 右键项 → 删除快捷方式、卸载项、`AppPath`、`Software\RenameHubAgent` → 删除安装目录。
 - 卸载默认保留用户数据：`%APPDATA%\RenameHub`、`%LOCALAPPDATA%\RenameHub\data`、`C:\ProgramData\RenameHub\service`（服务日志）。
 
 ### MSI（RenameHub-<版本>.msi）
 
-- `Scope="perMachine"`，安装到 `%ProgramFiles%\RenameHub`；静默安装/卸载（`msiexec /qn`）需在管理员终端执行。
+- `Scope="perMachine"`，默认安装到 `D:\Program Files\RenameHub`（可用 `INSTALLFOLDER="<路径>"` 覆盖）；静默安装/卸载（`msiexec /qn`）需在管理员终端执行。
 - 文件通过 `<Files Include="$(var.StageDir)\**" />` 收集；`rh-service.exe` 从 `build\msi-service\` 单独作为 `ServiceComponent` 的 KeyPath 安装，供 `ServiceInstall` 使用（构建脚本在生成 MSI 前把 `rh-service.exe` 移出 MSI stage，避免重复文件）。
 - 服务：`ServiceInstall`（`RenameHubAgent`、LocalSystem、自动启动、`run` 参数）+ `ServiceControl`（安装时启动、安装/卸载时停止并删除）；`Registry` 表写入 `HKLM\Software\RenameHubAgent` 的 `HubExe` / `WebRoot`；`ConfigureService` 自定义动作在 `InstallServices` 之后调用 `sc.exe config ... start= delayed-auto` 与 `sc.exe failure ...`，与 `rh-service.exe install` 的延迟自启和失败重启保持一致。
-- 右键：`ContextMenuRegistration` 组件写入与 DLL `DllRegisterServer` 相同布局的 HKLM 注册项；`AppRegistration` 写入 `HKLM/HKCU\Software\RenameHub` 的 `InstallDir` / `AppPath`，并在安装时清理 HKCU 旧注册。
+- 右键：当前默认不注册；`AppRegistration` 写入 `HKLM/HKCU\Software\RenameHub` 的 `InstallDir` / `AppPath`，并在安装/卸载时清理 HKLM/HKCU 旧右键注册。
 - 升级/覆盖/修复：`ServiceControl` 在 `InstallFiles` 之前停止并删除旧服务；`StopProcesses` 自定义动作在 `RemoveFiles` 之前（安装、修复、升级、卸载均适用）调用 `scripts\renamehub-service.ps1 -Action StopProcesses` 结束安装目录下的 `RenameHub.exe` / `rh-hub.exe`；`RemoveRegistryKey` 在卸载时清理服务配置、`AppPath`、右键项与快捷方式键。
 - 卸载保留用户数据，与 NSIS 一致。
+
+### 资源管理器右键（实验性，默认关闭）
+
+0.1.0 首版右键组件曾导致 Windows 11 25H2 的 Explorer 崩溃。根因已定位为 COM 引用计数缺陷：`ShellExt`/`ClassFactory` 共用一个全局计数，`Release` 归零删除对象时析构函数又自减一次，计数变为负数；下一次加载时 `DllGetClassObject` 返回已释放的工厂指针，Explorer 访问后崩溃（`shcore.dll` / StackHash）。修复后每个对象使用独立引用计数，模块计数单独维护；`rh_shell_ext_test.exe --lifecycle` 旧 DLL 在首轮即失败（`DllCanUnloadNow=0x1`），新 DLL 通过 4 轮加载/卸载、每轮 32 次对象生命周期测试。
+
+为稳妥起见，当前安装包**默认不注册**右键菜单，`RenameHubShellExt.dll` 仍随包安装。确认需要时运行：
+
+```powershell
+# 机器级（管理员）
+powershell -NoProfile -ExecutionPolicy Bypass -File "<安装目录>\scripts\renamehub-service.ps1" -Action RegisterContextMenu -Scope Machine
+
+# 仅当前用户（无需管理员）
+powershell -NoProfile -ExecutionPolicy Bypass -File "<安装目录>\scripts\renamehub-service.ps1" -Action RegisterContextMenu -Scope User
+
+# 关闭并清理
+powershell -NoProfile -ExecutionPolicy Bypass -File "<安装目录>\scripts\renamehub-service.ps1" -Action UnregisterContextMenu -Scope Machine
+```
+
+启用后若 Explorer 再次异常，请立即运行 `UnregisterContextMenu` 并通过任务管理器重启 Explorer；卸载安装包也会清理 HKLM/HKCU 两处注册。
 
 ### 便携版
 

@@ -35,6 +35,107 @@ std::wstring ToWide(const std::string& value) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc >= 3 && std::wstring(argv[1]) == L"--lifecycle") {
+    using GetClassObjectFn = HRESULT(__stdcall*)(REFCLSID, REFIID, void**);
+    using CanUnloadNowFn = HRESULT(__stdcall*)();
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(init)) {
+      std::wcerr << L"CoInitializeEx failed: 0x" << std::hex << init << L"\n";
+      return 3;
+    }
+    constexpr int kRounds = 4;
+    constexpr int kIterations = 32;
+    for (int round = 0; round < kRounds; ++round) {
+      HMODULE module = LoadLibraryW(argv[2]);
+      if (module == nullptr) {
+        std::wcerr << L"LoadLibrary failed: " << GetLastError() << L"\n";
+        CoUninitialize();
+        return 1;
+      }
+      auto getClassObject = reinterpret_cast<GetClassObjectFn>(
+          GetProcAddress(module, "DllGetClassObject"));
+      auto canUnloadNow = reinterpret_cast<CanUnloadNowFn>(
+          GetProcAddress(module, "DllCanUnloadNow"));
+      if (getClassObject == nullptr || canUnloadNow == nullptr) {
+        std::wcerr << L"missing DllGetClassObject/DllCanUnloadNow exports\n";
+        FreeLibrary(module);
+        CoUninitialize();
+        return 2;
+      }
+      for (int iteration = 0; iteration < kIterations; ++iteration) {
+        IClassFactory* factory = nullptr;
+        HRESULT hr = getClassObject(kShellExtClsid, IID_IClassFactory,
+                                    reinterpret_cast<void**>(&factory));
+        if (FAILED(hr) || factory == nullptr) {
+          std::wcerr << L"DllGetClassObject failed at round " << round
+                     << L" iteration " << iteration << L": 0x" << std::hex
+                     << hr << L"\n";
+          FreeLibrary(module);
+          CoUninitialize();
+          return 4;
+        }
+        IExplorerCommand* command = nullptr;
+        hr = factory->CreateInstance(nullptr, IID_IExplorerCommand,
+                                      reinterpret_cast<void**>(&command));
+        if (FAILED(hr) || command == nullptr) {
+          std::wcerr << L"CreateInstance failed at round " << round
+                     << L" iteration " << iteration << L": 0x" << std::hex
+                     << hr << L"\n";
+          factory->Release();
+          FreeLibrary(module);
+          CoUninitialize();
+          return 5;
+        }
+        LPWSTR title = nullptr;
+        if (SUCCEEDED(command->GetTitle(nullptr, &title)) && title != nullptr) {
+          CoTaskMemFree(title);
+        }
+        LPWSTR tooltip = nullptr;
+        if (SUCCEEDED(command->GetToolTip(nullptr, &tooltip)) &&
+            tooltip != nullptr) {
+          CoTaskMemFree(tooltip);
+        }
+        LPWSTR icon = nullptr;
+        if (SUCCEEDED(command->GetIcon(nullptr, &icon)) && icon != nullptr) {
+          CoTaskMemFree(icon);
+        }
+        EXPCMDSTATE state = ECS_ENABLED;
+        command->GetState(nullptr, FALSE, &state);
+        EXPCMDFLAGS flags = ECF_DEFAULT;
+        command->GetFlags(&flags);
+        GUID canonical{};
+        command->GetCanonicalName(&canonical);
+        IEnumExplorerCommand* subCommands = nullptr;
+        if (SUCCEEDED(command->EnumSubCommands(&subCommands)) &&
+            subCommands != nullptr) {
+          subCommands->Release();
+        }
+        command->Release();
+        factory->Release();
+        const HRESULT unload = canUnloadNow();
+        if (unload != S_OK) {
+          std::wcerr << L"DllCanUnloadNow not S_OK at round " << round
+                     << L" iteration " << iteration << L": 0x" << std::hex
+                     << unload << L"\n";
+          FreeLibrary(module);
+          CoUninitialize();
+          return 6;
+        }
+      }
+      if (FreeLibrary(module) == FALSE) {
+        std::wcerr << L"FreeLibrary failed at round " << round << L": "
+                   << GetLastError() << L"\n";
+        CoUninitialize();
+        return 7;
+      }
+      std::wcout << L"round " << round << L" unloaded cleanly\n";
+    }
+    CoUninitialize();
+    std::wcout << L"SHELL_EXT_LIFECYCLE_OK rounds=" << kRounds
+               << L" iterations=" << kIterations << L"\n";
+    return 0;
+  }
+
   if (argc >= 3 && (std::wstring(argv[1]) == L"--register" ||
                     std::wstring(argv[1]) == L"--unregister")) {
     const bool registering = std::wstring(argv[1]) == L"--register";

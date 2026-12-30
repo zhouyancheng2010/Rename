@@ -24,6 +24,7 @@
     logout: { text: "退出登录", className: "badge" },
     session_revoked: { text: "终止会话", className: "badge-warning" },
     user_created: { text: "创建账号", className: "badge-brand" },
+    user_registered: { text: "自助注册", className: "badge-brand" },
     password_reset: { text: "重置口令", className: "badge-warning" },
     access_denied: { text: "拒绝访问", className: "badge-warning" },
     agent_created: { text: "注册 Agent", className: "badge-brand" },
@@ -114,7 +115,7 @@
       "sysVersion", "sysBuild", "sysUptime", "sysDb", "sysTtl", "navSessionCount",
       "pageError", "pageErrorText", "pageErrorRetry", "modal", "modalTitle",
       "modalBody", "modalError", "modalErrorText", "modalClose", "modalCancel",
-      "modalConfirm",
+      "modalConfirm", "openRegister", "openRecover", "loginLinksSep",
     ].forEach((id) => {
       el[id] = $(id);
     });
@@ -284,10 +285,18 @@
       const ttl = formatTtl(health.session_ttl_hours);
       el.sysTtl.textContent = ttl;
       el.infoTtl.textContent = ttl;
+      if (el.openRegister) {
+        el.openRegister.hidden = !health.registration_enabled;
+      }
+      if (el.loginLinksSep) {
+        el.loginLinksSep.hidden = !health.registration_enabled;
+      }
     } else {
       el.kpiHealth.textContent = "离线";
       el.kpiHealthDot.className = "status-dot is-offline";
       el.kpiUptime.textContent = "无法连接控制台";
+      if (el.openRegister) el.openRegister.hidden = true;
+      if (el.loginLinksSep) el.loginLinksSep.hidden = true;
     }
   }
 
@@ -781,7 +790,7 @@
         </div>
         <div class="mfield">
           <label for="newUserPassword">初始口令</label>
-          <input id="newUserPassword" class="text-input" type="password" autocomplete="new-password" placeholder="至少 8 位" />
+          <input id="newUserPassword" class="text-input" type="password" autocomplete="new-password" placeholder="至少 6 位" />
         </div>`,
       onSubmit: async () => {
         const name = $("newUserName").value.trim();
@@ -809,7 +818,7 @@
         <p class="modal-note">重置后，该账号需要使用新口令重新登录。</p>
         <div class="mfield">
           <label for="resetPassword">新口令</label>
-          <input id="resetPassword" class="text-input" type="password" autocomplete="new-password" placeholder="至少 8 位" />
+          <input id="resetPassword" class="text-input" type="password" autocomplete="new-password" placeholder="至少 6 位" />
         </div>
         <div class="mfield">
           <label for="resetPasswordConfirm">确认新口令</label>
@@ -827,6 +836,76 @@
         showToast(`已重置 ${userName} 的口令`);
         await loadAudit();
       },
+    });
+  }
+
+  function openRegisterModal() {
+    openModal({
+      title: "注册账号",
+      confirmText: "注册并登录",
+      body: `
+        <p class="modal-note">新账号默认角色为“运维”：可查看概览与会话，不能管理用户、Agent 或审计。管理员仍可在控制台创建任意角色账号。</p>
+        <div class="mfield">
+          <label for="regName">账号</label>
+          <input id="regName" class="text-input" autocomplete="username" placeholder="2-32 位字母、数字、点、下划线或连字符" />
+        </div>
+        <div class="mfield">
+          <label for="regDisplay">显示名称（可选）</label>
+          <input id="regDisplay" class="text-input" autocomplete="off" placeholder="例如：张三" />
+        </div>
+        <div class="mfield">
+          <label for="regPassword">口令</label>
+          <input id="regPassword" class="text-input" type="password" autocomplete="new-password" placeholder="至少 6 位" />
+        </div>
+        <div class="mfield">
+          <label for="regPasswordConfirm">确认口令</label>
+          <input id="regPasswordConfirm" class="text-input" type="password" autocomplete="new-password" placeholder="再次输入口令" />
+        </div>`,
+      onSubmit: async () => {
+        const name = $("regName").value.trim();
+        const display = $("regDisplay").value.trim();
+        const password = $("regPassword").value;
+        const confirm = $("regPasswordConfirm").value;
+        if (!name) throw new Error("请输入账号。");
+        if (password.length < 6) throw new Error("口令至少 6 位。");
+        if (password !== confirm) throw new Error("两次输入的口令不一致。");
+        await api("/auth/register", {
+          method: "POST",
+          body: { name, display_name: display, password },
+        });
+        const data = await api("/auth/login", {
+          method: "POST",
+          body: { name, pass: password },
+        });
+        writeSession(data.token, data.expires_at);
+        try {
+          if (el.remember.checked) {
+            localStorage.setItem(rememberKey, name);
+          }
+        } catch (error) {
+          // Storage may be unavailable in hardened browsers.
+        }
+        el.password.value = "";
+        showConsole(data.user, data.expires_at);
+        switchView(viewFromHash(), { updateHash: true, replaceHash: true });
+        showToast(`已注册并登录 ${name}`);
+      },
+    });
+  }
+
+  function openRecoverModal() {
+    openModal({
+      title: "忘记密码",
+      confirmText: "我知道了",
+      body: `
+        <p class="modal-note">账号与口令保存在控制台后端数据库；口令只保存不可逆的 bcrypt 哈希，因此<strong>无法找回原口令，只能重置</strong>。</p>
+        <ul class="modal-list">
+          <li>如系统里还有其他管理员：请管理员登录后进入“用户”页，对你的账号点击“重置口令”。</li>
+          <li>如你是唯一管理员：请在运行控制台的服务器上执行下面的命令重置；重置后旧会话立即失效。</li>
+        </ul>
+        <pre class="modal-code">rh-server -reset-password &lt;账号&gt; -new-password &lt;新口令&gt;</pre>
+        <p class="modal-note">本机控制台可运行 build\\bin\\control-plane\\rh-server.exe；NAS 部署可在容器内执行。新口令至少 6 位。</p>`,
+      onSubmit: () => {},
     });
   }
 
@@ -1172,6 +1251,8 @@
       }
     });
     el.createUser.addEventListener("click", openCreateUserModal);
+    el.openRegister.addEventListener("click", openRegisterModal);
+    el.openRecover.addEventListener("click", openRecoverModal);
 
     el.modalClose.addEventListener("click", closeModal);
     el.modalCancel.addEventListener("click", closeModal);
