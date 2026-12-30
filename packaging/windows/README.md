@@ -103,6 +103,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\renamehub-service.
 
 ## 限制与风险
 
+- **安全软件干扰**：本机实测 360 安全卫士的主动防御（服务 `ZhuDongFangYu`，过滤驱动 `360FsFlt`/`360Box64`/`360AntiSteal`）会拦截 `rh-service.exe` 启动与新构建的测试 exe，表现为 MSI 安装 `1603` / `1721` 或服务报“找不到文件”。安装/升级前请退出 360 主动防御与托盘，或将安装目录/构建目录/`artifacts\win` 加入信任区；MSI 安装失败时先查 `%TEMP%` 或 `/l*v` 日志中的 1721/1920，再确认安全软件状态。
+- **MSI 同版本重装**：已设置 `AllowSameVersionUpgrades="yes"`，同版本重装/修复不会产生双卸载项；如遇早期包造成的多个卸载项，请逐个 `msiexec /x` 卸载后重装。
 - 安装包为每机器安装（`%ProgramFiles%\RenameHub`），安装、升级、卸载均需要管理员权限；静默安装需在管理员终端执行。旧版 M0 基线包为每用户安装（`%LOCALAPPDATA%\Programs\RenameHub`），跨安装上下文的旧版不会被 MSI 自动升级，建议先卸载旧版再安装新版。
 - 服务以 LocalSystem 运行，仅用于拉起本机 Hub；实际文件操作由以当前登录用户身份运行的 Hub 执行。服务路径固定在安装目录，移动目录后需重新安装或重新注册。
 - `AppPath` 同时写 HKLM 与当前用户 HKCU；其他用户使用相对 DLL 目录回退解析 `RenameHub.exe`。若由其他管理员卸载，安装用户的 HKCU `AppPath` 可能残留，但不影响功能。
