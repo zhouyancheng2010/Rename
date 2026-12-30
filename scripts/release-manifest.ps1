@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   Generate artifacts/release/release-manifest.json and its SHA256 for RenameHub.
@@ -916,22 +916,22 @@ if (Test-Path -LiteralPath $installDir -PathType Container) {
       $obsNote = "Observed from MSI verbose log (MainEngineThread return code)."
       if ($name -like "reinstall-msi*.log") { $obsKind = "msi-reinstall"; $obsNote = "MSI same-version maintenance install (REINSTALL=ALL REINSTALLMODE=vomus)." }
       elseif ($name -like "restore-msi*.log") { $obsKind = "msi-restore"; $obsNote = "MSI reinstall of the current package after a downgrade attempt." }
-      $obs.Add([ordered]@{ kind = $obsKind; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = $obsNote })
+      $obs.Add([ordered]@{ kind = $obsKind; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; modified_at = $m.modified_at; note = $obsNote })
     } elseif ($name -like "nsis-install*.log") {
       $codes = @([regex]::Matches($txt, 'install_exit=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
       $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
       $hub = $null
       if ($txt -match 'hub=(\S+) version=(\S+) commit=(\S+)') { $hub = [ordered]@{ ok = $Matches[1]; version = $Matches[2]; commit = $Matches[3] } }
-      $obs.Add([ordered]@{ kind = "nsis-install"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; hub = $hub })
+      $obs.Add([ordered]@{ kind = "nsis-install"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; modified_at = $m.modified_at; hub = $hub })
     } elseif ($name -like "nsis-uninstall*.log") {
       $codes = @([regex]::Matches($txt, 'uninstall_exit=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
       $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
-      $obs.Add([ordered]@{ kind = "nsis-uninstall"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = "Uninstall transcript; see log for registry/service/process checks." })
+      $obs.Add([ordered]@{ kind = "nsis-uninstall"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; modified_at = $m.modified_at; note = "Uninstall transcript; see log for registry/service/process checks." })
     } elseif ($name -like "msi-uninstall*.log" -or $name -like "initial-uninstall-msi*.log") {
       $installInfo.msi_uninstall_log_found = $true
       $codes = @([regex]::Matches($txt, 'MainEngineThread is returning (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
       $last = if ($codes.Count -gt 0) { $codes[$codes.Count - 1] } else { $null }
-      $obs.Add([ordered]@{ kind = "msi-uninstall"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; note = "Observed from MSI verbose uninstall log (MainEngineThread return code)." })
+      $obs.Add([ordered]@{ kind = "msi-uninstall"; file = $rel; exit_code = $last; result = $(if ($last -eq 0) { "success" } elseif ($null -ne $last) { "failed" } else { "unknown" }); legacy = $isLegacy; modified_at = $m.modified_at; note = "Observed from MSI verbose uninstall log (MainEngineThread return code)." })
     }
   }
   $installInfo.files = @($instList.ToArray())
@@ -1215,10 +1215,15 @@ if ($signingRun) {
 $tests.signing_verification = $signingInfo
 
 # Derived provenance flags
+# Pick the most recent install observation that recorded a Hub commit. File
+# names sort lexically (e.g. "round1-final" after "final-e865951"), so use the
+# recorded modified_at timestamp rather than iteration order.
 $artifactCommit = $null
 $artifactVersion = $null
-foreach ($o in @($installInfo.observations)) {
-  if ($o.hub -and $o.hub.commit) { $artifactCommit = [string]$o.hub.commit; $artifactVersion = [string]$o.hub.version }
+$hubObservations = @($installInfo.observations | Where-Object { $_.hub -and $_.hub.commit } | Sort-Object { $_.modified_at } -Descending)
+if ($hubObservations.Count -gt 0) {
+  $artifactCommit = [string]$hubObservations[0].hub.commit
+  $artifactVersion = [string]$hubObservations[0].hub.version
 }
 $binaryCommit = if ($artifactCommit) { $artifactCommit } elseif ($cmakeCommit) { $cmakeCommit } else { $null }
 $binaryCommitSource = if ($artifactCommit) { 'install-verification hub logs + Hub /health' } elseif ($cmakeCommit) { 'build/CMakeCache.txt RH_GIT_COMMIT' } else { 'unknown' }
