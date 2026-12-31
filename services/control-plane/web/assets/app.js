@@ -531,7 +531,14 @@
     el.loginView.hidden = true;
     el.consoleView.hidden = false;
     el.userDisplay.textContent = user.display_name || user.name || "管理员";
-    el.userRole.textContent = `${roleLabel(user.role)} · ${user.name || ""}`;
+    // Keep the role label as its own text node so the console i18n runtime can
+    // translate it exactly (e.g. 管理员 -> Administrator) while the account
+    // name stays untouched.
+    el.userRole.textContent = "";
+    const roleSpan = document.createElement("span");
+    roleSpan.textContent = roleLabel(user.role);
+    el.userRole.appendChild(roleSpan);
+    el.userRole.appendChild(document.createTextNode(` · ${user.name || ""}`));
     el.userAvatar.textContent = (user.display_name || user.name || "A").trim().charAt(0).toUpperCase() || "A";
     el.infoExpires.textContent = formatDateTime(state.expiresAt);
     setLoginError("");
@@ -1646,7 +1653,7 @@
         <div><dt>MFA 强制策略</dt><dd>${escapeHtml(policyText)}</dd></div>
         <div><dt>恢复码</dt><dd>${escapeHtml(recoveryText)}</dd></div>
         <div><dt>密钥存储</dt><dd>${escapeHtml(encryptionText)}</dd></div>
-        <div><dt>WebAuthn / Passkey</dt><dd>本版本仅提供数据模型与只读接口，尚未启用登录验证</dd></div>
+        <div><dt>WebAuthn / Passkey</dt><dd>支持 Passkey 注册与登录（需管理员在身份提供方配置中启用 WebAuthn）；未启用时请使用 TOTP 或恢复码</dd></div>
       </dl>
       ${setupArea}
       ${manageArea}

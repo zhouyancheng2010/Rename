@@ -263,6 +263,52 @@ func (s *Server) enforceLicenseLimit(w http.ResponseWriter, r *http.Request, act
 	if used < limit {
 		return true
 	}
+	s.writeLicenseLimitDenied(w, r, actor, state, key, used)
+	return false
+}
+
+// licenseSeatLimit returns the effective seat limit for atomic account
+// creation: 0 when seat limits are not enforced (no license installed, an
+// invalid or expired license, or a limit of 0 meaning unlimited). It is used
+// together with store.CreateUserLimited so every account-creation path
+// (POST /users, self-registration, OIDC/SAML/LDAP auto-provisioning) enforces
+// the same limit atomically and cannot overshoot it under concurrent requests.
+func (s *Server) licenseSeatLimit(ctx context.Context) (int, error) {
+	state, err := s.loadLicenseState(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !state.Present || !state.Valid {
+		return 0, nil
+	}
+	limit := licenseLimits(state)["seats"]
+	if limit <= 0 {
+		return 0, nil
+	}
+	return limit, nil
+}
+
+// writeLicenseSeatExceeded reports a seat-limit rejection that was detected
+// atomically by CreateUserLimited (for example a concurrent provisioning race).
+// It emits the same error code, message and audit event as enforceLicenseLimit.
+func (s *Server) writeLicenseSeatExceeded(w http.ResponseWriter, r *http.Request, actor store.User) {
+	state, err := s.loadLicenseState(r.Context())
+	if err != nil {
+		slog.Error("license state lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not evaluate license limits")
+		return
+	}
+	used := 0
+	if usage, usageErr := s.store.LicenseUsage(r.Context()); usageErr == nil {
+		used = usage.Seats
+	}
+	s.writeLicenseLimitDenied(w, r, actor, state, "seats", used)
+}
+
+// writeLicenseLimitDenied writes the stable 403 error and audit event for a
+// license limit rejection.
+func (s *Server) writeLicenseLimitDenied(w http.ResponseWriter, r *http.Request, actor store.User, state *licenseState, key string, used int) {
+	limit := licenseLimits(state)[key]
 	code := "license_limit_exceeded"
 	resource := key
 	for _, entry := range licenseLimitNames {
@@ -281,7 +327,6 @@ func (s *Server) enforceLicenseLimit(w http.ResponseWriter, r *http.Request, act
 	writeError(w, http.StatusForbidden, code,
 		fmt.Sprintf("the license %s limit has been reached (%d/%d); increase the license or remove unused resources",
 			resource, used, limit))
-	return false
 }
 
 // requireFeature enforces a licensed feature. When no license is installed the

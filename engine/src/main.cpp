@@ -30,6 +30,13 @@
 #include "renamehub/local_hub.hpp"
 #include "renamehub/version.hpp"
 
+namespace rh {
+// Defined in local_hub.cpp. Toggles the compact job view (metadata, progress
+// and counts without the per-item array) for job-returning LocalHub calls on
+// the current thread; the HTTP layer sets it per request.
+void SetJobResponseSummary(bool summary);
+}  // namespace rh
+
 namespace {
 
 using json = nlohmann::json;
@@ -114,6 +121,31 @@ json ParseBodyOrError(const httplib::Request& request,
   return body;
 }
 
+// Applies the compact job view for the lifetime of one HTTP handler call.
+class JobSummaryScope {
+ public:
+  explicit JobSummaryScope(bool summary) { rh::SetJobResponseSummary(summary); }
+  ~JobSummaryScope() { rh::SetJobResponseSummary(false); }
+  JobSummaryScope(const JobSummaryScope&) = delete;
+  JobSummaryScope& operator=(const JobSummaryScope&) = delete;
+};
+
+// Query flag: absent -> fallback; 1/true/yes/on -> true; 0/false/no/off -> false.
+bool QueryFlag(const httplib::Request& request, const char* name,
+               bool fallback) {
+  if (!request.has_param(name)) {
+    return fallback;
+  }
+  const std::string value = request.get_param_value(name);
+  if (value == "1" || value == "true" || value == "yes" || value == "on") {
+    return true;
+  }
+  if (value == "0" || value == "false" || value == "no" || value == "off") {
+    return false;
+  }
+  return fallback;
+}
+
 void PrintUsage() {
   std::cout << "RenameHub Local Hub " << rh::version::kVersion << "\n"
             << "Usage: rh-hub [options]\n"
@@ -136,6 +168,7 @@ void PrintUsage() {
             << "  --lan-failure-window-seconds <n> failure counting window (default 300)\n"
             << "  --pick <file|folder>        show the native Windows picker\n"
             << "  --cli <preview|apply|undo|list|status> [options]\n"
+            << "  --summary                   preview: counts only (omit per-item rows)\n"
             << "  --version\n"
             << "  --help\n";
 }
@@ -153,6 +186,7 @@ int RunCli(const std::vector<std::string>& arguments) {
   std::string backupDir;
   std::string jobId;
   int limit = 50;
+  bool summaryOnly = false;
   auto nextValue = [&](std::size_t& index, const std::string& option,
                        std::string& target) {
     if (index + 1 >= arguments.size()) {
@@ -231,6 +265,8 @@ int RunCli(const std::vector<std::string>& arguments) {
       limit = parsed;
     } else if (argument == "--json") {
       // JSON output is always used; flag accepted for clarity.
+    } else if (argument == "--summary") {
+      summaryOnly = true;
     } else {
       std::cerr << "unknown argument: " << argument << "\n";
       return 2;
@@ -294,6 +330,9 @@ int RunCli(const std::vector<std::string>& arguments) {
                              {"backup_dir", backupDir}};
     }
     if (command == "preview") {
+      if (summaryOnly) {
+        request["summary"] = true;
+      }
       result = hub.Preview(request, status, code, message);
     } else {
       result = hub.Apply(request, status, code, message);
@@ -1678,12 +1717,25 @@ int main() {
       SendApiError(response, 422, "invalid_query", "limit must be an integer");
       return;
     }
+    // SEL-003 depth filter and SEL-007 excluded directories (raw string;
+    // httplib has already URL-decoded the query value).
+    const std::string excludeDirs =
+        request.has_param("exclude_dirs")
+            ? request.get_param_value("exclude_dirs")
+            : std::string();
+    int maxDepth = -1;
+    if (request.has_param("max_depth") &&
+        !ParseInteger(request.get_param_value("max_depth"), -1, maxDepth)) {
+      SendApiError(response, 422, "invalid_query",
+                   "max_depth must be an integer");
+      return;
+    }
     int status = 200;
     std::string errorCode;
     std::string errorMessage;
     const json result = hub.Scan(path, recursive, includeFiles,
                                  includeDirectories, limit, status, errorCode,
-                                 errorMessage);
+                                 errorMessage, excludeDirs, maxDepth);
     SendJson(response, status, result);
   });
 
@@ -1770,9 +1822,40 @@ int main() {
       return;
     }
     bool ok = false;
-    const json body = ParseBodyOrError(request, response, ok);
+    json body = ParseBodyOrError(request, response, ok);
     if (!ok) {
       return;
+    }
+    // Paging / first-batch / summary options may arrive as query parameters so
+    // existing JSON bodies stay unchanged; body values win when present.
+    if (body.is_object()) {
+      int offset = 0;
+      if (request.has_param("offset")) {
+        if (!ParseInteger(request.get_param_value("offset"), 0, offset) ||
+            offset < 0) {
+          SendApiError(response, 422, "invalid_query",
+                       "offset must be a non-negative integer");
+          return;
+        }
+        if (!body.contains("offset")) {
+          body["offset"] = offset;
+        }
+      }
+      int limit = 0;
+      if (request.has_param("limit")) {
+        if (!ParseInteger(request.get_param_value("limit"), 0, limit) ||
+            limit < 0) {
+          SendApiError(response, 422, "invalid_query",
+                       "limit must be a non-negative integer");
+          return;
+        }
+        if (!body.contains("limit")) {
+          body["limit"] = limit;
+        }
+      }
+      if (request.has_param("summary") && !body.contains("summary")) {
+        body["summary"] = QueryFlag(request, "summary", false);
+      }
     }
     int status = 200;
     std::string errorCode;
@@ -1870,6 +1953,8 @@ int main() {
     const bool asyncRequested = body.contains("async") &&
                                 body["async"].is_boolean() &&
                                 body["async"].get<bool>();
+    // ?summary=1 returns the compact job (no per-item rows); default full.
+    JobSummaryScope summaryScope(QueryFlag(request, "summary", false));
     const json result = asyncRequested
                             ? hub.ApplyAsync(body, status, errorCode,
                                              errorMessage)
@@ -1901,6 +1986,8 @@ int main() {
     int status = 200;
     std::string errorCode;
     std::string errorMessage;
+    // ?summary=1 returns the compact queued job; default full.
+    JobSummaryScope summaryScope(QueryFlag(request, "summary", false));
     const json result =
         hub.ApplyAsync(body, status, errorCode, errorMessage);
     SendJson(response, status, result);
@@ -1980,6 +2067,9 @@ int main() {
                std::string errorCode;
                std::string errorMessage;
                const std::string jobId = request.matches[1].str();
+               // ?summary=1 polls without the per-item rows; default full.
+               JobSummaryScope summaryScope(
+                   QueryFlag(request, "summary", false));
                const json result =
                    hub.Job(jobId, status, errorCode, errorMessage);
                SendJson(response, status, result);
@@ -1994,6 +2084,11 @@ int main() {
                 std::string errorCode;
                 std::string errorMessage;
                 const std::string jobId = request.matches[1].str();
+                // Control endpoints return the compact job by default
+                // (metadata + counts, no per-item rows); ?summary=0 opts back
+                // into the full job payload.
+                JobSummaryScope summaryScope(
+                    QueryFlag(request, "summary", true));
                 const json result =
                     hub.PauseJob(jobId, status, errorCode, errorMessage);
                 SendJson(response, status, result);
@@ -2008,6 +2103,8 @@ int main() {
                 std::string errorCode;
                 std::string errorMessage;
                 const std::string jobId = request.matches[1].str();
+                JobSummaryScope summaryScope(
+                    QueryFlag(request, "summary", true));
                 const json result =
                     hub.ResumeJob(jobId, status, errorCode, errorMessage);
                 SendJson(response, status, result);
@@ -2022,6 +2119,8 @@ int main() {
                 std::string errorCode;
                 std::string errorMessage;
                 const std::string jobId = request.matches[1].str();
+                JobSummaryScope summaryScope(
+                    QueryFlag(request, "summary", true));
                 const json result =
                     hub.CancelJob(jobId, status, errorCode, errorMessage);
                 SendJson(response, status, result);
@@ -2036,6 +2135,8 @@ int main() {
                 std::string errorCode;
                 std::string errorMessage;
                 const std::string jobId = request.matches[1].str();
+                JobSummaryScope summaryScope(
+                    QueryFlag(request, "summary", true));
                 const json result =
                     hub.RetryJob(jobId, status, errorCode, errorMessage);
                 SendJson(response, status, result);
@@ -2076,6 +2177,8 @@ int main() {
                 std::string errorCode;
                 std::string errorMessage;
                 const std::string jobId = request.matches[1].str();
+                JobSummaryScope summaryScope(
+                    QueryFlag(request, "summary", true));
                 const json result = hub.SetJobPriority(
                     jobId, static_cast<int>(priorityValue), status, errorCode,
                     errorMessage);
@@ -2091,6 +2194,9 @@ int main() {
                 std::string errorCode;
                 std::string errorMessage;
                 const std::string jobId = request.matches[1].str();
+                // Undo keeps the full job by default; ?summary=1 trims it.
+                JobSummaryScope summaryScope(
+                    QueryFlag(request, "summary", false));
                 const json result =
                     hub.Undo(jobId, status, errorCode, errorMessage);
                 SendJson(response, status, result);

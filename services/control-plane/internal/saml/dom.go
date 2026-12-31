@@ -3,10 +3,12 @@
 // metadata parsing and POST response validation with RSA-SHA256 XML signature
 // verification. It only uses the Go standard library.
 //
-// The XML canonicalizer implements Exclusive XML Canonicalization 1.0 without
-// comments for the subset of documents produced by common IdPs (no DTDs, no
-// entity references, no QName-valued attributes). See VerifyResponseSignatures
-// for the explicit limitations.
+// The XML canonicalizer implements Exclusive and Inclusive XML
+// Canonicalization 1.0, with and without comments, for the subset of documents
+// produced by common IdPs (no DTDs, no entity references). QName-valued
+// xsi:type attributes propagate their prefix for exclusive canonicalization;
+// other schema-specific QName attributes are not interpreted. See
+// VerifyResponseSignatures for the explicit support matrix and limitations.
 package saml
 
 import (
@@ -26,9 +28,11 @@ const (
 	NSMetadata = "urn:oasis:names:tc:SAML:2.0:metadata"
 	NSDSig     = "http://www.w3.org/2000/09/xmldsig#"
 	NSXML      = "http://www.w3.org/XML/1998/namespace"
+	NSXSI      = "http://www.w3.org/2001/XMLSchema-instance"
+	NSXMLEnc   = "http://www.w3.org/2001/04/xmlenc#"
 )
 
-// NodeKind distinguishes element and text nodes.
+// NodeKind distinguishes element, text and comment nodes.
 type NodeKind int
 
 const (
@@ -36,6 +40,10 @@ const (
 	ElementNode NodeKind = iota
 	// TextNode is character data inside an element.
 	TextNode
+	// CommentNode is an XML comment (<!-- ... -->). Comments are retained so
+	// canonicalization with comments can reproduce the signed bytes; the
+	// comment-less canonicalization modes omit them.
+	CommentNode
 )
 
 // Attr is a namespace-resolved attribute (xmlns declarations are excluded).
@@ -68,9 +76,11 @@ type Document struct {
 	Raw  []byte
 }
 
-// ParseDocument parses XML into a prefix-preserving DOM. Comments, processing
-// instructions and directives are ignored; character data is preserved
-// verbatim (after XML entity decoding) so canonicalization stays faithful.
+// ParseDocument parses XML into a prefix-preserving DOM. Comments inside the
+// document are retained as CommentNode children (comments in the prolog and
+// epilog are ignored); processing instructions and directives are ignored;
+// character data is preserved verbatim (after XML entity decoding) so
+// canonicalization stays faithful.
 func ParseDocument(data []byte) (*Document, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	decoder.Strict = true
@@ -158,9 +168,19 @@ func ParseDocument(data []byte) (*Document, error) {
 				Text:   string(typed),
 				Parent: parent,
 			})
-		case xml.Comment, xml.ProcInst, xml.Directive:
-			// Comments are excluded from exclusive canonicalization; processing
-			// instructions and DTD directives are not part of SAML documents.
+		case xml.Comment:
+			if len(stack) == 0 {
+				continue
+			}
+			parent := stack[len(stack)-1]
+			parent.Children = append(parent.Children, &Node{
+				Kind:   CommentNode,
+				Text:   string(typed),
+				Parent: parent,
+			})
+		case xml.ProcInst, xml.Directive:
+			// Processing instructions and DTD directives are not part of SAML
+			// documents and are ignored.
 		}
 	}
 	if root == nil {
@@ -183,20 +203,36 @@ const (
 )
 
 // Canonicalize serializes a subtree following the selected canonicalization
-// algorithm. The output is deterministic for equivalent DOM trees and is used
-// for both digest and signature verification.
+// algorithm without comments (the XMLDSig default). The output is
+// deterministic for equivalent DOM trees and is used for both digest and
+// signature verification.
 func Canonicalize(node *Node, mode CanonMode) []byte {
+	return CanonicalizeWithComments(node, mode, false)
+}
+
+// CanonicalizeWithComments serializes a subtree following the selected
+// canonicalization algorithm. When withComments is true, comment nodes are
+// rendered (the ...#WithComments algorithms); otherwise they are omitted.
+func CanonicalizeWithComments(node *Node, mode CanonMode, withComments bool) []byte {
 	var buffer bytes.Buffer
-	canonicalizeNode(&buffer, node, map[string]string{}, mode)
+	canonicalizeNode(&buffer, node, map[string]string{}, mode, withComments)
 	return buffer.Bytes()
 }
 
-func canonicalizeNode(buffer *bytes.Buffer, node *Node, rendered map[string]string, mode CanonMode) {
+func canonicalizeNode(buffer *bytes.Buffer, node *Node, rendered map[string]string, mode CanonMode, withComments bool) {
 	if node == nil {
 		return
 	}
 	if node.Kind == TextNode {
 		escapeText(buffer, node.Text)
+		return
+	}
+	if node.Kind == CommentNode {
+		if withComments {
+			buffer.WriteString("<!--")
+			buffer.WriteString(node.Text)
+			buffer.WriteString("-->")
+		}
 		return
 	}
 	scope := make(map[string]string, len(rendered)+4)
@@ -209,7 +245,9 @@ func canonicalizeNode(buffer *bytes.Buffer, node *Node, rendered map[string]stri
 			if prefix == "xml" {
 				continue
 			}
-			if prefix == "" && uri == "" {
+			// A default namespace reset (xmlns="") must be emitted when an
+			// ancestor rendered a non-empty default namespace.
+			if prefix == "" && uri == "" && scope[""] == "" {
 				continue
 			}
 			if scope[prefix] != uri {
@@ -219,7 +257,7 @@ func canonicalizeNode(buffer *bytes.Buffer, node *Node, rendered map[string]stri
 	} else {
 		for prefix := range visiblePrefixes(node) {
 			uri := node.NS[prefix]
-			if prefix == "" && uri == "" {
+			if prefix == "" && uri == "" && scope[""] == "" {
 				continue
 			}
 			if prefix == "xml" {
@@ -280,7 +318,7 @@ func canonicalizeNode(buffer *bytes.Buffer, node *Node, rendered map[string]stri
 	}
 	buffer.WriteByte('>')
 	for _, child := range node.Children {
-		canonicalizeNode(buffer, child, scope, mode)
+		canonicalizeNode(buffer, child, scope, mode, withComments)
 	}
 	buffer.WriteString("</")
 	writeQName(buffer, node.Prefix, node.Local)
@@ -297,6 +335,20 @@ func visiblePrefixes(node *Node) map[string]struct{} {
 	for _, attribute := range node.Attrs {
 		if attribute.Prefix != "" {
 			used[attribute.Prefix] = struct{}{}
+		}
+	}
+	// xsi:type is a QName-valued attribute: the prefix used in its value must
+	// be visible for exclusive canonicalization. Other schema-defined QName
+	// attributes are not interpreted (documented limitation).
+	for _, attribute := range node.Attrs {
+		if attribute.URI == NSXSI && attribute.Local == "type" {
+			value := strings.TrimSpace(attribute.Value)
+			if colon := strings.IndexByte(value, ':'); colon > 0 {
+				prefix := value[:colon]
+				if _, declared := node.NS[prefix]; declared && prefix != "xml" {
+					used[prefix] = struct{}{}
+				}
+			}
 		}
 	}
 	return used
@@ -426,7 +478,7 @@ func (n *Node) TextContent() string {
 		for _, child := range current.Children {
 			if child.Kind == TextNode {
 				builder.WriteString(child.Text)
-			} else {
+			} else if child.Kind == ElementNode {
 				walk(child)
 			}
 		}
@@ -500,6 +552,9 @@ func cloneWithoutSignature(node *Node, removePath []int) *Node {
 	if node.Kind == TextNode {
 		return &Node{Kind: TextNode, Text: node.Text}
 	}
+	if node.Kind == CommentNode {
+		return &Node{Kind: CommentNode, Text: node.Text}
+	}
 	clone := &Node{
 		Kind:   ElementNode,
 		Prefix: node.Prefix,
@@ -522,4 +577,19 @@ func cloneWithoutSignature(node *Node, removePath []int) *Node {
 		child.Parent = clone
 	}
 	return clone
+}
+
+// isDescendantOrSelf reports whether descendant is ancestor itself or lies
+// inside ancestor's subtree. Signature references are restricted to the signed
+// element and its descendants to prevent signature wrapping.
+func isDescendantOrSelf(ancestor, descendant *Node) bool {
+	if ancestor == nil || descendant == nil {
+		return false
+	}
+	for current := descendant; current != nil; current = current.Parent {
+		if current == ancestor {
+			return true
+		}
+	}
+	return false
 }

@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"renamehub.local/control-plane/internal/auth"
 )
 
 var (
@@ -258,15 +261,38 @@ func (s *Store) DeleteMFARecoveryCodes(ctx context.Context, userID string) error
 
 /* -------------------------------- WebAuthn -------------------------------- */
 
-// WebAuthnCredential is a registered passkey/security key. WebAuthn
-// registration and assertion verification are not implemented in this
-// release; the model is stored so the API surface and future migrations are
-// stable.
+var (
+	// ErrWebAuthnCredentialNotFound is returned when a credential id is unknown
+	// or revoked.
+	ErrWebAuthnCredentialNotFound = errors.New("webauthn credential not found")
+	// ErrWebAuthnCredentialExists is returned when a credential id is already
+	// registered (active) or belongs to another account.
+	ErrWebAuthnCredentialExists = errors.New("webauthn credential already exists")
+	// ErrWebAuthnChallengeNotFound is returned when a ceremony challenge is
+	// unknown, already used, or bound to another user/purpose.
+	ErrWebAuthnChallengeNotFound = errors.New("webauthn challenge not found")
+	// ErrWebAuthnChallengeExpired is returned when a challenge exists but its
+	// TTL has elapsed. The challenge is not consumed by an expired attempt.
+	ErrWebAuthnChallengeExpired = errors.New("webauthn challenge expired")
+)
+
+// WebAuthn credential purposes stored in webauthn_challenges.purpose.
+const (
+	WebAuthnPurposeRegistration = "register"
+	WebAuthnPurposeLogin        = "login"
+)
+
+// WebAuthnCredential is a registered passkey/security key. PublicKey holds the
+// COSE_Key bytes encoded as unpadded base64url; Alg is the COSE algorithm
+// identifier (ES256 -7 or RS256 -257) and AAGUID identifies the authenticator
+// model.
 type WebAuthnCredential struct {
 	ID           string
 	UserID       string
 	CredentialID string
 	PublicKey    string
+	Alg          int64
+	AAGUID       string
 	SignCount    int64
 	Name         string
 	Transports   []string
@@ -275,10 +301,36 @@ type WebAuthnCredential struct {
 	RevokedAt    *time.Time
 }
 
+// WebAuthnCredentialInput carries the fields required to register (or revive a
+// revoked) WebAuthn credential.
+type WebAuthnCredentialInput struct {
+	UserID       string
+	CredentialID string
+	PublicKey    string
+	Alg          int64
+	AAGUID       string
+	SignCount    int64
+	Name         string
+	Transports   []string
+	Now          time.Time
+}
+
+// WebAuthnChallenge is a one-time ceremony nonce. Purpose is "register" (bound
+// to a user) or "login" (not bound to a user).
+type WebAuthnChallenge struct {
+	ChallengeHash string
+	Challenge     string
+	Purpose       string
+	UserID        string
+	ExpiresAt     time.Time
+	UsedAt        *time.Time
+	CreatedAt     time.Time
+}
+
 // ListWebAuthnCredentials returns a user's non-revoked WebAuthn credentials.
 func (s *Store) ListWebAuthnCredentials(ctx context.Context, userID string) ([]WebAuthnCredential, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, user_id, credential_id, public_key, sign_count, name, transports,
+		`SELECT id, user_id, credential_id, public_key, alg, aaguid, sign_count, name, transports,
 		        created_at, last_used_at, revoked_at
 		 FROM webauthn_credentials WHERE user_id = $1 AND revoked_at IS NULL
 		 ORDER BY created_at ASC, id ASC`, userID)
@@ -291,7 +343,7 @@ func (s *Store) ListWebAuthnCredentials(ctx context.Context, userID string) ([]W
 		var credential WebAuthnCredential
 		var transportsRaw []byte
 		if err := rows.Scan(&credential.ID, &credential.UserID, &credential.CredentialID,
-			&credential.PublicKey, &credential.SignCount, &credential.Name, &transportsRaw,
+			&credential.PublicKey, &credential.Alg, &credential.AAGUID, &credential.SignCount, &credential.Name, &transportsRaw,
 			&credential.CreatedAt, &credential.LastUsedAt, &credential.RevokedAt); err != nil {
 			return nil, fmt.Errorf("scan webauthn credential: %w", err)
 		}
@@ -302,6 +354,231 @@ func (s *Store) ListWebAuthnCredentials(ctx context.Context, userID string) ([]W
 		return nil, fmt.Errorf("iterate webauthn credentials: %w", err)
 	}
 	return credentials, nil
+}
+
+const webAuthnCredentialColumns = `id, user_id, credential_id, public_key, alg, aaguid, sign_count, name, transports, created_at, last_used_at, revoked_at`
+
+func scanWebAuthnCredential(row rowScanner) (WebAuthnCredential, error) {
+	var credential WebAuthnCredential
+	var transportsRaw []byte
+	err := row.Scan(&credential.ID, &credential.UserID, &credential.CredentialID,
+		&credential.PublicKey, &credential.Alg, &credential.AAGUID, &credential.SignCount,
+		&credential.Name, &transportsRaw, &credential.CreatedAt, &credential.LastUsedAt, &credential.RevokedAt)
+	if err != nil {
+		return WebAuthnCredential{}, err
+	}
+	credential.Transports = decodeStringList(transportsRaw)
+	return credential, nil
+}
+
+// FindWebAuthnCredentialByCredentialID resolves an active credential by its
+// base64url credential id. Revoked credentials are treated as not found.
+func (s *Store) FindWebAuthnCredentialByCredentialID(ctx context.Context, credentialID string) (WebAuthnCredential, error) {
+	credential, err := scanWebAuthnCredential(s.pool.QueryRow(ctx,
+		`SELECT `+webAuthnCredentialColumns+`
+		 FROM webauthn_credentials WHERE credential_id = $1 AND revoked_at IS NULL`, credentialID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WebAuthnCredential{}, ErrWebAuthnCredentialNotFound
+	}
+	if err != nil {
+		return WebAuthnCredential{}, fmt.Errorf("find webauthn credential: %w", err)
+	}
+	return credential, nil
+}
+
+// CreateWebAuthnCredential registers a new credential. If the same credential
+// id was previously revoked for the same account, the row is revived with the
+// fresh key material (re-registration of the same authenticator); an active
+// credential or one owned by another account is rejected with
+// ErrWebAuthnCredentialExists.
+func (s *Store) CreateWebAuthnCredential(ctx context.Context, input WebAuthnCredentialInput) (WebAuthnCredential, error) {
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return WebAuthnCredential{}, fmt.Errorf("begin create webauthn credential: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	existing, err := scanWebAuthnCredential(tx.QueryRow(ctx,
+		`SELECT `+webAuthnCredentialColumns+`
+		 FROM webauthn_credentials WHERE credential_id = $1 FOR UPDATE`, input.CredentialID))
+	switch {
+	case err == nil:
+		if existing.UserID != input.UserID || existing.RevokedAt == nil {
+			return WebAuthnCredential{}, ErrWebAuthnCredentialExists
+		}
+		revived, updateErr := scanWebAuthnCredential(tx.QueryRow(ctx,
+			`UPDATE webauthn_credentials
+			 SET public_key = $2, alg = $3, aaguid = $4, sign_count = $5, name = $6,
+			     transports = $7::jsonb, created_at = $8, last_used_at = NULL, revoked_at = NULL
+			 WHERE id = $1
+			 RETURNING `+webAuthnCredentialColumns,
+			existing.ID, input.PublicKey, input.Alg, input.AAGUID, input.SignCount,
+			input.Name, encodeStringArray(input.Transports), now))
+		if updateErr != nil {
+			return WebAuthnCredential{}, fmt.Errorf("revive webauthn credential: %w", updateErr)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return WebAuthnCredential{}, fmt.Errorf("commit revive webauthn credential: %w", err)
+		}
+		return revived, nil
+	case !errors.Is(err, pgx.ErrNoRows):
+		return WebAuthnCredential{}, fmt.Errorf("look up existing webauthn credential: %w", err)
+	}
+	id, err := auth.NewPrefixedID("wa_")
+	if err != nil {
+		return WebAuthnCredential{}, fmt.Errorf("create webauthn credential id: %w", err)
+	}
+	created, err := scanWebAuthnCredential(tx.QueryRow(ctx,
+		`INSERT INTO webauthn_credentials(id, user_id, credential_id, public_key, alg, aaguid,
+		                                  sign_count, name, transports, created_at)
+		 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
+		 RETURNING `+webAuthnCredentialColumns,
+		id, input.UserID, input.CredentialID, input.PublicKey, input.Alg, input.AAGUID,
+		input.SignCount, input.Name, encodeStringArray(input.Transports), now))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return WebAuthnCredential{}, ErrWebAuthnCredentialExists
+		}
+		return WebAuthnCredential{}, fmt.Errorf("create webauthn credential: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return WebAuthnCredential{}, fmt.Errorf("commit create webauthn credential: %w", err)
+	}
+	return created, nil
+}
+
+// UpdateWebAuthnCredentialUsage atomically advances the signature counter and
+// records last use. The conditional update rejects a stale or replayed
+// assertion: when newSignCount is zero the stored counter must still be zero,
+// otherwise the stored counter must be strictly lower than newSignCount. A
+// false result means the credential was revoked or a concurrent request
+// already advanced the counter, so the assertion must be rejected.
+func (s *Store) UpdateWebAuthnCredentialUsage(ctx context.Context, credentialID string, newSignCount int64, now time.Time) (bool, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	var tag pgconn.CommandTag
+	var err error
+	if newSignCount > 0 {
+		tag, err = s.pool.Exec(ctx,
+			`UPDATE webauthn_credentials
+			 SET sign_count = $2, last_used_at = $3
+			 WHERE credential_id = $1 AND revoked_at IS NULL AND sign_count < $2`,
+			credentialID, newSignCount, now)
+	} else {
+		tag, err = s.pool.Exec(ctx,
+			`UPDATE webauthn_credentials
+			 SET last_used_at = $2
+			 WHERE credential_id = $1 AND revoked_at IS NULL AND sign_count = 0`,
+			credentialID, now)
+	}
+	if err != nil {
+		return false, fmt.Errorf("update webauthn credential usage: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RevokeWebAuthnCredential revokes one of a user's credentials. The credential
+// may be addressed by its stored id (wa_...) or its base64url credential id.
+// It returns false when the credential does not exist, is already revoked or
+// belongs to another user.
+func (s *Store) RevokeWebAuthnCredential(ctx context.Context, userID, idOrCredentialID string, now time.Time) (bool, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE webauthn_credentials SET revoked_at = $3
+		 WHERE user_id = $1 AND (id = $2 OR credential_id = $2) AND revoked_at IS NULL`,
+		userID, idOrCredentialID, now)
+	if err != nil {
+		return false, fmt.Errorf("revoke webauthn credential: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RevokeAllWebAuthnCredentials revokes every active credential of a user and
+// returns how many were revoked. It is used by the administrator MFA reset.
+func (s *Store) RevokeAllWebAuthnCredentials(ctx context.Context, userID string, now time.Time) (int, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE webauthn_credentials SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL`,
+		userID, now)
+	if err != nil {
+		return 0, fmt.Errorf("revoke all webauthn credentials: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+/* ---------------------------- WebAuthn challenges -------------------------- */
+
+// CreateWebAuthnChallenge stores a one-time ceremony challenge. The caller
+// keeps the raw challenge (returned to the client) and stores its digest as the
+// primary key so replay attempts cannot be looked up without the nonce.
+func (s *Store) CreateWebAuthnChallenge(ctx context.Context, challengeHash, challenge, purpose, userID string, expiresAt time.Time) error {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := s.pool.Exec(ctx,
+		`INSERT INTO webauthn_challenges(challenge_hash, challenge, purpose, user_id, expires_at, created_at)
+		 VALUES($1, $2, $3, $4, $5, $6)`,
+		challengeHash, challenge, purpose, userID, expiresAt.UTC().Truncate(time.Microsecond), now); err != nil {
+		return fmt.Errorf("create webauthn challenge: %w", err)
+	}
+	return nil
+}
+
+// ConsumeWebAuthnChallenge atomically resolves and marks a challenge as used.
+// A challenge is one-time: once consumed, any replay returns
+// ErrWebAuthnChallengeNotFound. Unknown, already used, or purpose/user-mismatched
+// challenges return ErrWebAuthnChallengeNotFound; an expired challenge returns
+// ErrWebAuthnChallengeExpired and stays unconsumed.
+func (s *Store) ConsumeWebAuthnChallenge(ctx context.Context, challengeHash, purpose, userID string, now time.Time) (WebAuthnChallenge, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return WebAuthnChallenge{}, fmt.Errorf("begin consume webauthn challenge: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var challenge WebAuthnChallenge
+	err = tx.QueryRow(ctx,
+		`SELECT challenge_hash, challenge, purpose, user_id, expires_at, used_at, created_at
+		 FROM webauthn_challenges WHERE challenge_hash = $1 FOR UPDATE`, challengeHash).Scan(
+		&challenge.ChallengeHash, &challenge.Challenge, &challenge.Purpose,
+		&challenge.UserID, &challenge.ExpiresAt, &challenge.UsedAt, &challenge.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WebAuthnChallenge{}, ErrWebAuthnChallengeNotFound
+	}
+	if err != nil {
+		return WebAuthnChallenge{}, fmt.Errorf("find webauthn challenge: %w", err)
+	}
+	if challenge.UsedAt != nil || challenge.Purpose != purpose || challenge.UserID != userID {
+		return WebAuthnChallenge{}, ErrWebAuthnChallengeNotFound
+	}
+	if !challenge.ExpiresAt.After(now) {
+		return WebAuthnChallenge{}, ErrWebAuthnChallengeExpired
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE webauthn_challenges SET used_at = $2 WHERE challenge_hash = $1`,
+		challengeHash, now); err != nil {
+		return WebAuthnChallenge{}, fmt.Errorf("consume webauthn challenge: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return WebAuthnChallenge{}, fmt.Errorf("commit consume webauthn challenge: %w", err)
+	}
+	challenge.UsedAt = &now
+	return challenge, nil
+}
+
+// DeleteExpiredWebAuthnChallenges removes challenges whose TTL elapsed more
+// than one hour ago. It is best-effort housekeeping called during ceremony
+// handling; failure is not fatal.
+func (s *Store) DeleteExpiredWebAuthnChallenges(ctx context.Context, now time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM webauthn_challenges WHERE expires_at < $1`,
+		now.UTC().Add(-time.Hour))
+	if err != nil {
+		return 0, fmt.Errorf("delete expired webauthn challenges: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 func decodeStringList(raw []byte) []string {

@@ -1,4 +1,5 @@
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from "vue-router";
+import { t, type MessageKey } from "./i18n";
 
 export type ToolMode =
   | "files"
@@ -20,79 +21,88 @@ declare module "vue-router" {
   }
 }
 
-const toolRoutes: Array<{
+interface ToolRoute {
   path: string;
   name: string;
   tool: ToolMode;
-  title: string;
-  subtitle: string;
-}> = [
+  titleKey: MessageKey;
+  subtitleKey: MessageKey;
+}
+
+const toolRoutes: ToolRoute[] = [
   {
     path: "/files",
     name: "files",
     tool: "files",
-    title: "文件重命名",
-    subtitle: "批量修改文件名：插入、替换、删除、编号、导入名称表",
+    titleKey: "route.files.title",
+    subtitleKey: "route.files.subtitle",
   },
   {
     path: "/folders",
     name: "folders",
     tool: "folders",
-    title: "文件夹重命名",
-    subtitle: "批量修改文件夹名称",
+    titleKey: "route.folders.title",
+    subtitleKey: "route.folders.subtitle",
   },
   {
     path: "/mixed",
     name: "mixed",
     tool: "mixed",
-    title: "文件+文件夹重命名",
-    subtitle: "文件与文件夹混合选择、一起改名；可用同一名称规则",
+    titleKey: "route.mixed.title",
+    subtitleKey: "route.mixed.subtitle",
   },
   {
     path: "/time/files",
     name: "time-files",
     tool: "time-files",
-    title: "文件时间属性",
-    subtitle: "批量修改文件的创建时间与修改时间",
+    titleKey: "route.timeFiles.title",
+    subtitleKey: "route.timeFiles.subtitle",
   },
   {
     path: "/time/folders",
     name: "time-folders",
     tool: "time-folders",
-    title: "文件夹时间属性",
-    subtitle: "批量修改文件夹的创建时间与修改时间",
+    titleKey: "route.timeFolders.title",
+    subtitleKey: "route.timeFolders.subtitle",
   },
   {
     path: "/extract/files",
     name: "extract-files",
     tool: "extract-files",
-    title: "提取文件名称",
-    subtitle: "提取文件名、路径与时间信息并导出为 CSV",
+    titleKey: "route.extractFiles.title",
+    subtitleKey: "route.extractFiles.subtitle",
   },
   {
     path: "/extract/folders",
     name: "extract-folders",
     tool: "extract-folders",
-    title: "提取文件夹名称",
-    subtitle: "提取文件夹名称、路径与时间信息并导出为 CSV",
+    titleKey: "route.extractFolders.title",
+    subtitleKey: "route.extractFolders.subtitle",
   },
   {
     path: "/mkdir",
     name: "mkdir",
     tool: "mkdir",
-    title: "批量新建文件夹",
-    subtitle: "按编号规则批量创建文件夹",
+    titleKey: "route.mkdir.title",
+    subtitleKey: "route.mkdir.subtitle",
   },
 ];
 
+// Route meta titles/subtitles are getters so they follow the active locale;
+// vue-router keeps the meta object reference, so App.vue re-renders them when
+// the language changes without a page reload.
 const workspaceRoutes: RouteRecordRaw[] = [
   {
     path: "/collect",
     name: "collect",
     component: () => import("./views/CollectView.vue"),
     meta: {
-      title: "收集最新版本",
-      subtitle: "按型号或名称分组，保留每组最新的文件并移动/复制到输出目录",
+      get title() {
+        return t("route.collect.title");
+      },
+      get subtitle() {
+        return t("route.collect.subtitle");
+      },
       workspace: true,
     },
   },
@@ -101,8 +111,12 @@ const workspaceRoutes: RouteRecordRaw[] = [
     name: "flatten",
     component: () => import("./views/FlattenView.vue"),
     meta: {
-      title: "展平整理",
-      subtitle: "递归扫描文件夹，把子文件夹中的文件展平到同一输出目录",
+      get title() {
+        return t("route.flatten.title");
+      },
+      get subtitle() {
+        return t("route.flatten.subtitle");
+      },
       workspace: true,
     },
   },
@@ -111,8 +125,12 @@ const workspaceRoutes: RouteRecordRaw[] = [
     name: "move-copy",
     component: () => import("./views/MoveCopyView.vue"),
     meta: {
-      title: "批量移动/复制",
-      subtitle: "把选中的文件与文件夹整体移动或复制到同一输出目录",
+      get title() {
+        return t("route.moveCopy.title");
+      },
+      get subtitle() {
+        return t("route.moveCopy.subtitle");
+      },
       workspace: true,
     },
   },
@@ -125,8 +143,12 @@ const routes: RouteRecordRaw[] = [
     name: route.name,
     component: () => import("./views/ToolWorkbench.vue"),
     meta: {
-      title: route.title,
-      subtitle: route.subtitle,
+      get title() {
+        return t(route.titleKey);
+      },
+      get subtitle() {
+        return t(route.subtitleKey);
+      },
       tool: route.tool,
     },
   })),
@@ -136,8 +158,12 @@ const routes: RouteRecordRaw[] = [
     name: "jobs",
     component: () => import("./views/JobsView.vue"),
     meta: {
-      title: "任务记录",
-      subtitle: "查看已执行任务的逐项结果，必要时撤销改名",
+      get title() {
+        return t("route.jobs.title");
+      },
+      get subtitle() {
+        return t("route.jobs.subtitle");
+      },
     },
   },
   {
@@ -145,8 +171,12 @@ const routes: RouteRecordRaw[] = [
     name: "settings",
     component: () => import("./views/SettingsView.vue"),
     meta: {
-      title: "设置",
-      subtitle: "本机服务、界面语言、主题与数据目录",
+      get title() {
+        return t("route.settings.title");
+      },
+      get subtitle() {
+        return t("route.settings.subtitle");
+      },
     },
   },
   {
@@ -154,8 +184,12 @@ const routes: RouteRecordRaw[] = [
     name: "automation",
     component: () => import("./views/AutomationView.vue"),
     meta: {
-      title: "自动化",
-      subtitle: "定时任务、目录监视与 Webhook",
+      get title() {
+        return t("route.automation.title");
+      },
+      get subtitle() {
+        return t("route.automation.subtitle");
+      },
     },
   },
   {

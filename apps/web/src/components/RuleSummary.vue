@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import type { ApiRule } from "../api";
 import { ruleParameters, ruleTypeLabel } from "../rules";
+import { t } from "../i18n";
 
 const props = defineProps<{
   rule: ApiRule;
@@ -16,7 +17,7 @@ const params = computed(() => ruleParameters(props.rule));
     <span class="rule-summary-type">{{ label }}</span>
     <template v-for="(param, index) in params" :key="index">
       <span v-if="param.label" class="rule-summary-label">{{ param.label }}</span>
-      <code v-if="param.code" class="code-chip">{{ param.value || "（空）" }}</code>
+      <code v-if="param.code" class="code-chip">{{ param.value || t("rule.summary.empty") }}</code>
       <span v-else class="rule-summary-value">{{ param.value }}</span>
     </template>
   </span>

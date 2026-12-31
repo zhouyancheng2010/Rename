@@ -963,6 +963,24 @@ bool MovePathNoReplace(const FsPath& source, const FsPath& target,
         "the link itself can be renamed on the same volume";
     return false;
   }
+  // OPS-003: verify the source can actually be deleted before copying it.
+  // Otherwise a locked or delete-denied source would be copied and then fail
+  // to be removed; the copy would inherit the same deny ACE and rollback
+  // could fail too, leaving debris. Failing before the copy keeps the
+  // operation clean and reports the real cause (file_in_use/access_denied).
+  {
+    HANDLE probe = CreateFileW(
+        sourceExtended.c_str(), DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (probe == INVALID_HANDLE_VALUE) {
+      const DWORD probeError = GetLastError();
+      code = MapWin32ErrorCode(probeError, "move_failed");
+      message = LastErrorText(probeError);
+      return false;
+    }
+    CloseHandle(probe);
+  }
   // Cross-volume move: copy first, then remove the source only after the copy
   // succeeded, so an interrupted move never loses data.
   if (!CopyPathNoReplace(source, target, code, message, report)) {

@@ -21,6 +21,7 @@ import {
   stateLabel,
   stateType,
 } from "../utils";
+import { locale, t } from "../i18n";
 
 const router = useRouter();
 
@@ -30,7 +31,7 @@ const jobs = ref<JobSummary[]>([]);
 const health = ref<Health | null>(null);
 
 const todayLabel = computed(() =>
-  new Intl.DateTimeFormat("zh-CN", {
+  new Intl.DateTimeFormat(locale.value === "en" ? "en-US" : "zh-CN", {
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -61,21 +62,21 @@ const drivesView = computed(() =>
       drive.total_bytes > 0 ? Math.min(100, Math.round((used / drive.total_bytes) * 100)) : 0;
     const typeLabel =
       drive.type === "fixed"
-        ? "本地磁盘"
+        ? t("dashboard.drive.fixed")
         : drive.type === "removable"
-          ? "可移动磁盘"
+          ? t("dashboard.drive.removable")
           : drive.type === "remote"
-            ? "网络磁盘"
+            ? t("dashboard.drive.remote")
             : drive.type === "cdrom"
-              ? "光盘"
-              : "磁盘";
+              ? t("dashboard.drive.cdrom")
+              : t("dashboard.drive.disk");
     return {
       ...drive,
       used,
       percent,
       displayLabel:
         drive.letter.toUpperCase() === "C"
-          ? "系统盘"
+          ? t("dashboard.drive.system")
           : drive.label || typeLabel,
       level: percent >= 90 ? "danger" : percent >= 78 ? "warning" : "normal",
       typeLabel,
@@ -86,11 +87,11 @@ const drivesView = computed(() =>
 const uptimeLabel = computed(() => {
   if (!health.value) return "—";
   const seconds = Math.max(0, Math.floor(health.value.uptime_s));
-  if (seconds < 60) return `${seconds} 秒`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`;
+  if (seconds < 60) return t("time.seconds", { n: seconds });
+  if (seconds < 3600) return t("time.minutes", { n: Math.floor(seconds / 60) });
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
-  return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
+  return minutes > 0 ? t("time.hoursMinutes", { h: hours, m: minutes }) : t("time.hours", { h: hours });
 });
 
 async function loadAll() {
@@ -123,11 +124,11 @@ onMounted(loadAll);
 <template>
   <div class="dashboard">
     <div class="dash-toolbar">
-      <span class="dash-toolbar-note">{{ todayLabel }} · 本机文件命名任务与执行引擎状态</span>
+      <span class="dash-toolbar-note">{{ todayLabel }} · {{ t("dashboard.toolbarNote") }}</span>
       <div class="page-head-actions">
-        <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="loadAll">{{ t("dashboard.refresh") }}</el-button>
         <el-button type="primary" :icon="MagicStick" @click="router.push('/workbench')">
-          新建重命名任务
+          {{ t("dashboard.newTask") }}
         </el-button>
       </div>
     </div>
@@ -135,36 +136,36 @@ onMounted(loadAll);
     <div class="stat-grid">
       <div class="stat-card is-blue">
         <div class="stat-top">
-          <span class="stat-label">任务记录</span>
+          <span class="stat-label">{{ t("dashboard.stat.total") }}</span>
           <span class="stat-icon"><el-icon><Files /></el-icon></span>
         </div>
-        <div class="stat-value">{{ stats.total }}<small>次</small></div>
-        <div class="stat-foot">本机最近执行记录</div>
+        <div class="stat-value">{{ stats.total }}<small>{{ t("dashboard.unit.times") }}</small></div>
+        <div class="stat-foot">{{ t("dashboard.stat.totalFoot") }}</div>
       </div>
       <div class="stat-card is-green">
         <div class="stat-top">
-          <span class="stat-label">成功任务</span>
+          <span class="stat-label">{{ t("dashboard.stat.success") }}</span>
           <span class="stat-icon"><el-icon><CircleCheck /></el-icon></span>
         </div>
-        <div class="stat-value">{{ stats.succeeded }}<small>次</small></div>
-        <div class="stat-foot">执行成功或已完整撤销</div>
+        <div class="stat-value">{{ stats.succeeded }}<small>{{ t("dashboard.unit.times") }}</small></div>
+        <div class="stat-foot">{{ t("dashboard.stat.successFoot") }}</div>
       </div>
       <div class="stat-card is-amber">
         <div class="stat-top">
-          <span class="stat-label">待关注任务</span>
+          <span class="stat-label">{{ t("dashboard.stat.attention") }}</span>
           <span class="stat-icon"><el-icon><Warning /></el-icon></span>
         </div>
-        <div class="stat-value">{{ stats.attention }}<small>次</small></div>
-        <div class="stat-foot">部分成功、失败或撤销不完整</div>
+        <div class="stat-value">{{ stats.attention }}<small>{{ t("dashboard.unit.times") }}</small></div>
+        <div class="stat-foot">{{ t("dashboard.stat.attentionFoot") }}</div>
       </div>
       <div class="stat-card is-violet">
         <div class="stat-top">
-          <span class="stat-label">本机磁盘</span>
+          <span class="stat-label">{{ t("dashboard.stat.drives") }}</span>
           <span class="stat-icon"><el-icon><FolderOpened /></el-icon></span>
         </div>
-        <div class="stat-value">{{ drives.length }}<small>个</small></div>
+        <div class="stat-value">{{ drives.length }}<small>{{ t("dashboard.unit.drives") }}</small></div>
         <div class="stat-foot">
-          可用 {{ formatBytes(stats.freeBytes) }} / 共 {{ formatBytes(stats.totalBytes) }}
+          {{ t("dashboard.stat.freeOf", { free: formatBytes(stats.freeBytes), total: formatBytes(stats.totalBytes) }) }}
         </div>
       </div>
     </div>
@@ -173,11 +174,11 @@ onMounted(loadAll);
       <section class="rh-card recent-card">
         <div class="rh-card-head">
           <div>
-            <h3 class="rh-card-title">最近任务</h3>
-            <p class="rh-card-sub">点击任意任务查看逐项结果</p>
+            <h3 class="rh-card-title">{{ t("dashboard.recent.title") }}</h3>
+            <p class="rh-card-sub">{{ t("dashboard.recent.subtitle") }}</p>
           </div>
           <el-button text type="primary" @click="router.push('/jobs')">
-            全部任务
+            {{ t("dashboard.recent.all") }}
             <el-icon class="el-icon--right"><ArrowRight /></el-icon>
           </el-button>
         </div>
@@ -187,30 +188,30 @@ onMounted(loadAll);
         </div>
         <div v-else-if="recentJobs.length === 0" class="empty-state recent-empty">
           <span class="empty-art"><el-icon><Clock /></el-icon></span>
-          <strong>还没有任务记录</strong>
-          <p>前往重命名工作台，选择文件、预览改名并执行后，任务会出现在这里。</p>
-          <el-button type="primary" plain @click="router.push('/workbench')">开始第一次重命名</el-button>
+          <strong>{{ t("dashboard.empty.title") }}</strong>
+          <p>{{ t("dashboard.empty.body") }}</p>
+          <el-button type="primary" plain @click="router.push('/workbench')">{{ t("dashboard.empty.action") }}</el-button>
         </div>
         <div v-else class="table-shell">
           <el-table :data="recentJobs" class="rh-table" @row-click="openJob">
-            <el-table-column label="任务编号" width="170">
+            <el-table-column :label="t('dashboard.col.id')" width="170">
               <template #default="{ row }">
                 <span class="mono job-id">{{ shortenId(row.id) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="状态" width="128">
+            <el-table-column :label="t('dashboard.col.status')" width="128">
               <template #default="{ row }">
                 <span class="status-tag" :class="`is-${stateType(row.state)}`">
                   {{ stateLabel(row.state) }}
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="文件数" width="92">
+            <el-table-column :label="t('dashboard.col.files')" width="92">
               <template #default="{ row }">
                 <span class="file-count">{{ row.item_count }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="创建时间" min-width="170">
+            <el-table-column :label="t('dashboard.col.created')" min-width="170">
               <template #default="{ row }">
                 <span class="muted">{{ formatDate(row.created_at) }}</span>
               </template>
@@ -228,23 +229,23 @@ onMounted(loadAll);
         <section class="rh-card storage-card">
           <div class="rh-card-head is-tight">
             <div>
-              <h3 class="rh-card-title">磁盘空间</h3>
+              <h3 class="rh-card-title">{{ t("dashboard.storage.title") }}</h3>
             </div>
-            <span class="rh-pill">{{ drives.length }} 个磁盘</span>
+            <span class="rh-pill">{{ t("dashboard.storage.count", { n: drives.length }) }}</span>
           </div>
-          <div v-if="drivesView.length === 0" class="storage-empty muted">未读取到可用磁盘</div>
+          <div v-if="drivesView.length === 0" class="storage-empty muted">{{ t("dashboard.storage.empty") }}</div>
           <div v-else class="drive-list">
             <div v-for="drive in drivesView" :key="drive.root" class="drive-row">
               <div class="drive-head">
                 <span class="drive-letter">{{ drive.letter }}:</span>
                 <span class="drive-label">{{ drive.displayLabel }}</span>
-                <span class="drive-free">可用 {{ formatBytes(drive.free_bytes) }}</span>
+                <span class="drive-free">{{ t("dashboard.storage.free", { free: formatBytes(drive.free_bytes) }) }}</span>
               </div>
               <div class="usage-bar" :class="`is-${drive.level}`">
                 <span :style="{ width: `${drive.percent}%` }"></span>
               </div>
               <div class="drive-meta">
-                <span>已用 {{ formatBytes(drive.used) }} / {{ formatBytes(drive.total_bytes) }}</span>
+                <span>{{ t("dashboard.storage.used", { used: formatBytes(drive.used), total: formatBytes(drive.total_bytes) }) }}</span>
                 <span>{{ drive.percent }}%</span>
               </div>
             </div>
@@ -256,23 +257,23 @@ onMounted(loadAll);
 
     <section class="rh-card engine-strip">
       <div class="engine-strip-item">
-        <span class="strip-label">执行引擎</span>
+        <span class="strip-label">{{ t("dashboard.engine.title") }}</span>
         <span class="strip-value">
           <span class="strip-dot" :class="{ 'is-offline': !health }"></span>
-          本机服务{{ health ? ` · v${health.version}` : "" }}
+          {{ t("dashboard.engine.service", { version: health ? ` · v${health.version}` : "" }) }}
         </span>
       </div>
       <div class="engine-strip-item">
-        <span class="strip-label">数据存储</span>
-        <span class="strip-value">{{ health?.db === "ok" ? "本机 SQLite" : "未连接" }}</span>
+        <span class="strip-label">{{ t("dashboard.engine.storage") }}</span>
+        <span class="strip-value">{{ health?.db === "ok" ? t("dashboard.engine.sqlite") : t("dashboard.engine.disconnected") }}</span>
       </div>
       <div class="engine-strip-item">
-        <span class="strip-label">运行时长</span>
+        <span class="strip-label">{{ t("dashboard.engine.uptime") }}</span>
         <span class="strip-value">{{ uptimeLabel }}</span>
       </div>
       <div class="engine-strip-item">
-        <span class="strip-label">访问范围</span>
-        <span class="strip-value">仅本机</span>
+        <span class="strip-label">{{ t("dashboard.engine.scope") }}</span>
+        <span class="strip-value">{{ t("dashboard.engine.localOnly") }}</span>
       </div>
     </section>
   </div>

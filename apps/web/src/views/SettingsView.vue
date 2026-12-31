@@ -7,7 +7,11 @@ import {
   FolderOpened,
   Monitor,
   Refresh,
+  RefreshRight,
   Setting,
+  Tools,
+  VideoPause,
+  VideoPlay,
   Warning,
 } from "@element-plus/icons-vue";
 import { ApiError, request } from "../api";
@@ -54,6 +58,49 @@ interface LanEnableResult {
   } | null;
 }
 
+interface DesktopServiceStatus {
+  serviceName: string;
+  installed: boolean;
+  state: string;
+  pid: number;
+  hubHealthy: boolean;
+  startType: string;
+  displayName: string;
+  binaryPath: string;
+  account: string;
+  toolAvailable: boolean;
+  checkedAt: string;
+  error: string;
+  isAdmin?: boolean;
+  paths?: {
+    rhServiceExe: string;
+    hubExe: string;
+    webRoot: string;
+  };
+}
+
+interface DesktopServiceActionResult {
+  ok: boolean;
+  action: string;
+  errorCode: string;
+  message: string;
+  needsAdmin: boolean;
+  cancelled: boolean;
+  exitCode: number;
+  detail: string;
+  status: DesktopServiceStatus | null;
+  isAdmin?: boolean;
+}
+
+interface DesktopServiceBridge {
+  isDesktop?: boolean;
+  serviceStatus?: () => Promise<DesktopServiceStatus>;
+  serviceAction?: (
+    action: string,
+    options?: { elevate?: boolean },
+  ) => Promise<DesktopServiceActionResult>;
+}
+
 const LAN_CONFIRM_PHRASE = "ENABLE LAN ACCESS";
 
 // Default locations only; the Hub accepts --data-dir and the Windows service
@@ -69,6 +116,27 @@ const lanBusy = ref(false);
 const showEnableForm = ref(false);
 const lanBindAddress = ref("0.0.0.0");
 const lanConfirmPhrase = ref("");
+
+// Service control is only available through the Electron preload bridge. The
+// browser build keeps the status read-only and explains how to use the script.
+const desktopBridge: DesktopServiceBridge | undefined = (() => {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (window as unknown as { renamehubDesktop?: DesktopServiceBridge })
+    .renamehubDesktop;
+  if (
+    candidate &&
+    typeof candidate.serviceStatus === "function" &&
+    typeof candidate.serviceAction === "function"
+  ) {
+    return candidate;
+  }
+  return undefined;
+})();
+
+const serviceStatus = ref<DesktopServiceStatus | null>(null);
+const serviceLoading = ref(false);
+const serviceBusy = ref("");
+const serviceError = ref("");
 
 /** Inline bilingual helper for the LAN section (kept local to avoid touching i18n.ts). */
 function L(zh: string, en: string): string {
@@ -127,6 +195,78 @@ const lastCheckedText = computed(() =>
 const connectionVersion = computed(() => (health.value?.version ? `v${health.value.version}` : "v0.1.0"));
 const connectionCommit = computed(() => health.value?.git_commit || t("settings.connection.unavailable"));
 
+const serviceStateLabel = computed(() => {
+  if (!desktopBridge) return L("仅桌面端", "Desktop only");
+  if (serviceLoading.value && !serviceStatus.value) return L("检查中", "Checking");
+  const state = serviceStatus.value?.state || "unknown";
+  if (state === "RUNNING") return L("运行中", "Running");
+  if (state === "STOPPED") return L("已停止", "Stopped");
+  if (state === "START_PENDING") return L("正在启动", "Starting");
+  if (state === "STOP_PENDING") return L("正在停止", "Stopping");
+  if (state === "PAUSED") return L("已暂停", "Paused");
+  if (state === "not-installed") return L("未安装", "Not installed");
+  return L("未知", "Unknown");
+});
+
+const serviceTone = computed(() => {
+  const state = serviceStatus.value?.state || "";
+  if (state === "RUNNING") return "success";
+  if (state === "STOPPED" || state === "not-installed") return "warning";
+  if (state === "START_PENDING" || state === "STOP_PENDING" || state === "PAUSED") {
+    return "warning";
+  }
+  return "danger";
+});
+
+const serviceInstalled = computed(() => Boolean(serviceStatus.value?.installed));
+const serviceRunning = computed(() => serviceStatus.value?.state === "RUNNING");
+const serviceTransitional = computed(() =>
+  ["START_PENDING", "STOP_PENDING"].includes(serviceStatus.value?.state || ""),
+);
+const serviceCanStart = computed(
+  () =>
+    Boolean(desktopBridge) &&
+    serviceInstalled.value &&
+    !serviceRunning.value &&
+    !serviceTransitional.value &&
+    !serviceBusy.value,
+);
+const serviceCanStop = computed(
+  () =>
+    Boolean(desktopBridge) &&
+    serviceRunning.value &&
+    !serviceTransitional.value &&
+    !serviceBusy.value,
+);
+const serviceCanRestart = computed(
+  () =>
+    Boolean(desktopBridge) &&
+    serviceInstalled.value &&
+    !serviceTransitional.value &&
+    !serviceBusy.value,
+);
+const serviceCanRepair = computed(
+  () => Boolean(desktopBridge) && Boolean(serviceStatus.value?.toolAvailable) && !serviceBusy.value,
+);
+const serviceStartTypeLabel = computed(() => {
+  const type = serviceStatus.value?.startType || "unknown";
+  if (type === "delayed-auto") return L("自动（延迟启动）", "Automatic (delayed)");
+  if (type === "auto") return L("自动", "Automatic");
+  if (type === "demand") return L("手动", "Manual");
+  if (type === "disabled") return L("已禁用", "Disabled");
+  return L("未知", "Unknown");
+});
+const serviceHubLabel = computed(() => {
+  if (!serviceStatus.value?.installed) return "—";
+  return serviceStatus.value.hubHealthy ? L("正常", "OK") : L("异常", "Unhealthy");
+});
+const servicePrivilegeLabel = computed(() => {
+  if (!serviceStatus.value) return "—";
+  return serviceStatus.value.isAdmin
+    ? L("管理员", "Administrator")
+    : L("标准用户（需 UAC 授权）", "Standard user (UAC required)");
+});
+
 function chooseTheme(next: "light" | "dark") {
   if (theme.value !== next) {
     toggleTheme();
@@ -137,13 +277,159 @@ function chooseLocale(next: Locale) {
   setLocale(next);
 }
 
+async function refreshService() {
+  if (!desktopBridge || serviceLoading.value) {
+    return;
+  }
+  serviceLoading.value = true;
+  try {
+    const status = await desktopBridge.serviceStatus!();
+    serviceStatus.value = status;
+    serviceError.value = status.error || "";
+  } catch (error) {
+    serviceStatus.value = null;
+    serviceError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    serviceLoading.value = false;
+  }
+}
+
+function describeServiceError(result: DesktopServiceActionResult): string {
+  const detail = (result.detail || result.message || "").trim();
+  if (result.errorCode === "access-denied" || result.needsAdmin) {
+    return (
+      L(
+        "需要管理员权限才能操作 Windows 服务。",
+        "Administrator privileges are required to control the Windows service.",
+      ) + (detail ? `（${detail.slice(0, 240)}）` : "")
+    );
+  }
+  if (result.errorCode === "not-installed") {
+    return L(
+      "未找到 RenameHubAgent 服务；可使用“修复（重注册服务）”重新注册。",
+      "The RenameHubAgent service was not found; use Repair to register it again.",
+    );
+  }
+  return detail || L("服务操作失败。", "The service action failed.");
+}
+
+function serviceSuccessText(action: string, result: DesktopServiceActionResult): string {
+  if (result.errorCode === "already-running") {
+    return L("服务已在运行。", "The service is already running.");
+  }
+  if (result.errorCode === "already-stopped") {
+    return L("服务已停止。", "The service is already stopped.");
+  }
+  if (action === "start") return L("已启动 RenameHubAgent 服务。", "RenameHubAgent service started.");
+  if (action === "stop") return L("已停止 RenameHubAgent 服务。", "RenameHubAgent service stopped.");
+  if (action === "restart") {
+    return L("已重启 RenameHubAgent 服务。", "RenameHubAgent service restarted.");
+  }
+  return L("已重新注册 RenameHubAgent 服务。", "RenameHubAgent service re-registered.");
+}
+
+async function confirmServiceAction(action: string): Promise<boolean> {
+  if (action === "start") return true;
+  const prompts: Record<string, { title: string; body: string; confirm: string }> = {
+    stop: {
+      title: L("停止本机服务", "Stop local service"),
+      body: L(
+        "停止 RenameHubAgent 后，由该服务守护的本机 Hub 也会停止，当前页面会离线，直到重新启动服务。继续？",
+        "Stopping RenameHubAgent also stops the Local Hub it guards. This page goes offline until the service is started again. Continue?",
+      ),
+      confirm: L("停止服务", "Stop service"),
+    },
+    restart: {
+      title: L("重启本机服务", "Restart local service"),
+      body: L(
+        "重启会短暂中断本机 Hub，当前页面可能短暂离线后自动恢复。继续？",
+        "Restarting briefly interrupts the Local Hub; this page may go offline and then recover. Continue?",
+      ),
+      confirm: L("重启服务", "Restart service"),
+    },
+    repair: {
+      title: L("修复（重注册服务）", "Repair (re-register service)"),
+      body: L(
+        "将使用当前应用目录的 rh-service.exe 重新注册 RenameHubAgent 服务并启动；可能需要管理员权限。继续？",
+        "This re-registers RenameHubAgent using the rh-service.exe in the current app directory and starts it. Administrator rights may be required. Continue?",
+      ),
+      confirm: L("重新注册服务", "Re-register service"),
+    },
+  };
+  const prompt = prompts[action];
+  if (!prompt) return true;
+  try {
+    await ElMessageBox.confirm(prompt.body, prompt.title, {
+      confirmButtonText: prompt.confirm,
+      cancelButtonText: L("取消", "Cancel"),
+      type: "warning",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function controlService(action: "start" | "stop" | "restart" | "repair") {
+  if (!desktopBridge || serviceBusy.value) return;
+  serviceError.value = "";
+  if (!(await confirmServiceAction(action))) return;
+  serviceBusy.value = action;
+  try {
+    let result = await desktopBridge.serviceAction!(action, { elevate: false });
+    if (!result.ok && result.needsAdmin && !result.cancelled) {
+      const runElevated = await ElMessageBox.confirm(
+        L(
+          "此操作需要管理员权限，Windows 将弹出 UAC 授权窗口。是否以管理员身份继续？",
+          "This action requires administrator rights and Windows will show a UAC prompt. Continue as administrator?",
+        ),
+        L("需要管理员权限", "Administrator privileges required"),
+        {
+          confirmButtonText: L("以管理员身份运行", "Run as administrator"),
+          cancelButtonText: L("取消", "Cancel"),
+          type: "warning",
+        },
+      )
+        .then(() => true)
+        .catch(() => false);
+      if (!runElevated) {
+        return;
+      }
+      result = await desktopBridge.serviceAction!(action, { elevate: true });
+    }
+    if (result.ok) {
+      if (result.status) {
+        serviceStatus.value = {
+          ...(serviceStatus.value || {}),
+          ...result.status,
+        } as DesktopServiceStatus;
+      }
+      ElMessage.success(serviceSuccessText(action, result));
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
+      await Promise.all([refreshHealth(), refreshService()]);
+    } else if (result.cancelled) {
+      ElMessage.info(
+        L("已取消管理员授权，服务未变更。", "Elevation was cancelled; the service was not changed."),
+      );
+    } else {
+      serviceError.value = describeServiceError(result);
+      ElMessage.error(serviceError.value);
+    }
+  } catch (error) {
+    serviceError.value = error instanceof Error ? error.message : String(error);
+    ElMessage.error(serviceError.value);
+  } finally {
+    serviceBusy.value = "";
+  }
+}
+
 async function refresh() {
   if (refreshing.value) {
     return;
   }
   refreshing.value = true;
   try {
-    await Promise.all([refreshHealth(), refreshLan()]);
+    await Promise.all([refreshHealth(), refreshLan(), refreshService()]);
   } finally {
     refreshing.value = false;
   }
@@ -370,6 +656,113 @@ onMounted(() => {
               <dd>{{ lastCheckedText }}</dd>
             </div>
           </dl>
+
+          <div
+            id="settings-service-control"
+            class="service-control"
+            :aria-busy="serviceLoading || Boolean(serviceBusy)"
+          >
+            <div class="service-control-head">
+              <div class="service-control-copy">
+                <span class="service-control-title">
+                  {{ L("Windows 服务（RenameHubAgent）", "Windows service (RenameHubAgent)") }}
+                </span>
+                <p class="service-control-hint">
+                  {{ L("延迟自动启动并守护本机 Hub；启停、重启与修复需要管理员权限。", "Delayed auto-start guardian for the Local Hub; start, stop, restart and repair require administrator rights.") }}
+                </p>
+              </div>
+              <span
+                class="status-tag"
+                :class="`is-${serviceTone}`"
+                role="status"
+                aria-live="polite"
+                data-testid="service-state"
+              >
+                {{ serviceStateLabel }}
+              </span>
+            </div>
+
+            <div v-if="!desktopBridge" class="service-fallback" role="note">
+              {{ L("当前为浏览器访问，服务启停/修复仅在 RenameHub 桌面端可用。可运行安装目录下的 scripts\\renamehub-service.ps1 或 sc.exe 管理 RenameHubAgent。", "Browser mode: service control is only available in the RenameHub desktop app. Use scripts\\renamehub-service.ps1 from the install directory or sc.exe to manage RenameHubAgent.") }}
+            </div>
+            <template v-else>
+              <dl class="service-meta">
+                <div class="service-meta-item">
+                  <dt>{{ L("服务名", "Service") }}</dt>
+                  <dd class="mono">{{ serviceStatus?.serviceName || "RenameHubAgent" }}</dd>
+                </div>
+                <div class="service-meta-item">
+                  <dt>{{ L("启动类型", "Startup") }}</dt>
+                  <dd>{{ serviceStartTypeLabel }}</dd>
+                </div>
+                <div class="service-meta-item">
+                  <dt>PID</dt>
+                  <dd>{{ serviceStatus?.pid ? serviceStatus.pid : "—" }}</dd>
+                </div>
+                <div class="service-meta-item">
+                  <dt>{{ L("Hub 健康", "Hub health") }}</dt>
+                  <dd>{{ serviceHubLabel }}</dd>
+                </div>
+                <div class="service-meta-item">
+                  <dt>{{ L("当前权限", "Privilege") }}</dt>
+                  <dd>{{ servicePrivilegeLabel }}</dd>
+                </div>
+                <div class="service-meta-item">
+                  <dt>{{ L("控制工具", "Control tool") }}</dt>
+                  <dd>
+                    {{ serviceStatus?.toolAvailable ? L("可用", "Available") : L("缺失", "Missing") }}
+                  </dd>
+                </div>
+              </dl>
+              <div
+                class="service-actions"
+                role="group"
+                :aria-label="L('服务控制', 'Service control')"
+              >
+                <el-button
+                  id="settings-service-start"
+                  type="primary"
+                  :icon="VideoPlay"
+                  :loading="serviceBusy === 'start'"
+                  :disabled="!serviceCanStart"
+                  @click="controlService('start')"
+                >
+                  {{ L("启动", "Start") }}
+                </el-button>
+                <el-button
+                  id="settings-service-stop"
+                  :icon="VideoPause"
+                  :loading="serviceBusy === 'stop'"
+                  :disabled="!serviceCanStop"
+                  @click="controlService('stop')"
+                >
+                  {{ L("停止", "Stop") }}
+                </el-button>
+                <el-button
+                  id="settings-service-restart"
+                  :icon="RefreshRight"
+                  :loading="serviceBusy === 'restart'"
+                  :disabled="!serviceCanRestart"
+                  @click="controlService('restart')"
+                >
+                  {{ L("重启", "Restart") }}
+                </el-button>
+                <el-button
+                  id="settings-service-repair"
+                  :icon="Tools"
+                  :loading="serviceBusy === 'repair'"
+                  :disabled="!serviceCanRepair"
+                  @click="controlService('repair')"
+                >
+                  {{ L("修复（重注册服务）", "Repair (re-register)") }}
+                </el-button>
+              </div>
+              <p v-if="serviceError" class="service-error" role="alert">{{ serviceError }}</p>
+              <p class="service-note">
+                {{ L("修复会用当前应用目录的 rh-service.exe 重新注册服务；非管理员操作时会在确认后弹出 UAC。", "Repair re-registers the service with rh-service.exe from the current app directory; non-admin actions prompt for UAC after confirmation.") }}
+              </p>
+            </template>
+          </div>
         </section>
 
         <section
@@ -421,6 +814,41 @@ onMounted(() => {
               <p>{{ t("settings.diagnostics.onlineBody") }}</p>
             </div>
           </div>
+        </section>
+
+        <section
+          class="rh-card settings-card settings-connection"
+          aria-labelledby="settings-connection-title"
+        >
+          <div class="rh-card-head is-tight">
+            <div class="settings-card-heading">
+              <span class="settings-card-icon" aria-hidden="true"><el-icon><Connection /></el-icon></span>
+              <div>
+                <h3 id="settings-connection-title" class="rh-card-title">{{ t("settings.connection.title") }}</h3>
+                <p class="rh-card-sub">{{ t("settings.connection.subtitle") }}</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="addr-row">
+            <span class="addr-label">{{ t("settings.connection.address") }}</span>
+            <code class="path-value mono">http://127.0.0.1:18420</code>
+          </div>
+
+          <dl class="info-list">
+            <div class="info-row">
+              <dt>{{ t("settings.connection.access") }}</dt>
+              <dd>{{ t("settings.connection.localOnly") }}</dd>
+            </div>
+            <div class="info-row">
+              <dt>{{ t("settings.connection.version") }}</dt>
+              <dd>{{ connectionVersion }}</dd>
+            </div>
+            <div class="info-row">
+              <dt>{{ t("settings.connection.commit") }}</dt>
+              <dd class="mono">{{ connectionCommit }}</dd>
+            </div>
+          </dl>
         </section>
       </div>
 
@@ -628,41 +1056,6 @@ onMounted(() => {
         </section>
 
         <section
-          class="rh-card settings-card settings-connection"
-          aria-labelledby="settings-connection-title"
-        >
-          <div class="rh-card-head is-tight">
-            <div class="settings-card-heading">
-              <span class="settings-card-icon" aria-hidden="true"><el-icon><Connection /></el-icon></span>
-              <div>
-                <h3 id="settings-connection-title" class="rh-card-title">{{ t("settings.connection.title") }}</h3>
-                <p class="rh-card-sub">{{ t("settings.connection.subtitle") }}</p>
-              </div>
-            </div>
-          </div>
-
-          <div class="addr-row">
-            <span class="addr-label">{{ t("settings.connection.address") }}</span>
-            <code class="path-value mono">http://127.0.0.1:18420</code>
-          </div>
-
-          <dl class="info-list">
-            <div class="info-row">
-              <dt>{{ t("settings.connection.access") }}</dt>
-              <dd>{{ t("settings.connection.localOnly") }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>{{ t("settings.connection.version") }}</dt>
-              <dd>{{ connectionVersion }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>{{ t("settings.connection.commit") }}</dt>
-              <dd class="mono">{{ connectionCommit }}</dd>
-            </div>
-          </dl>
-        </section>
-
-        <section
           class="rh-card settings-card settings-storage"
           aria-labelledby="settings-storage-title"
         >
@@ -707,26 +1100,32 @@ onMounted(() => {
 
 .settings-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 14px;
   align-items: start;
 }
 
 .settings-col {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
 }
 
 .settings-card {
+  padding: 14px 16px;
   min-width: 0;
 }
 
 .settings-card .rh-card-head {
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 14px;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.settings-card .rh-card-sub {
+  margin-top: 2px;
 }
 
 .settings-card-heading {
@@ -778,7 +1177,7 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  margin-bottom: 13px;
+  margin-bottom: 10px;
 }
 
 .settings-status-note {
@@ -791,14 +1190,14 @@ onMounted(() => {
 .kv-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
   margin: 0;
   padding: 0;
 }
 
 .kv-item {
   min-width: 0;
-  padding: 9px 11px;
+  padding: 7px 9px;
   background: var(--rh-surface-2);
   border: 1px solid var(--rh-border-soft);
   border-radius: 8px;
@@ -813,12 +1212,123 @@ onMounted(() => {
 }
 
 .kv-item dd {
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   overflow-wrap: anywhere;
+  color: var(--rh-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* Windows service control (UI-007) */
+
+.service-control {
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px solid var(--rh-border-soft);
+}
+
+.service-control-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.service-control-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.service-control-title {
+  display: block;
   color: var(--rh-ink);
   font-size: 13px;
   font-weight: 600;
   line-height: 1.4;
+}
+
+.service-control-hint {
+  margin: 2px 0 0;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.service-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 8px;
+  margin: 0 0 10px;
+  padding: 0;
+}
+
+.service-meta-item {
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--rh-surface-2);
+  border: 1px solid var(--rh-border-soft);
+  border-radius: 7px;
+}
+
+.service-meta-item dt {
+  margin: 0;
+  color: var(--rh-faint);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.service-meta-item dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--rh-ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.service-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.service-actions .el-button {
+  margin-left: 0;
+}
+
+.service-fallback {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  color: var(--rh-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  background: var(--rh-surface-2);
+  border: 1px dashed var(--rh-border-strong);
+  border-radius: 8px;
+}
+
+.service-error {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  color: var(--rh-danger-ink);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  background: var(--rh-danger-soft);
+  border: 1px solid var(--rh-danger-border);
+  border-radius: 8px;
+}
+
+.service-note {
+  margin: 8px 0 0;
+  color: var(--rh-faint);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 /* Diagnostics */
@@ -918,7 +1428,7 @@ onMounted(() => {
 .pref-list {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .pref-row {
@@ -1010,8 +1520,8 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  padding: 10px 12px;
-  margin-bottom: 12px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
   background: var(--rh-surface-2);
   border: 1px solid var(--rh-border-soft);
   border-radius: 8px;
@@ -1041,7 +1551,7 @@ onMounted(() => {
 .info-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   margin: 0;
   padding: 0;
 }
@@ -1073,7 +1583,7 @@ onMounted(() => {
 .path-list {
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 10px;
 }
 
 .path-item {
@@ -1098,8 +1608,8 @@ onMounted(() => {
 }
 
 .storage-note {
-  margin: 12px 0 0;
-  padding-top: 10px;
+  margin: 10px 0 0;
+  padding-top: 8px;
   color: var(--rh-faint);
   font-size: 11.5px;
   line-height: 1.55;
@@ -1107,7 +1617,7 @@ onMounted(() => {
 }
 
 .settings-footnote {
-  margin: 0;
+  margin: -2px 0 0;
   color: var(--rh-faint);
   font-size: 11.5px;
   line-height: 1.5;
@@ -1119,20 +1629,20 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 10px;
-  margin-top: 12px;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .lan-note {
   margin: 0;
   color: var(--rh-muted);
   font-size: 11.5px;
-  line-height: 1.6;
+  line-height: 1.5;
 }
 
 .lan-risk {
-  margin-top: 12px;
-  padding: 10px 12px;
+  margin-top: 10px;
+  padding: 9px 11px;
   color: var(--rh-warning-ink);
   background: var(--rh-warning-soft);
   border: 1px solid var(--rh-warning-border);
@@ -1146,16 +1656,16 @@ onMounted(() => {
 }
 
 .lan-risk ul {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  columns: 2;
+  column-gap: 16px;
   margin: 0;
-  padding-left: 17px;
+  padding-left: 16px;
   font-size: 11.5px;
-  line-height: 1.6;
+  line-height: 1.5;
 }
 
 .lan-risk li {
+  break-inside: avoid;
   overflow-wrap: anywhere;
 }
 
@@ -1223,6 +1733,14 @@ onMounted(() => {
 
   .kv-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .service-meta {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lan-risk ul {
+    columns: 1;
   }
 
   .pref-label {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"renamehub.local/control-plane/internal/approval"
 	"renamehub.local/control-plane/internal/pathscope"
@@ -710,11 +711,28 @@ func (s *Server) handleAgentTasksClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Limit *int `json:"limit"`
+		Limit      *int   `json:"limit"`
+		Reconnect  bool   `json:"reconnect"`
+		Resume     bool   `json:"resume"`
+		Timestamp  string `json:"timestamp"`
+		ClientTime string `json:"client_time"`
+		AgentTime  string `json:"agent_time"`
 	}
 	if !readOptionalJSONBody(w, r, 16*1024, &request) {
 		return
 	}
+	timestamp := request.Timestamp
+	if timestamp == "" {
+		timestamp = request.ClientTime
+	}
+	if timestamp == "" {
+		timestamp = request.AgentTime
+	}
+	if clockErr := s.checkAgentClock(r, agent, timestamp); clockErr != nil {
+		s.writeAgentClockError(w, clockErr)
+		return
+	}
+	reconnect := request.Reconnect || request.Resume
 	limit := 1
 	if request.Limit != nil {
 		limit = *request.Limit
@@ -737,6 +755,7 @@ func (s *Server) handleAgentTasksClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.nowTime()
 	claimed := make([]map[string]any, 0, limit)
+	claimedIDs := map[string]bool{}
 	skipped := 0
 	for _, candidate := range candidates {
 		if len(claimed) >= limit {
@@ -764,6 +783,30 @@ func (s *Server) handleAgentTasksClaim(w http.ResponseWriter, r *http.Request) {
 		s.recordAuditOrg(r.Context(), "agent:"+agent.Name, "task_claimed", "task:"+task.ID,
 			task.OrganizationID, clientIP(r))
 		claimed = append(claimed, taskPayload(task, agent.Name))
+		claimedIDs[task.ID] = true
+	}
+	// Reconnect support: an agent that lost connectivity can ask for the tasks
+	// it already claimed (claimed/running) in addition to new queued work, so
+	// in-flight jobs are resumed instead of being abandoned.
+	resumed := 0
+	if reconnect && len(claimed) < limit {
+		resumable, resumeErr := s.store.ListResumableTasksForAgent(r.Context(), agent.ID, 100)
+		if resumeErr != nil {
+			slog.Error("listing resumable tasks failed", "error", resumeErr)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not list resumable tasks")
+			return
+		}
+		for _, task := range resumable {
+			if len(claimed) >= limit {
+				break
+			}
+			if claimedIDs[task.ID] {
+				continue
+			}
+			claimed = append(claimed, taskPayload(task, agent.Name))
+			claimedIDs[task.ID] = true
+			resumed++
+		}
 	}
 	if len(claimed) > 0 {
 		if err := s.store.TouchAgentLastSeen(r.Context(), agent.ID, now); err != nil {
@@ -774,6 +817,10 @@ func (s *Server) handleAgentTasksClaim(w http.ResponseWriter, r *http.Request) {
 		"tasks": claimed,
 		"count": len(claimed),
 		"skipped_scope": skipped,
+		"reconnect": reconnect,
+		"resumed": resumed,
+		"server_time": now.Format(time.RFC3339),
+		"clock_skew_tolerance_seconds": int64(s.agentClockSkew.Seconds()),
 		"scope": map[string]any{
 			"agent_id":         agent.ID,
 			"allowed_roots":    scope.allowed,
@@ -796,12 +843,26 @@ func (s *Server) handleAgentTaskResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Status string          `json:"status"`
-		Output string          `json:"output"`
-		Result json.RawMessage `json:"result"`
-		Error  string          `json:"error"`
+		Status     string          `json:"status"`
+		Output     string          `json:"output"`
+		Result     json.RawMessage `json:"result"`
+		Error      string          `json:"error"`
+		Timestamp  string          `json:"timestamp"`
+		ClientTime string          `json:"client_time"`
+		AgentTime  string          `json:"agent_time"`
 	}
 	if !readJSONBody(w, r, 1024*1024, &request) {
+		return
+	}
+	timestamp := request.Timestamp
+	if timestamp == "" {
+		timestamp = request.ClientTime
+	}
+	if timestamp == "" {
+		timestamp = request.AgentTime
+	}
+	if clockErr := s.checkAgentClock(r, agent, timestamp); clockErr != nil {
+		s.writeAgentClockError(w, clockErr)
 		return
 	}
 	status := strings.ToLower(strings.TrimSpace(request.Status))
@@ -833,6 +894,32 @@ func (s *Server) handleAgentTaskResult(w http.ResponseWriter, r *http.Request) {
 			"error must be at most 2000 characters")
 		return
 	}
+	// Idempotent result submission: an agent that lost the response after a
+	// successful report can safely resubmit the same terminal status and gets
+	// the stored task back instead of a 409. A conflicting status is still
+	// rejected.
+	if existing, findErr := s.store.FindTask(r.Context(), taskID); findErr == nil {
+		if existing.AgentID != agent.ID {
+			writeError(w, http.StatusNotFound, "not_found", "task not found")
+			return
+		}
+		if existing.Status == store.TaskStatusCompleted || existing.Status == store.TaskStatusFailed {
+			if existing.Status == status {
+				writeOK(w, map[string]any{
+					"task":       taskPayload(existing, agent.Name),
+					"idempotent": true,
+				})
+				return
+			}
+			writeError(w, http.StatusConflict, "task_not_claimable",
+				"task has already finished with a different status")
+			return
+		}
+	} else if !errors.Is(findErr, store.ErrTaskNotFound) {
+		slog.Error("task lookup before result failed", "error", findErr)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not record task result")
+		return
+	}
 	task, err := s.store.FinishTask(r.Context(), taskID, agent.ID, status, request.Output, result, errMsg, s.nowTime())
 	if err != nil {
 		switch {
@@ -841,6 +928,18 @@ func (s *Server) handleAgentTaskResult(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrTaskNotOwned):
 			writeError(w, http.StatusNotFound, "not_found", "task not found")
 		case errors.Is(err, store.ErrTaskInvalidState):
+			// A concurrent request may have finished the task between the
+			// lookup above and FinishTask; re-check for an idempotent retry.
+			if existing, findErr := s.store.FindTask(r.Context(), taskID); findErr == nil &&
+				existing.AgentID == agent.ID &&
+				(existing.Status == store.TaskStatusCompleted || existing.Status == store.TaskStatusFailed) &&
+				existing.Status == status {
+				writeOK(w, map[string]any{
+					"task":       taskPayload(existing, agent.Name),
+					"idempotent": true,
+				})
+				return
+			}
 			writeError(w, http.StatusConflict, "task_not_claimable",
 				"task is not claimed by this agent or has already finished")
 		default:
@@ -856,7 +955,7 @@ func (s *Server) handleAgentTaskResult(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordAuditOrg(r.Context(), "agent:"+agent.Name, event, "task:"+task.ID,
 		task.OrganizationID, clientIP(r))
-	writeOK(w, map[string]any{"task": taskPayload(task, agent.Name)})
+	writeOK(w, map[string]any{"task": taskPayload(task, agent.Name), "idempotent": false})
 }
 
 // handleAgentFSCheck is the agent-facing directory/path authorization endpoint:
@@ -867,10 +966,24 @@ func (s *Server) handleAgentFSCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Path      string `json:"path"`
-		Operation string `json:"operation"`
+		Path       string `json:"path"`
+		Operation  string `json:"operation"`
+		Timestamp  string `json:"timestamp"`
+		ClientTime string `json:"client_time"`
+		AgentTime  string `json:"agent_time"`
 	}
 	if !readJSONBody(w, r, 64*1024, &request) {
+		return
+	}
+	timestamp := request.Timestamp
+	if timestamp == "" {
+		timestamp = request.ClientTime
+	}
+	if timestamp == "" {
+		timestamp = request.AgentTime
+	}
+	if clockErr := s.checkAgentClock(r, agent, timestamp); clockErr != nil {
+		s.writeAgentClockError(w, clockErr)
 		return
 	}
 	path := strings.TrimSpace(request.Path)

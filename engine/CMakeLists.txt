@@ -46,12 +46,15 @@ if(BUILD_TESTING)
   foreach(test_target IN ITEMS
       rh_rules_v2_tests
       rh_metadata_v2_tests
+      rh_metadata_v3_tests
       rh_collector_tests
       rh_automation_tests)
     if(test_target STREQUAL "rh_rules_v2_tests")
       set(test_source tests/test_rules_v2.cpp)
     elseif(test_target STREQUAL "rh_metadata_v2_tests")
       set(test_source tests/test_metadata_v2.cpp)
+    elseif(test_target STREQUAL "rh_metadata_v3_tests")
+      set(test_source tests/test_metadata_v3.cpp)
     elseif(test_target STREQUAL "rh_collector_tests")
       set(test_source tests/test_collector.cpp)
     else()
@@ -66,11 +69,17 @@ if(BUILD_TESTING)
   foreach(extra_test IN ITEMS
       rh_automation_runtime_tests
       rh_safety_tests
-      rh_script_ai_tests)
+      rh_safety_v3_tests
+      rh_script_ai_tests
+      rh_rules_v3_tests)
     if(extra_test STREQUAL "rh_automation_runtime_tests")
       set(extra_source tests/test_automation_runtime.cpp)
     elseif(extra_test STREQUAL "rh_safety_tests")
       set(extra_source tests/test_safety.cpp)
+    elseif(extra_test STREQUAL "rh_safety_v3_tests")
+      set(extra_source tests/test_safety_v3.cpp)
+    elseif(extra_test STREQUAL "rh_rules_v3_tests")
+      set(extra_source tests/test_rules_v3.cpp)
     else()
       set(extra_source tests/test_script_ai.cpp)
     endif()

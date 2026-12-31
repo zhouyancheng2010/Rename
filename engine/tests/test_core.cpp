@@ -2452,3 +2452,249 @@ TEST_CASE("large preview batch plans 2000 files consistently") {
   CHECK(elapsed < 20000);
   CHECK(elapsed2 < 20000);
 }
+
+// ===========================================================================
+// Round 3 (task-36): preview paging / summary responses and compact job views
+// ===========================================================================
+
+namespace rh {
+// Defined in local_hub.cpp (also declared in main.cpp); the HTTP layer uses it
+// to select the compact job view for control endpoints and summary polling.
+void SetJobResponseSummary(bool summary);
+}  // namespace rh
+
+namespace {
+
+// Sets the compact job view for the current scope (restored to full on exit).
+struct JobSummaryScope {
+  explicit JobSummaryScope(bool summary) {
+    rh::SetJobResponseSummary(summary);
+  }
+  ~JobSummaryScope() { rh::SetJobResponseSummary(false); }
+};
+
+}  // namespace
+
+TEST_CASE("paged preview windows match a full plan and keep global rule indexes") {
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"paged-preview";
+  std::filesystem::create_directories(folder);
+  std::vector<std::string> paths;
+  for (int i = 1; i <= 12; ++i) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "scan-%02d.pdf", i);
+    paths.push_back(
+        PathToUtf8(WriteFile(folder, Utf8ToPath(name).wstring(), "x")));
+  }
+  LocalHub hub(PathToUtf8(temp.path / L"paged-data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = paths;
+  // Numbering uses the batch item index; a paged window must produce the same
+  // names as the same slice of a full-batch plan.
+  request["rules"] = json::parse(
+      R"([{"type":"numbering","start":1,"step":1,"padding":2,"separator":"-","position":"prefix"}])");
+  int status = 200;
+  const json full = hub.Preview(request, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(full["ok"].get<bool>());
+  CHECK(full["data"]["total"].get<int>() == 12);
+  CHECK(full["data"]["planned"].get<int>() == 12);
+  CHECK(full["data"]["offset"].get<int>() == 0);
+  CHECK(full["data"]["has_more"].get<bool>() == false);
+  CHECK(full["data"]["partial"].get<bool>() == false);
+  CHECK(full["data"]["items"].size() == 12);
+  CHECK(full["data"]["summary"]["ready"].get<int>() == 12);
+
+  std::vector<std::string> windowNames;
+  int offset = 0;
+  int pages = 0;
+  while (offset < 12) {
+    json paged = request;
+    paged["offset"] = offset;
+    paged["limit"] = 5;
+    const json window = hub.Preview(paged, status, code, message);
+    REQUIRE(status == 200);
+    REQUIRE(window["ok"].get<bool>());
+    ++pages;
+    const int planned = window["data"]["planned"].get<int>();
+    CHECK(planned == (12 - offset < 5 ? 12 - offset : 5));
+    CHECK(window["data"]["offset"].get<int>() == offset);
+    CHECK(window["data"]["total"].get<int>() == 12);
+    CHECK(window["data"]["next_offset"].get<int>() == offset + planned);
+    CHECK(window["data"]["has_more"].get<bool>() == (offset + planned < 12));
+    CHECK(window["data"]["partial"].get<bool>() == true);
+    CHECK(window["data"]["items"].size() == static_cast<std::size_t>(planned));
+    CHECK(window["data"]["summary"]["ready"].get<int>() == planned);
+    for (std::size_t i = 0; i < window["data"]["items"].size(); ++i) {
+      const auto& item = window["data"]["items"][i];
+      CHECK(item["index"].get<int>() == offset + static_cast<int>(i));
+      CHECK(item["new_name"].get<std::string>() ==
+            full["data"]["items"][static_cast<std::size_t>(offset) + i]
+                ["new_name"]
+                    .get<std::string>());
+      CHECK(item["status"].get<std::string>() == "ready");
+      windowNames.push_back(item["new_name"].get<std::string>());
+    }
+    offset += planned;
+  }
+  CHECK(pages == 3);
+  REQUIRE(windowNames.size() == 12);
+  CHECK(windowNames.front() == "01-scan-01.pdf");
+  CHECK(windowNames.back() == "12-scan-12.pdf");
+
+  // A window beyond the end is empty and complete.
+  json beyond = request;
+  beyond["offset"] = 99;
+  const json empty = hub.Preview(beyond, status, code, message);
+  REQUIRE(status == 200);
+  CHECK(empty["data"]["items"].empty());
+  CHECK(empty["data"]["planned"].get<int>() == 0);
+  CHECK(empty["data"]["has_more"].get<bool>() == false);
+
+  // summary=1 keeps counts and window metadata but omits the rows.
+  json summaryRequest = request;
+  summaryRequest["limit"] = 5;
+  summaryRequest["summary"] = true;
+  const json summaryOnly = hub.Preview(summaryRequest, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(summaryOnly["ok"].get<bool>());
+  CHECK(summaryOnly["data"]["items"].empty());
+  CHECK(summaryOnly["data"]["items_omitted"].get<bool>());
+  CHECK(summaryOnly["data"]["summary"]["ready"].get<int>() == 5);
+  CHECK(summaryOnly["data"]["total"].get<int>() == 12);
+  CHECK(summaryOnly["data"]["has_more"].get<bool>());
+}
+
+TEST_CASE("control responses return compact job views without item rows") {
+  SetItemDelay(60);
+  TempDirectory temp;
+  const std::filesystem::path folder = temp.path / L"compact-job";
+  std::filesystem::create_directories(folder);
+  json paths = json::array();
+  for (int i = 1; i <= 20; ++i) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%03d-item%d.txt", i, i);
+    paths.push_back(
+        PathToUtf8(WriteFile(folder, Utf8ToPath(name).wstring(), "data")));
+  }
+  LocalHub hub(PathToUtf8(temp.path / L"compact-data"));
+  std::string code;
+  std::string message;
+  REQUIRE(hub.Init(code, message));
+
+  json request;
+  request["paths"] = paths;
+  request["rules"] = json::parse(
+      R"([{"type":"strip_prefix","pattern":"^[0-9]+[-_ ]+"}])");
+  request["async"] = true;
+  const json accepted = SubmitAsync(hub, request);
+  REQUIRE(accepted["ok"].get<bool>());
+  const std::string jobId = accepted["data"]["id"].get<std::string>();
+  // The queue response keeps the full job unless ?summary=1 is requested.
+  CHECK(accepted["data"]["items"].size() == 20);
+  CHECK_FALSE(accepted["data"].contains("items_omitted"));
+
+  int status = 200;
+  {
+    JobSummaryScope compact(true);
+
+    // pause -> compact job
+    const json paused = hub.PauseJob(jobId, status, code, message);
+    REQUIRE(status == 200);
+    REQUIRE(paused["ok"].get<bool>());
+    CHECK(paused["data"]["items"].empty());
+    CHECK(paused["data"]["items_omitted"].get<bool>());
+    CHECK(paused["data"]["item_count"].get<int>() == 20);
+    CHECK(paused["data"]["progress"]["total"].get<int>() == 20);
+    const std::string pauseState = paused["data"]["state"].get<std::string>();
+    CHECK((pauseState == "paused" || pauseState == "running"));
+    CHECK(paused.dump().size() < 4096);
+
+    // Summary polling: Job() returns the compact view too.
+    const json stopped = PollJob(hub, jobId, [](const json& job) {
+      return job["state"] == "paused";
+    });
+    REQUIRE(stopped["ok"].get<bool>());
+    CHECK(stopped["data"]["state"] == "paused");
+    CHECK(stopped["data"]["items"].empty());
+    CHECK(stopped["data"]["items_omitted"].get<bool>());
+    const int doneAtPause = stopped["data"]["summary"]["done"].get<int>();
+    CHECK(doneAtPause < 20);
+    CHECK(stopped["data"]["summary"]["pending"].get<int>() == 20 - doneAtPause);
+
+    // resume -> compact job
+    const json resumed = hub.ResumeJob(jobId, status, code, message);
+    REQUIRE(status == 200);
+    REQUIRE(resumed["ok"].get<bool>());
+    CHECK(resumed["data"]["items"].empty());
+    CHECK(resumed["data"]["items_omitted"].get<bool>());
+
+    // cancel -> compact job; pending items become cancelled.
+    const json cancelled = hub.CancelJob(jobId, status, code, message);
+    REQUIRE(status == 200);
+    REQUIRE(cancelled["ok"].get<bool>());
+    CHECK(cancelled["data"]["items"].empty());
+    CHECK(cancelled["data"]["items_omitted"].get<bool>());
+    CHECK(cancelled["data"]["item_count"].get<int>() == 20);
+    CHECK(cancelled["data"]["summary"].contains("cancelled"));
+    CHECK(cancelled["data"]["can_retry"].get<bool>());
+    CHECK(cancelled.dump().size() < 4096);
+
+    const json cancelledFinal = PollJob(hub, jobId, [](const json& job) {
+      return job["state"] == "cancelled";
+    });
+    REQUIRE(cancelledFinal["ok"].get<bool>());
+    CHECK(cancelledFinal["data"]["state"] == "cancelled");
+    CHECK(cancelledFinal["data"]["items"].empty());
+    CHECK(cancelledFinal["data"]["summary"]["cancelled"].get<int>() > 0);
+    CHECK(cancelledFinal["data"]["summary"]["done"].get<int>() +
+              cancelledFinal["data"]["summary"]["cancelled"].get<int>() == 20);
+
+    // retry -> compact job, then completes.
+    const json retried = hub.RetryJob(jobId, status, code, message);
+    REQUIRE(status == 200);
+    REQUIRE(retried["ok"].get<bool>());
+    CHECK(retried["data"]["items"].empty());
+    CHECK(retried["data"]["items_omitted"].get<bool>());
+    const json finished = PollJob(hub, jobId, IsTerminalJob);
+    REQUIRE(finished["ok"].get<bool>());
+    CHECK(finished["data"]["state"] == "succeeded");
+    CHECK(finished["data"]["items"].empty());
+    CHECK(finished["data"]["summary"]["done"].get<int>() == 20);
+
+    // A 409 control error embeds the compact job, not the full item array.
+    const json rejected = hub.CancelJob(jobId, status, code, message);
+    CHECK(status == 409);
+    CHECK(rejected["code"] == "invalid_state");
+    REQUIRE(rejected.contains("data"));
+    CHECK(rejected["data"]["items"].empty());
+    CHECK(rejected["data"]["items_omitted"].get<bool>());
+    CHECK(rejected.dump().size() < 4096);
+
+    // Undo also honours the compact switch (HTTP ?summary=1).
+    const json undone = hub.Undo(jobId, status, code, message);
+    REQUIRE(status == 200);
+    REQUIRE(undone["ok"].get<bool>());
+    CHECK(undone["data"]["state"] == "undone");
+    CHECK(undone["data"]["items"].empty());
+    CHECK(undone["data"]["items_omitted"].get<bool>());
+    CHECK(undone["data"]["item_count"].get<int>() == 20);
+  }
+
+  // Without the switch, control responses keep the full item array (the
+  // in-process default and the HTTP ?summary=0 behaviour).
+  status = 200;
+  const json fullJob = hub.Job(jobId, status, code, message);
+  REQUIRE(status == 200);
+  REQUIRE(fullJob["ok"].get<bool>());
+  CHECK(fullJob["data"]["items"].size() == 20);
+  CHECK_FALSE(fullJob["data"].contains("items_omitted"));
+  CHECK(fullJob["data"]["item_count"].get<int>() == 20);
+  CHECK(fullJob["data"]["summary"]["undone"].get<int>() == 20);
+  CHECK(fullJob.dump().size() > 6000);
+  SetItemDelay(0);
+}

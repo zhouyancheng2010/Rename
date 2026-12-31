@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"renamehub.local/control-plane/internal/approval"
 	"renamehub.local/control-plane/internal/store"
@@ -245,6 +246,32 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// --- automatic safety backup of the current metadata -------------------
+	// Enter the maintenance window: from here until the restore finishes,
+	// every mutating request other than this restore is rejected with 503
+	// maintenance_mode, so no concurrent write can interleave with the
+	// destructive transaction. Read-only requests stay available for
+	// monitoring. Only one restore may run at a time.
+	if !s.restoreMu.TryLock() {
+		writeError(w, http.StatusConflict, "restore_in_progress",
+			"another backup restore is already in progress")
+		return
+	}
+	defer s.restoreMu.Unlock()
+	if !s.beginMaintenance("backup_restore:" + record.ID) {
+		writeError(w, http.StatusConflict, "restore_in_progress",
+			"another backup restore is already in progress")
+		return
+	}
+	maintenanceStartedAt := s.nowTime()
+	s.recordAudit(r.Context(), actor.Name, "maintenance_window_started", "backup:"+record.ID, ip)
+	maintenanceClosed := false
+	defer func() {
+		if !maintenanceClosed {
+			_, _, _ = s.endMaintenance()
+			s.recordAudit(r.Context(), actor.Name, "maintenance_window_ended", "backup:"+record.ID, ip)
+		}
+	}()
+
 	safety, err := s.performBackup(r.Context(), actor.Name, "pre-restore safety backup for "+record.ID, ip)
 	if err != nil {
 		slog.Error("pre-restore safety backup failed", "error", err)
@@ -271,6 +298,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	chain, chainErr := s.store.VerifyAuditChain(r.Context())
 	chainValid := chainErr == nil && chain.Valid
 	s.recordAudit(r.Context(), actor.Name, "backup_restored", "backup:"+record.ID, ip)
+	_, _, maintenanceEndedAt := s.endMaintenance()
+	maintenanceClosed = true
+	s.recordAudit(r.Context(), actor.Name, "maintenance_window_ended", "backup:"+record.ID, ip)
 	writeOK(w, map[string]any{
 		"restored":              true,
 		"backup_id":             record.ID,
@@ -283,6 +313,15 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		"audit_chain_preserved": true,
 		"audit_chain_valid":     chainValid,
 		"restored_at":           formatTime(result.RestoredAt),
+		"maintenance": map[string]any{
+			"window":       "backup_restore",
+			"started_at":   maintenanceStartedAt.UTC().Format(time.RFC3339),
+			"ended_at":     maintenanceEndedAt.UTC().Format(time.RFC3339),
+			"duration_ms":  maintenanceEndedAt.Sub(maintenanceStartedAt).Milliseconds(),
+			"writes_blocked": true,
+			"active":       false,
+			"note":         "mutating requests other than this restore were rejected with 503 maintenance_mode during the window",
+		},
 		"note":                  "only metadata tables were restored; audit events (login_events) were not modified and the pre-restore safety backup can be used to roll back",
 	})
 }

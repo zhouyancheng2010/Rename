@@ -28,6 +28,20 @@ export function errorText(error: unknown): string {
     if (error.code === "invalid_filters" && error.message) {
       return t("utils.invalidFilters", { detail: error.message });
     }
+    // RULE-016: imported name tables report a stable code plus a detail
+    // message (line number, duplicate key, ...). Show both so the user can
+    // find the offending row in the imported file.
+    if (
+      (error.code.startsWith("name_map_") ||
+        error.code.startsWith("name_list_") ||
+        error.code.startsWith("name_import_")) &&
+      error.message
+    ) {
+      return t("utils.invalidImport", {
+        reason: describeCode(error.code),
+        detail: error.message,
+      });
+    }
     return describeCode(error.code, error.message);
   }
   if (error instanceof Error) {

@@ -31,6 +31,9 @@ func (s *fakeStore) ensureIdentity() {
 	if s.webauthn == nil {
 		s.webauthn = map[string][]store.WebAuthnCredential{}
 	}
+	if s.webauthnChallenges == nil {
+		s.webauthnChallenges = map[string]store.WebAuthnChallenge{}
+	}
 }
 
 /* ------------------------------- SSO state -------------------------------- */
@@ -119,16 +122,6 @@ func (s *fakeStore) DeleteMFARecoveryCodes(_ context.Context, userID string) err
 	s.ensureIdentity()
 	delete(s.recoveryCodes, userID)
 	return nil
-}
-
-/* -------------------------------- WebAuthn -------------------------------- */
-
-func (s *fakeStore) ListWebAuthnCredentials(_ context.Context, userID string) ([]store.WebAuthnCredential, error) {
-	s.ensureIdentity()
-	credentials := s.webauthn[userID]
-	result := make([]store.WebAuthnCredential, len(credentials))
-	copy(result, credentials)
-	return result, nil
 }
 
 /* --------------------------- organizations lifecycle ---------------------- */
@@ -307,6 +300,15 @@ func (s *fakeStore) LicenseUsage(context.Context) (store.LicenseUsage, error) {
 // by the PostgreSQL integration tests.
 func (s *fakeStore) RestoreMetadata(_ context.Context, tables map[string]json.RawMessage, preserveSessionTokenHash string, now time.Time) (store.RestoreResult, error) {
 	s.ensureEnterprise()
+	if s.restoreEntered != nil {
+		s.restoreEntered <- struct{}{}
+	}
+	if s.restoreRelease != nil {
+		<-s.restoreRelease
+	}
+	if s.restoreErr != nil {
+		return store.RestoreResult{}, s.restoreErr
+	}
 	result := store.RestoreResult{
 		Tables:              map[string]int{},
 		AuditChainPreserved: true,

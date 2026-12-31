@@ -172,24 +172,24 @@ func (s *Server) resolveSSOUser(ctx context.Context, r *http.Request, providerTy
 		slog.Warn("sso account not provisioned", "provider", providerType, "username", username)
 		return store.User{}, ssoErrAccountAbsent
 	}
-	// Enforce the seat limit before auto-provisioning a new account.
-	state, licenseErr := s.loadLicenseState(ctx)
+	// Enforce the seat limit before auto-provisioning a new account. The
+	// pre-check gives an early, audited rejection; CreateUserLimited below
+	// re-checks atomically inside the insert transaction so concurrent OIDC,
+	// SAML, LDAP and local provisioning cannot overshoot the seat limit.
+	seatLimit, licenseErr := s.licenseSeatLimit(ctx)
 	if licenseErr != nil {
 		slog.Error("license state lookup failed during sso provisioning", "error", licenseErr)
 		return store.User{}, ssoErrFailed
 	}
-	if state.Present && state.Valid {
-		limit := licenseLimits(state)["seats"]
-		if limit > 0 {
-			usage, usageErr := s.store.LicenseUsage(ctx)
-			if usageErr != nil {
-				slog.Error("license usage lookup failed during sso provisioning", "error", usageErr)
-				return store.User{}, ssoErrFailed
-			}
-			if usage.Seats >= limit {
-				s.recordAuditOrg(ctx, "sso", "license_limit_denied", "license:"+state.Doc.LicenseID, "", clientIP(r))
-				return store.User{}, ssoErrLicenseLimit
-			}
+	if seatLimit > 0 {
+		usage, usageErr := s.store.LicenseUsage(ctx)
+		if usageErr != nil {
+			slog.Error("license usage lookup failed during sso provisioning", "error", usageErr)
+			return store.User{}, ssoErrFailed
+		}
+		if usage.Seats >= seatLimit {
+			s.recordLicenseSeatDenied(ctx, r, providerType)
+			return store.User{}, ssoErrLicenseLimit
 		}
 	}
 	role := strings.ToLower(strings.TrimSpace(defaultRole))
@@ -208,8 +208,12 @@ func (s *Server) resolveSSOUser(ctx context.Context, r *http.Request, providerTy
 		slog.Error("sso password hash failed", "error", hashErr)
 		return store.User{}, ssoErrFailed
 	}
-	created, createErr := s.store.CreateUser(ctx, username, displayName, role, passwordHash)
+	created, createErr := s.store.CreateUserLimited(ctx, username, displayName, role, passwordHash, seatLimit)
 	if createErr != nil {
+		if errors.Is(createErr, store.ErrSeatLimitExceeded) {
+			s.recordLicenseSeatDenied(ctx, r, providerType)
+			return store.User{}, ssoErrLicenseLimit
+		}
 		// A concurrent login may have provisioned the same account.
 		if existing, findErr := s.store.FindUserByName(ctx, username); findErr == nil {
 			return existing, ""
@@ -220,6 +224,21 @@ func (s *Server) resolveSSOUser(ctx context.Context, r *http.Request, providerTy
 	s.recordAudit(ctx, "sso", "user_sso_provisioned", "user:"+created.ID, clientIP(r))
 	s.recordAudit(ctx, created.Name, "sso_account_linked", "provider:"+providerType, clientIP(r))
 	return created, ""
+}
+
+// recordLicenseSeatDenied writes the same audit event for every account
+// provisioning path that is rejected by the license seat limit.
+func (s *Server) recordLicenseSeatDenied(ctx context.Context, r *http.Request, providerType string) {
+	state, err := s.loadLicenseState(ctx)
+	licenseID := ""
+	if err == nil && state != nil && state.Present {
+		licenseID = state.Doc.LicenseID
+	}
+	actor := "sso"
+	if providerType != "" {
+		actor = providerType
+	}
+	s.recordAuditOrg(ctx, actor, "license_limit_denied", "license:"+licenseID, "", clientIP(r))
 }
 
 func (s *Server) issueSSOExchangeCode(ctx context.Context, r *http.Request, providerType string, user store.User) (string, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +32,9 @@ var (
 	// ErrRegistrationCodeInvalid is returned when a registration code is
 	// unknown, expired, already used, or belongs to a revoked agent.
 	ErrRegistrationCodeInvalid = errors.New("registration code is invalid")
+	// ErrAgentMTLSFingerprintInUse is returned when a client certificate
+	// fingerprint is already bound to another active agent.
+	ErrAgentMTLSFingerprintInUse = errors.New("mtls fingerprint is already bound to another agent")
 )
 
 // Agent is the persisted agent model. Secret digests are intentionally not
@@ -53,12 +57,21 @@ type Agent struct {
 	LastSeenAt                *time.Time
 	RevokedAt                 *time.Time
 	RevokedBy                 string
+	// MTLS binding: the SHA-256 fingerprint (lowercase hex) of the client
+	// certificate bound to the agent, its subject and SANs, and when it was
+	// bound. Empty fingerprint means the agent authenticates with its bearer
+	// token only (unless RH_AGENT_MTLS_REQUIRED forbids that).
+	MTLSFingerprint string
+	MTLSSubject     string
+	MTLSSAN         []string
+	MTLSBoundAt     *time.Time
 }
 
 const agentColumns = `id, name, description, status, registration_code_prefix,
 	registration_code_expires_at, registration_code_used_at, token_prefix,
 	created_by, owner_user_id, path_scopes, registered_roots,
-	created_at, registered_at, last_seen_at, revoked_at, revoked_by`
+	created_at, registered_at, last_seen_at, revoked_at, revoked_by,
+	mtls_fingerprint, mtls_subject, mtls_san, mtls_bound_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -66,7 +79,7 @@ type rowScanner interface {
 
 func scanAgent(row rowScanner) (Agent, error) {
 	var agent Agent
-	var pathScopesJSON, registeredRootsJSON []byte
+	var pathScopesJSON, registeredRootsJSON, mtlsSANJSON []byte
 	err := row.Scan(
 		&agent.ID,
 		&agent.Name,
@@ -85,12 +98,17 @@ func scanAgent(row rowScanner) (Agent, error) {
 		&agent.LastSeenAt,
 		&agent.RevokedAt,
 		&agent.RevokedBy,
+		&agent.MTLSFingerprint,
+		&agent.MTLSSubject,
+		&mtlsSANJSON,
+		&agent.MTLSBoundAt,
 	)
 	if err != nil {
 		return Agent{}, err
 	}
 	agent.PathScopes = decodeStringArray(pathScopesJSON)
 	agent.RegisteredRoots = decodeStringArray(registeredRootsJSON)
+	agent.MTLSSAN = decodeStringArray(mtlsSANJSON)
 	return agent, nil
 }
 
@@ -126,6 +144,9 @@ type AgentCreateInput struct {
 	RegistrationCodeHash      string
 	RegistrationCodePrefix    string
 	RegistrationExpiresAt     time.Time
+	// MTLSFingerprint optionally pre-binds an expected client certificate
+	// fingerprint (SHA-256 hex) at agent creation time.
+	MTLSFingerprint string
 }
 
 // CreateAgent stores a pending agent and the digest/prefix of its one-time
@@ -151,19 +172,67 @@ func (s *Store) CreateAgentWithOptions(ctx context.Context, input AgentCreateInp
 	agent, err := scanAgent(s.pool.QueryRow(ctx,
 		`INSERT INTO agents(id, name, description, status, registration_code_hash,
 		                    registration_code_prefix, registration_code_expires_at, created_by,
-		                    owner_user_id, path_scopes, registered_roots)
-		 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, '[]'::jsonb)
+		                    owner_user_id, path_scopes, registered_roots, mtls_fingerprint)
+		 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, '[]'::jsonb, $11)
 		 RETURNING `+agentColumns,
 		id, input.Name, input.Description, AgentStatusPending, input.RegistrationCodeHash,
 		input.RegistrationCodePrefix, input.RegistrationExpiresAt.UTC(), input.CreatedBy,
-		input.OwnerUserID, encodeStringArray(input.PathScopes),
+		input.OwnerUserID, encodeStringArray(input.PathScopes), strings.ToLower(strings.TrimSpace(input.MTLSFingerprint)),
 	))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "agents_name_key" {
 			return Agent{}, ErrAgentNameExists
 		}
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "agents_mtls_fingerprint_idx" {
+			return Agent{}, ErrAgentMTLSFingerprintInUse
+		}
 		return Agent{}, fmt.Errorf("create agent: %w", err)
+	}
+	return agent, nil
+}
+
+// BindAgentMTLS records the client certificate bound to an agent. It is called
+// after a successful registration when the agent presented a verified client
+// certificate. The fingerprint is stored as lowercase hex SHA-256.
+func (s *Store) BindAgentMTLS(ctx context.Context, agentID, fingerprint, subject string, sans []string, now time.Time) (Agent, error) {
+	fingerprint = strings.ToLower(strings.TrimSpace(fingerprint))
+	if fingerprint == "" {
+		return Agent{}, errors.New("mtls fingerprint is required")
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`UPDATE agents
+		 SET mtls_fingerprint = $2, mtls_subject = $3, mtls_san = $4::jsonb, mtls_bound_at = $5
+		 WHERE id = $1
+		 RETURNING `+agentColumns,
+		agentID, fingerprint, subject, encodeStringArray(sans), now))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrAgentNotFound
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "agents_mtls_fingerprint_idx" {
+			return Agent{}, ErrAgentMTLSFingerprintInUse
+		}
+		return Agent{}, fmt.Errorf("bind agent mtls: %w", err)
+	}
+	return agent, nil
+}
+
+// ClearAgentMTLS removes the client certificate binding from an agent. The
+// agent can then re-register or be re-bound by an administrator.
+func (s *Store) ClearAgentMTLS(ctx context.Context, agentID string) (Agent, error) {
+	agent, err := scanAgent(s.pool.QueryRow(ctx,
+		`UPDATE agents
+		 SET mtls_fingerprint = '', mtls_subject = '', mtls_san = '[]'::jsonb, mtls_bound_at = NULL
+		 WHERE id = $1
+		 RETURNING `+agentColumns, agentID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Agent{}, ErrAgentNotFound
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("clear agent mtls: %w", err)
 	}
 	return agent, nil
 }

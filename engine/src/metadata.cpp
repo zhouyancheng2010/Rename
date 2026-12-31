@@ -1,6 +1,7 @@
 #include "renamehub/metadata.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -182,24 +183,6 @@ std::string XmlUnescape(const std::string& value) {
     index = end;
   }
   return output;
-}
-
-std::string ReadXmlTag(const std::string& xml, const std::string& tag) {
-  const std::string open = "<" + tag;
-  std::size_t start = xml.find(open);
-  if (start == std::string::npos) {
-    return {};
-  }
-  start = xml.find('>', start + open.size());
-  if (start == std::string::npos) {
-    return {};
-  }
-  const std::string close = "</" + tag + ">";
-  const std::size_t end = xml.find(close, start + 1);
-  if (end == std::string::npos) {
-    return {};
-  }
-  return XmlUnescape(xml.substr(start + 1, end - start - 1));
 }
 
 std::string WideToUtf8(const wchar_t* text, int length) {
@@ -452,70 +435,258 @@ void ReadImageMetadata(const FsPath& path, MetadataInfo& out) {
 }
 #endif
 
+// Low-level helpers defined later in this file; forward declared here because
+// the PDF and OOXML readers below use them before their definition.
+std::uint16_t ReadU16BE(std::string_view data, std::size_t offset);
+std::uint16_t ReadU16LE(std::string_view data, std::size_t offset);
+std::uint32_t ReadU32BE(std::string_view data, std::size_t offset);
+std::uint32_t ReadU32LE(std::string_view data, std::size_t offset);
+std::uint64_t ReadU64BE(std::string_view data, std::size_t offset);
+std::uint64_t ReadU64LE(std::string_view data, std::size_t offset);
+bool ReadStreamExact(std::istream& input, void* buffer, std::size_t count);
+bool ReadFileAt(const FsPath& path, std::uint64_t offset, std::uint64_t length,
+                std::string& out);
+bool ReadFileHead(const FsPath& path, std::size_t maxBytes, std::string& out);
+
+// ---------------------------------------------------------------------------
+// PDF Info dictionary (META-002)
+// ---------------------------------------------------------------------------
+//
+// Scope and limits:
+//   * Files up to 32 MiB are read into memory; larger files are skipped.
+//   * The Info dictionary is located through the trailer /Info reference (or a
+//     cross-reference stream dictionary), with a fallback to an unambiguous
+//     top-level object dictionary carrying Info keys for minimal PDFs that
+//     have no trailer.
+//   * Only uncompressed top-level object dictionaries are inspected. Object
+//     streams (/Type /ObjStm) and compressed cross-reference streams are not
+//     inflated, so an Info dictionary stored inside them is not read.
+//   * Info values must be direct literal or hex strings; indirect string
+//     values (e.g. /Title 9 0 R) are not resolved.
+//   * An /Encrypt entry in a trailer, a cross-reference stream dictionary or
+//     any top-level dictionary marks the document as encrypted. Encrypted
+//     documents are never decrypted: all metadata fields stay empty and
+//     `encrypted` is set.
+//   * Literal strings support nested parentheses, backslash escapes, octal
+//     escapes and line continuations; hex strings and PDFDocEncoding,
+//     UTF-16BE (BOM) and UTF-16LE (BOM, non-standard but common) text are
+//     decoded. Individual values are capped at 64 KiB.
+
+constexpr std::size_t kPdfMaxFileBytes = 32u * 1024u * 1024u;
+constexpr std::size_t kPdfMaxStringBytes = 64u * 1024u;
+
+std::uint32_t PdfDocEncodingCodePoint(unsigned char value) {
+  static const std::uint16_t kTable[32] = {
+      0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044,
+      0x2039, 0x203A, 0x2212, 0x2030, 0x201E, 0x201C, 0x201D, 0x2018,
+      0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x0141, 0x0152, 0x0160,
+      0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD};
+  return kTable[value - 0x80];
+}
+
 std::string DecodePdfBytes(const std::string& bytes) {
+  std::string output;
   if (bytes.size() >= 2 &&
       static_cast<unsigned char>(bytes[0]) == 0xFE &&
       static_cast<unsigned char>(bytes[1]) == 0xFF) {
-    std::string output;
+    // UTF-16BE with BOM (ISO 32000 text string).
+    output.reserve(bytes.size());
     for (std::size_t index = 2; index + 1 < bytes.size(); index += 2) {
       const std::uint32_t code =
           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[index]))
            << 8) |
           static_cast<unsigned char>(bytes[index + 1]);
-      if (code < 0x80) {
-        output.push_back(static_cast<char>(code));
-      } else if (code < 0x800) {
-        output.push_back(static_cast<char>(0xC0 | (code >> 6)));
-        output.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+      AppendUtf8CodePoint(code, output);
+    }
+  } else if (bytes.size() >= 2 &&
+             static_cast<unsigned char>(bytes[0]) == 0xFF &&
+             static_cast<unsigned char>(bytes[1]) == 0xFE) {
+    // UTF-16LE with BOM: not permitted by ISO 32000, but emitted by some
+    // non-conforming writers. Decoded best effort.
+    output.reserve(bytes.size());
+    for (std::size_t index = 2; index + 1 < bytes.size(); index += 2) {
+      const std::uint32_t code =
+          static_cast<unsigned char>(bytes[index]) |
+          (static_cast<std::uint32_t>(
+               static_cast<unsigned char>(bytes[index + 1]))
+           << 8);
+      AppendUtf8CodePoint(code, output);
+    }
+  } else {
+    // PDFDocEncoding: 0x80-0x9F and 0xA0 (Euro) are special; the remaining
+    // high bytes match ISO-8859-1.
+    output.reserve(bytes.size() * 2);
+    for (const char character : bytes) {
+      const unsigned char value = static_cast<unsigned char>(character);
+      if (value < 0x80) {
+        output.push_back(character);
+      } else if (value <= 0x9F) {
+        AppendUtf8CodePoint(PdfDocEncodingCodePoint(value), output);
+      } else if (value == 0xA0) {
+        AppendUtf8CodePoint(0x20AC, output);
       } else {
-        output.push_back(static_cast<char>(0xE0 | (code >> 12)));
-        output.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-        output.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        AppendUtf8CodePoint(value, output);
       }
     }
-    return output;
   }
-  // Treat other PDF strings as Latin-1; this keeps ASCII and common Western
-  // metadata readable even without a full PDFDocEncoding table.
-  std::string output;
-  output.reserve(bytes.size());
-  for (const char character : bytes) {
-    const unsigned char value = static_cast<unsigned char>(character);
-    if (value < 0x80) {
-      output.push_back(character);
-    } else {
-      output.push_back(static_cast<char>(0xC0 | (value >> 6)));
-      output.push_back(static_cast<char>(0x80 | (value & 0x3F)));
-    }
+  while (!output.empty() && output.back() == '\0') {
+    output.pop_back();
   }
   return output;
 }
 
-bool ParsePdfLiteral(const std::string& text, std::size_t start,
-                     std::string& out) {
+bool PdfIsWhitespace(char character) {
+  return character == '\0' || character == '\t' || character == '\n' ||
+         character == '\f' || character == '\r' || character == ' ';
+}
+
+bool PdfIsDelimiter(char character) {
+  return PdfIsWhitespace(character) || character == '(' || character == ')' ||
+         character == '<' || character == '>' || character == '[' ||
+         character == ']' || character == '{' || character == '}' ||
+         character == '/' || character == '%';
+}
+
+void PdfSkipSpaceAndComments(std::string_view data, std::size_t& pos) {
+  while (pos < data.size()) {
+    if (PdfIsWhitespace(data[pos])) {
+      ++pos;
+      continue;
+    }
+    if (data[pos] == '%') {
+      while (pos < data.size() && data[pos] != '\n' && data[pos] != '\r') {
+        ++pos;
+      }
+      continue;
+    }
+    break;
+  }
+}
+
+bool PdfReadRegularToken(std::string_view data, std::size_t& pos,
+                         std::string& token) {
+  token.clear();
+  while (pos < data.size() && !PdfIsDelimiter(data[pos])) {
+    token.push_back(data[pos]);
+    ++pos;
+  }
+  return !token.empty();
+}
+
+bool PdfReadName(std::string_view data, std::size_t& pos, std::string& name) {
+  name.clear();
+  if (pos >= data.size() || data[pos] != '/') {
+    return false;
+  }
+  ++pos;
+  const auto hexValue = [](char character) -> int {
+    if (character >= '0' && character <= '9') return character - '0';
+    if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+    if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+    return -1;
+  };
+  while (pos < data.size() && !PdfIsDelimiter(data[pos])) {
+    const char character = data[pos++];
+    if (character == '#' && pos + 1 < data.size()) {
+      const int high = hexValue(data[pos]);
+      const int low = hexValue(data[pos + 1]);
+      if (high >= 0 && low >= 0) {
+        name.push_back(static_cast<char>((high << 4) | low));
+        pos += 2;
+        continue;
+      }
+    }
+    name.push_back(character);
+  }
+  return true;
+}
+
+bool PdfParseIntegerToken(std::string_view token, long long& out) {
+  if (token.empty()) {
+    return false;
+  }
+  std::size_t index = 0;
+  bool negative = false;
+  if (token[index] == '+' || token[index] == '-') {
+    negative = token[index] == '-';
+    ++index;
+  }
+  if (index >= token.size()) {
+    return false;
+  }
+  unsigned long long value = 0;
+  for (; index < token.size(); ++index) {
+    if (token[index] < '0' || token[index] > '9') {
+      return false;
+    }
+    if (value > 1000000000000ull) {
+      return false;
+    }
+    value = value * 10 + static_cast<unsigned long long>(token[index] - '0');
+  }
+  out = negative ? -static_cast<long long>(value)
+                 : static_cast<long long>(value);
+  return true;
+}
+
+bool PdfReadInteger(std::string_view data, std::size_t& pos, long long& out) {
+  const std::size_t save = pos;
+  PdfSkipSpaceAndComments(data, pos);
+  std::string token;
+  if (!PdfReadRegularToken(data, pos, token) ||
+      !PdfParseIntegerToken(token, out)) {
+    pos = save;
+    return false;
+  }
+  return true;
+}
+
+bool PdfReadKeyword(std::string_view data, std::size_t& pos,
+                    std::string_view keyword) {
+  const std::size_t save = pos;
+  PdfSkipSpaceAndComments(data, pos);
+  if (pos + keyword.size() > data.size() ||
+      data.compare(pos, keyword.size(), keyword) != 0) {
+    pos = save;
+    return false;
+  }
+  const std::size_t after = pos + keyword.size();
+  if (after < data.size() && !PdfIsDelimiter(data[after])) {
+    pos = save;
+    return false;
+  }
+  pos = after;
+  return true;
+}
+
+bool ParsePdfLiteral(std::string_view text, std::size_t start,
+                     std::string& out, std::size_t& next) {
+  out.clear();
   if (start >= text.size() || text[start] != '(') {
     return false;
   }
   int depth = 1;
   std::size_t index = start + 1;
   std::string bytes;
+  bytes.reserve(std::min<std::size_t>(text.size() - start, 256));
   while (index < text.size() && depth > 0) {
     const char character = text[index];
-    if (character == '\\' && index + 1 < text.size()) {
+    if (character == '\\') {
+      if (index + 1 >= text.size()) {
+        return false;
+      }
       const char escaped = text[index + 1];
-      if (escaped == 'n') {
-        bytes.push_back('\n');
-      } else if (escaped == 'r') {
-        bytes.push_back('\r');
-      } else if (escaped == 't') {
-        bytes.push_back('\t');
-      } else if (escaped == 'b') {
-        bytes.push_back('\b');
-      } else if (escaped == 'f') {
-        bytes.push_back('\f');
-      } else if (escaped >= '0' && escaped <= '7') {
+      if (escaped == '\r' || escaped == '\n') {
+        // Line continuation: backslash + end-of-line is dropped.
+        index += 2;
+        if (escaped == '\r' && index < text.size() && text[index] == '\n') {
+          ++index;
+        }
+        continue;
+      }
+      if (escaped >= '0' && escaped <= '7') {
         int value = 0;
-        std::size_t digits = 0;
+        int digits = 0;
         std::size_t digitIndex = index + 1;
         while (digitIndex < text.size() && digits < 3 &&
                text[digitIndex] >= '0' && text[digitIndex] <= '7') {
@@ -523,24 +694,41 @@ bool ParsePdfLiteral(const std::string& text, std::size_t start,
           ++digitIndex;
           ++digits;
         }
-        bytes.push_back(static_cast<char>(value & 0xFF));
+        if (bytes.size() < kPdfMaxStringBytes) {
+          bytes.push_back(static_cast<char>(value & 0xFF));
+        }
         index = digitIndex;
         continue;
-      } else {
-        bytes.push_back(escaped);
+      }
+      char decoded = escaped;
+      if (escaped == 'n') {
+        decoded = '\n';
+      } else if (escaped == 'r') {
+        decoded = '\r';
+      } else if (escaped == 't') {
+        decoded = '\t';
+      } else if (escaped == 'b') {
+        decoded = '\b';
+      } else if (escaped == 'f') {
+        decoded = '\f';
+      }
+      if (bytes.size() < kPdfMaxStringBytes) {
+        bytes.push_back(decoded);
       }
       index += 2;
       continue;
     }
     if (character == '(') {
       ++depth;
-      bytes.push_back(character);
-    } else if (character == ')') {
-      --depth;
-      if (depth > 0) {
+      if (bytes.size() < kPdfMaxStringBytes) {
         bytes.push_back(character);
       }
-    } else {
+    } else if (character == ')') {
+      --depth;
+      if (depth > 0 && bytes.size() < kPdfMaxStringBytes) {
+        bytes.push_back(character);
+      }
+    } else if (bytes.size() < kPdfMaxStringBytes) {
       bytes.push_back(character);
     }
     ++index;
@@ -548,22 +736,30 @@ bool ParsePdfLiteral(const std::string& text, std::size_t start,
   if (depth != 0) {
     return false;
   }
+  next = index;
   out = DecodePdfBytes(bytes);
   return true;
 }
 
-bool ParsePdfHex(const std::string& text, std::size_t start, std::string& out) {
+bool ParsePdfHex(std::string_view text, std::size_t start, std::string& out,
+                 std::size_t& next) {
+  out.clear();
   if (start >= text.size() || text[start] != '<') {
     return false;
   }
+  if (start + 1 < text.size() && text[start + 1] == '<') {
+    return false;  // Dictionary, not a hex string.
+  }
   const std::size_t end = text.find('>', start + 1);
-  if (end == std::string::npos) {
+  if (end == std::string_view::npos) {
     return false;
   }
   std::string digits;
+  digits.reserve(std::min<std::size_t>(end - start, 256));
   for (std::size_t index = start + 1; index < end; ++index) {
     const char character = text[index];
-    if (std::isxdigit(static_cast<unsigned char>(character))) {
+    if (std::isxdigit(static_cast<unsigned char>(character)) &&
+        digits.size() < kPdfMaxStringBytes * 2) {
       digits.push_back(character);
     }
   }
@@ -581,32 +777,444 @@ bool ParsePdfHex(const std::string& text, std::size_t start, std::string& out) {
     bytes.push_back(static_cast<char>((hexValue(digits[index]) << 4) |
                                       hexValue(digits[index + 1])));
   }
+  next = end + 1;
   out = DecodePdfBytes(bytes);
   return true;
 }
 
-std::string FindPdfValue(const std::string& text, const std::string& key) {
-  const std::size_t position = text.find(key);
-  if (position == std::string::npos) {
-    return {};
+struct PdfInfoFields {
+  std::string title;
+  std::string author;
+  std::string subject;
+  std::string keywords;
+  std::string created;
+  std::string modified;
+  std::string creator;
+  std::string producer;
+
+  bool any() const {
+    return !(title.empty() && author.empty() && subject.empty() &&
+             keywords.empty() && created.empty() && modified.empty() &&
+             creator.empty() && producer.empty());
   }
-  std::size_t index = position + key.size();
-  while (index < text.size() &&
-         (text[index] == ' ' || text[index] == '\t' || text[index] == '\r' ||
-          text[index] == '\n')) {
-    ++index;
+
+  int presentCount() const {
+    int count = 0;
+    count += title.empty() ? 0 : 1;
+    count += author.empty() ? 0 : 1;
+    count += subject.empty() ? 0 : 1;
+    count += keywords.empty() ? 0 : 1;
+    count += created.empty() ? 0 : 1;
+    count += modified.empty() ? 0 : 1;
+    count += creator.empty() ? 0 : 1;
+    count += producer.empty() ? 0 : 1;
+    return count;
   }
-  std::string value;
-  if (index < text.size() && text[index] == '(') {
-    if (ParsePdfLiteral(text, index, value)) {
-      return value;
+};
+
+struct PdfDictScan {
+  PdfInfoFields fields;
+  bool hasDirectInfo = false;
+  PdfInfoFields directInfo;
+  bool isInfoRef = false;
+  std::uint64_t infoRef = 0;
+  bool hasEncrypt = false;
+  bool hasLength = false;
+  std::uint64_t length = 0;
+  bool hasStructuralKey = false;
+};
+
+bool PdfParseDict(std::string_view data, std::size_t& pos, PdfDictScan& scan,
+                  int depth);
+
+bool PdfSkipValue(std::string_view data, std::size_t& pos, int depth) {
+  if (depth > 32) {
+    return false;
+  }
+  PdfSkipSpaceAndComments(data, pos);
+  if (pos >= data.size()) {
+    return false;
+  }
+  const char character = data[pos];
+  if (character == '(') {
+    std::string ignored;
+    std::size_t next = pos;
+    if (!ParsePdfLiteral(data, pos, ignored, next)) {
+      return false;
     }
-  } else if (index < text.size() && text[index] == '<') {
-    if (ParsePdfHex(text, index, value)) {
-      return value;
+    pos = next;
+    return true;
+  }
+  if (character == '<') {
+    if (pos + 1 < data.size() && data[pos + 1] == '<') {
+      PdfDictScan nested;
+      return PdfParseDict(data, pos, nested, depth + 1);
+    }
+    std::string ignored;
+    std::size_t next = pos;
+    if (!ParsePdfHex(data, pos, ignored, next)) {
+      return false;
+    }
+    pos = next;
+    return true;
+  }
+  if (character == '[') {
+    ++pos;
+    int guard = 0;
+    while (guard++ < 100000) {
+      PdfSkipSpaceAndComments(data, pos);
+      if (pos >= data.size()) {
+        return false;
+      }
+      if (data[pos] == ']') {
+        ++pos;
+        return true;
+      }
+      if (!PdfSkipValue(data, pos, depth + 1)) {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (character == '/') {
+    std::string name;
+    return PdfReadName(data, pos, name);
+  }
+  if (character == ')' || character == '>' || character == ']' ||
+      character == '{' || character == '}') {
+    ++pos;
+    return true;
+  }
+  std::string token;
+  if (!PdfReadRegularToken(data, pos, token)) {
+    ++pos;
+    return true;
+  }
+  long long first = 0;
+  if (PdfParseIntegerToken(token, first)) {
+    const std::size_t save = pos;
+    long long second = 0;
+    if (PdfReadInteger(data, pos, second) && PdfReadKeyword(data, pos, "R")) {
+      return true;
+    }
+    pos = save;
+  }
+  return true;
+}
+
+bool PdfParseDict(std::string_view data, std::size_t& pos, PdfDictScan& scan,
+                  int depth) {
+  if (depth > 32) {
+    return false;
+  }
+  PdfSkipSpaceAndComments(data, pos);
+  if (pos + 1 >= data.size() || data[pos] != '<' || data[pos + 1] != '<') {
+    return false;
+  }
+  pos += 2;
+  int guard = 0;
+  while (guard++ < 65536) {
+    PdfSkipSpaceAndComments(data, pos);
+    if (pos >= data.size()) {
+      return false;
+    }
+    if (pos + 1 < data.size() && data[pos] == '>' && data[pos + 1] == '>') {
+      pos += 2;
+      return true;
+    }
+    if (data[pos] != '/') {
+      return false;
+    }
+    std::string key;
+    if (!PdfReadName(data, pos, key)) {
+      return false;
+    }
+    PdfSkipSpaceAndComments(data, pos);
+    if (pos >= data.size()) {
+      return false;
+    }
+    if (pos + 1 < data.size() && data[pos] == '>' && data[pos + 1] == '>') {
+      return false;  // Key without a value.
+    }
+    if (key == "Encrypt") {
+      scan.hasEncrypt = true;
+      if (!PdfSkipValue(data, pos, depth + 1)) {
+        return false;
+      }
+      continue;
+    }
+    if (key == "Info") {
+      PdfSkipSpaceAndComments(data, pos);
+      if (pos + 1 < data.size() && data[pos] == '<' && data[pos + 1] == '<') {
+        PdfDictScan nested;
+        if (!PdfParseDict(data, pos, nested, depth + 1)) {
+          return false;
+        }
+        if (nested.fields.any()) {
+          scan.directInfo = nested.fields;
+          scan.hasDirectInfo = true;
+        }
+        if (nested.hasEncrypt) {
+          scan.hasEncrypt = true;
+        }
+        continue;
+      }
+      const std::size_t save = pos;
+      long long number = 0;
+      long long generation = 0;
+      if (PdfReadInteger(data, pos, number) && number >= 0 &&
+          PdfReadInteger(data, pos, generation) && generation >= 0 &&
+          PdfReadKeyword(data, pos, "R")) {
+        scan.isInfoRef = true;
+        scan.infoRef = static_cast<std::uint64_t>(number);
+        continue;
+      }
+      pos = save;
+      if (!PdfSkipValue(data, pos, depth + 1)) {
+        return false;
+      }
+      continue;
+    }
+    if (key == "Title" || key == "Author" || key == "Subject" ||
+        key == "Keywords" || key == "CreationDate" || key == "ModDate" ||
+        key == "Creator" || key == "Producer") {
+      PdfSkipSpaceAndComments(data, pos);
+      std::string value;
+      bool haveValue = false;
+      if (pos < data.size() && data[pos] == '(') {
+        std::size_t next = pos;
+        if (!ParsePdfLiteral(data, pos, value, next)) {
+          return false;
+        }
+        pos = next;
+        haveValue = true;
+      } else if (pos < data.size() && data[pos] == '<' &&
+                 !(pos + 1 < data.size() && data[pos + 1] == '<')) {
+        std::size_t next = pos;
+        if (!ParsePdfHex(data, pos, value, next)) {
+          return false;
+        }
+        pos = next;
+        haveValue = true;
+      } else if (!PdfSkipValue(data, pos, depth + 1)) {
+        return false;
+      }
+      if (haveValue && !value.empty()) {
+        if (key == "Title" && scan.fields.title.empty()) {
+          scan.fields.title = value;
+        } else if (key == "Author" && scan.fields.author.empty()) {
+          scan.fields.author = value;
+        } else if (key == "Subject" && scan.fields.subject.empty()) {
+          scan.fields.subject = value;
+        } else if (key == "Keywords" && scan.fields.keywords.empty()) {
+          scan.fields.keywords = value;
+        } else if (key == "CreationDate" && scan.fields.created.empty()) {
+          scan.fields.created = value;
+        } else if (key == "ModDate" && scan.fields.modified.empty()) {
+          scan.fields.modified = value;
+        } else if (key == "Creator" && scan.fields.creator.empty()) {
+          scan.fields.creator = value;
+        } else if (key == "Producer" && scan.fields.producer.empty()) {
+          scan.fields.producer = value;
+        }
+      }
+      continue;
+    }
+    if (key == "Length") {
+      const std::size_t save = pos;
+      long long value = 0;
+      if (PdfReadInteger(data, pos, value) && value >= 0) {
+        scan.hasLength = true;
+        scan.length = static_cast<std::uint64_t>(value);
+      } else {
+        pos = save;
+        if (!PdfSkipValue(data, pos, depth + 1)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (key == "Parent" || key == "Dest" || key == "A" || key == "Subtype" ||
+        key == "Type" || key == "Kids" || key == "Rect" || key == "Names" ||
+        key == "Pages" || key == "Outlines") {
+      scan.hasStructuralKey = true;
+    }
+    if (!PdfSkipValue(data, pos, depth + 1)) {
+      return false;
     }
   }
-  return {};
+  return false;
+}
+
+void PdfSkipStream(std::string_view data, std::size_t& pos, bool hasLength,
+                   std::uint64_t length) {
+  PdfSkipSpaceAndComments(data, pos);
+  if (!PdfReadKeyword(data, pos, "stream")) {
+    return;
+  }
+  // The stream keyword is followed by CRLF or LF; tolerate CR alone.
+  if (pos < data.size() && data[pos] == '\r') {
+    ++pos;
+  }
+  if (pos < data.size() && data[pos] == '\n') {
+    ++pos;
+  }
+  const std::size_t dataStart = pos;
+  if (hasLength && length > 0 && length <= data.size() - dataStart) {
+    const std::size_t expectedEnd =
+        dataStart + static_cast<std::size_t>(length);
+    std::size_t probe = expectedEnd;
+    while (probe < data.size() && PdfIsWhitespace(data[probe])) {
+      ++probe;
+    }
+    if (probe + 9 <= data.size() &&
+        data.compare(probe, 9, "endstream") == 0) {
+      pos = probe + 9;
+      return;
+    }
+  }
+  const std::size_t end = data.find("endstream", dataStart);
+  if (end == std::string_view::npos) {
+    pos = data.size();
+    return;
+  }
+  pos = end + 9;
+}
+
+void PdfSkipStreamAfterDict(std::string_view data, std::size_t& pos,
+                            const PdfDictScan& scan) {
+  const std::size_t save = pos;
+  PdfSkipSpaceAndComments(data, pos);
+  if (pos + 6 <= data.size() && data.compare(pos, 6, "stream") == 0 &&
+      (pos + 6 == data.size() || PdfIsDelimiter(data[pos + 6]))) {
+    PdfSkipStream(data, pos, scan.hasLength, scan.length);
+  } else {
+    pos = save;
+  }
+}
+
+struct PdfCandidate {
+  std::uint64_t number = 0;
+  int score = 0;
+  std::size_t order = 0;
+  PdfInfoFields fields;
+};
+
+void ScanPdfContent(std::string_view data, bool& encrypted,
+                    std::vector<PdfCandidate>& candidates,
+                    std::vector<std::uint64_t>& infoRefs,
+                    bool& hasTrailerDirectInfo,
+                    PdfInfoFields& trailerDirectInfo) {
+  std::size_t pos = 0;
+  std::size_t order = 0;
+  int guard = 0;
+  while (pos < data.size() && guard++ < 2000000) {
+    PdfSkipSpaceAndComments(data, pos);
+    if (pos >= data.size()) {
+      break;
+    }
+    const char character = data[pos];
+    if (character == '/' || character == '<' || character == '[' ||
+        character == '(') {
+      if (!PdfSkipValue(data, pos, 0)) {
+        ++pos;
+      }
+      continue;
+    }
+    if (character == ']' || character == '>' || character == ')' ||
+        character == '{' || character == '}') {
+      ++pos;
+      continue;
+    }
+    std::string token;
+    if (!PdfReadRegularToken(data, pos, token)) {
+      ++pos;
+      continue;
+    }
+    if (token == "trailer") {
+      PdfDictScan scan;
+      if (PdfParseDict(data, pos, scan, 0)) {
+        if (scan.hasEncrypt) {
+          encrypted = true;
+        }
+        if (scan.isInfoRef) {
+          infoRefs.push_back(scan.infoRef);
+        }
+        if (scan.hasDirectInfo) {
+          trailerDirectInfo = scan.directInfo;
+          hasTrailerDirectInfo = true;
+        } else if (scan.fields.any()) {
+          trailerDirectInfo = scan.fields;
+          hasTrailerDirectInfo = true;
+        }
+      }
+      continue;
+    }
+    if (token == "stream") {
+      PdfSkipStream(data, pos, false, 0);
+      continue;
+    }
+    long long number = 0;
+    if (!PdfParseIntegerToken(token, number)) {
+      continue;  // xref, endobj, startxref, obj, R, f, n, ...
+    }
+    const std::size_t save = pos;
+    long long generation = 0;
+    if (!PdfReadInteger(data, pos, generation) ||
+        !PdfReadKeyword(data, pos, "obj")) {
+      pos = save;
+      continue;
+    }
+    PdfSkipSpaceAndComments(data, pos);
+    const std::size_t valueStart = pos;
+    bool parsedDict = false;
+    PdfDictScan scan;
+    if (pos + 1 < data.size() && data[pos] == '<' && data[pos + 1] == '<') {
+      parsedDict = PdfParseDict(data, pos, scan, 0);
+    }
+    if (parsedDict) {
+      if (scan.hasEncrypt) {
+        encrypted = true;
+      }
+      if (scan.isInfoRef) {
+        infoRefs.push_back(scan.infoRef);
+      }
+      // An inline /Info dictionary nested inside a regular object (for
+      // example the Catalog's /Info<</Producer(...)>>) is only a fallback
+      // candidate; it must not override the trailer's /Info reference.
+      // Only an actual trailer / xref-stream dictionary (handled below and in
+      // the "trailer" branch) may claim trailerDirectInfo priority.
+      if (scan.fields.any()) {
+        PdfCandidate candidate;
+        candidate.number =
+            number >= 0 ? static_cast<std::uint64_t>(number) : 0;
+        candidate.order = order++;
+        candidate.fields = scan.fields;
+        const PdfInfoFields& fields = scan.fields;
+        candidate.score = 0;
+        if (!fields.author.empty() || !fields.subject.empty() ||
+            !fields.created.empty() || !fields.modified.empty() ||
+            !fields.creator.empty() || !fields.producer.empty() ||
+            !fields.keywords.empty()) {
+          candidate.score += 3;
+        }
+        candidate.score += fields.presentCount();
+        if (scan.hasStructuralKey) {
+          candidate.score -= 10;
+        }
+        candidates.push_back(std::move(candidate));
+      }
+      PdfSkipStreamAfterDict(data, pos, scan);
+      continue;
+    }
+    // Not a dictionary object: skip the value and any following stream.
+    pos = valueStart;
+    if (!PdfSkipValue(data, pos, 0)) {
+      pos = valueStart + 1;
+    }
+    PdfDictScan emptyScan;
+    PdfSkipStreamAfterDict(data, pos, emptyScan);
+  }
 }
 
 void ReadPdfMetadata(const FsPath& path, MetadataInfo& out) {
@@ -615,81 +1223,1007 @@ void ReadPdfMetadata(const FsPath& path, MetadataInfo& out) {
     return;
   }
   input.seekg(0, std::ios::end);
-  const std::streamoff size = input.tellg();
-  if (size <= 0 || size > 32 * 1024 * 1024) {
+  const std::streamoff sizeOff = input.tellg();
+  if (sizeOff <= 0 ||
+      static_cast<std::uint64_t>(sizeOff) > kPdfMaxFileBytes) {
     return;
   }
+  const std::uint64_t fileSize = static_cast<std::uint64_t>(sizeOff);
   input.seekg(0, std::ios::beg);
-  std::string content(static_cast<std::size_t>(size), '\0');
-  input.read(content.data(), size);
-  out.title = FindPdfValue(content, "/Title");
-  out.author = FindPdfValue(content, "/Author");
-  out.subject = FindPdfValue(content, "/Subject");
-  out.created = NormalizeDateDigits(FindPdfValue(content, "/CreationDate"));
-  out.modified = NormalizeDateDigits(FindPdfValue(content, "/ModDate"));
-}
-
-void ReadOfficeMetadata(const FsPath& path, MetadataInfo& out) {
-#ifdef _WIN32
-  wchar_t systemDirectory[MAX_PATH] = {0};
-  if (GetSystemDirectoryW(systemDirectory, MAX_PATH) == 0) {
+  std::string content(static_cast<std::size_t>(fileSize), '\0');
+  if (!ReadStreamExact(input, content.data(), content.size())) {
     return;
   }
-  const std::wstring tarPath =
-      std::wstring(systemDirectory) + L"\\tar.exe";
-  if (GetFileAttributesW(tarPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+  const std::string_view data(content);
+  const std::string_view head =
+      data.substr(0, std::min<std::size_t>(data.size(), 1024));
+  if (head.find("%PDF-") == std::string_view::npos) {
+    return;  // Not a PDF; refuse to guess.
+  }
+  bool encrypted = false;
+  std::vector<PdfCandidate> candidates;
+  std::vector<std::uint64_t> infoRefs;
+  bool hasTrailerDirectInfo = false;
+  PdfInfoFields trailerDirectInfo;
+  ScanPdfContent(data, encrypted, candidates, infoRefs, hasTrailerDirectInfo,
+                 trailerDirectInfo);
+  if (encrypted) {
+    out.encrypted = true;
     return;
   }
-  wchar_t tempRoot[MAX_PATH] = {0};
-  if (GetTempPathW(MAX_PATH, tempRoot) == 0) {
-    return;
+  PdfInfoFields chosen;
+  bool haveChosen = false;
+  if (hasTrailerDirectInfo) {
+    chosen = trailerDirectInfo;
+    haveChosen = true;
   }
-  const std::wstring folderName =
-      L"renamehub-meta-" + Utf8ToPath(GenerateRandomHex(8)).wstring();
-  const FsPath tempDirectory = FsPath(tempRoot) / folderName;
-  std::error_code ec;
-  std::filesystem::create_directories(tempDirectory, ec);
-  if (ec) {
-    return;
-  }
-  std::wstring command = L"\"" + tarPath + L"\" -xf \"" + path.wstring() +
-                         L"\" -C \"" + tempDirectory.wstring() +
-                         L"\" docProps/core.xml";
-  std::vector<wchar_t> mutableCommand(command.begin(), command.end());
-  mutableCommand.push_back(L'\0');
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  PROCESS_INFORMATION process{};
-  if (CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE,
-                     CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
-    const DWORD wait = WaitForSingleObject(process.hProcess, 15000);
-    if (wait == WAIT_TIMEOUT) {
-      TerminateProcess(process.hProcess, 1);
-      WaitForSingleObject(process.hProcess, 2000);
-    }
-    DWORD exitCode = 1;
-    GetExitCodeProcess(process.hProcess, &exitCode);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    if (exitCode == 0) {
-      const FsPath core = tempDirectory / L"docProps" / L"core.xml";
-      std::ifstream input(core, std::ios::binary);
-      if (input) {
-        std::string xml((std::istreambuf_iterator<char>(input)),
-                        std::istreambuf_iterator<char>());
-        out.title = ReadXmlTag(xml, "dc:title");
-        out.author = ReadXmlTag(xml, "dc:creator");
-        out.subject = ReadXmlTag(xml, "dc:subject");
-        out.created = NormalizeDateDigits(ReadXmlTag(xml, "dcterms:created"));
-        out.modified = NormalizeDateDigits(ReadXmlTag(xml, "dcterms:modified"));
+  if (!haveChosen) {
+    // Prefer the last trailer's /Info reference (incremental updates append
+    // newer trailers). If that object is not a top-level dictionary (for
+    // example it lives in an object stream) fall through to the best
+    // unambiguous candidate.
+    for (auto it = infoRefs.rbegin(); it != infoRefs.rend() && !haveChosen;
+         ++it) {
+      for (const PdfCandidate& candidate : candidates) {
+        if (candidate.number == *it) {
+          chosen = candidate.fields;
+          haveChosen = true;
+          break;
+        }
       }
     }
   }
-  std::filesystem::remove_all(tempDirectory, ec);
-#else
-  (void)path;
-  (void)out;
-#endif
+  if (!haveChosen) {
+    const PdfCandidate* best = nullptr;
+    for (const PdfCandidate& candidate : candidates) {
+      if (candidate.score <= 0) {
+        continue;
+      }
+      if (best == nullptr || candidate.score > best->score) {
+        best = &candidate;
+      }
+    }
+    if (best != nullptr) {
+      chosen = best->fields;
+      haveChosen = true;
+    }
+  }
+  if (!haveChosen) {
+    return;
+  }
+  out.title = chosen.title;
+  out.author = chosen.author;
+  out.subject = chosen.subject;
+  out.keywords = chosen.keywords;
+  out.created = NormalizeDateDigits(chosen.created);
+  out.modified = NormalizeDateDigits(chosen.modified);
+  out.application = chosen.creator.empty() ? chosen.producer : chosen.creator;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal raw DEFLATE inflater (RFC 1951) + zlib/CRC helpers
+// ---------------------------------------------------------------------------
+// Used by the OOXML ZIP reader (docProps/core.xml, docProps/app.xml) and by
+// PNG compressed text chunks (iTXt/zTXt). Output is always bounded by the
+// caller; malformed streams return false without throwing.
+
+class DeflateBitReader {
+ public:
+  explicit DeflateBitReader(std::string_view input) : input_(input) {}
+
+  bool ReadBits(int count, std::uint32_t& out) {
+    if (count < 0 || count > 24) {
+      return false;
+    }
+    while (bitCount_ < count) {
+      if (position_ >= input_.size()) {
+        return false;
+      }
+      bitBuffer_ |=
+          static_cast<std::uint32_t>(
+              static_cast<unsigned char>(input_[position_++]))
+          << bitCount_;
+      bitCount_ += 8;
+    }
+    out = bitBuffer_ & ((1u << count) - 1u);
+    bitBuffer_ >>= count;
+    bitCount_ -= count;
+    return true;
+  }
+
+  void AlignToByte() {
+    bitBuffer_ = 0;
+    bitCount_ = 0;
+  }
+
+  bool ReadU16(std::uint16_t& out) {
+    if (bitCount_ != 0 || position_ + 2 > input_.size()) {
+      return false;
+    }
+    out = static_cast<std::uint16_t>(
+        static_cast<unsigned char>(input_[position_]) |
+        (static_cast<std::uint16_t>(
+             static_cast<unsigned char>(input_[position_ + 1]))
+         << 8));
+    position_ += 2;
+    return true;
+  }
+
+  bool AppendBytes(std::size_t count, std::string& out) {
+    if (bitCount_ != 0 || count > input_.size() - position_) {
+      return false;
+    }
+    out.append(input_.data() + position_, count);
+    position_ += count;
+    return true;
+  }
+
+ private:
+  std::string_view input_;
+  std::size_t position_ = 0;
+  std::uint32_t bitBuffer_ = 0;
+  int bitCount_ = 0;
+};
+
+struct HuffmanTable {
+  std::array<int, 16> counts{};
+  std::vector<int> symbols;
+};
+
+bool BuildHuffmanTable(const std::uint8_t* lengths, int count,
+                       HuffmanTable& table) {
+  table.counts.fill(0);
+  table.symbols.clear();
+  if (count < 0 || count > 320) {
+    return false;
+  }
+  for (int index = 0; index < count; ++index) {
+    if (lengths[index] > 15) {
+      return false;
+    }
+    ++table.counts[lengths[index]];
+  }
+  int left = 1;
+  for (int length = 1; length <= 15; ++length) {
+    left <<= 1;
+    left -= table.counts[length];
+    if (left < 0) {
+      return false;  // Over-subscribed code.
+    }
+  }
+  std::array<int, 16> offsets{};
+  int total = 0;
+  for (int length = 1; length <= 15; ++length) {
+    offsets[length] = total;
+    total += table.counts[length];
+  }
+  table.symbols.assign(static_cast<std::size_t>(total), 0);
+  for (int symbol = 0; symbol < count; ++symbol) {
+    const int length = lengths[symbol];
+    if (length != 0) {
+      table.symbols[static_cast<std::size_t>(offsets[length]++)] = symbol;
+    }
+  }
+  return true;
+}
+
+const HuffmanTable& FixedLiteralTable() {
+  static const HuffmanTable table = [] {
+    std::array<std::uint8_t, 288> lengths{};
+    for (int index = 0; index < 144; ++index) lengths[index] = 8;
+    for (int index = 144; index < 256; ++index) lengths[index] = 9;
+    for (int index = 256; index < 280; ++index) lengths[index] = 7;
+    for (int index = 280; index < 288; ++index) lengths[index] = 8;
+    HuffmanTable result;
+    BuildHuffmanTable(lengths.data(), static_cast<int>(lengths.size()),
+                      result);
+    return result;
+  }();
+  return table;
+}
+
+const HuffmanTable& FixedDistanceTable() {
+  static const HuffmanTable table = [] {
+    std::array<std::uint8_t, 32> lengths{};
+    lengths.fill(5);
+    HuffmanTable result;
+    BuildHuffmanTable(lengths.data(), static_cast<int>(lengths.size()),
+                      result);
+    return result;
+  }();
+  return table;
+}
+
+bool DecodeHuffmanSymbol(DeflateBitReader& reader, const HuffmanTable& table,
+                         int& symbol) {
+  int code = 0;
+  int first = 0;
+  int index = 0;
+  for (int length = 1; length <= 15; ++length) {
+    std::uint32_t bit = 0;
+    if (!reader.ReadBits(1, bit)) {
+      return false;
+    }
+    code |= static_cast<int>(bit);
+    const int count = table.counts[length];
+    if (code - count < first) {
+      const int position = index + (code - first);
+      if (position < 0 ||
+          position >= static_cast<int>(table.symbols.size())) {
+        return false;
+      }
+      symbol = table.symbols[static_cast<std::size_t>(position)];
+      return true;
+    }
+    index += count;
+    first += count;
+    first <<= 1;
+    code <<= 1;
+  }
+  return false;
+}
+
+bool InflateHuffmanBlock(DeflateBitReader& reader,
+                         const HuffmanTable& literalTable,
+                         const HuffmanTable& distanceTable,
+                         std::size_t maxOutput, std::string& output,
+                         bool& limitReached) {
+  static constexpr int kLengthBase[29] = {
+      3,  4,  5,  6,  7,  8,  9,  10, 11, 13, 15, 17, 19, 23, 27,
+      31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+  static constexpr int kLengthExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                                           1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                           4, 4, 4, 4, 5, 5, 5, 5, 0};
+  static constexpr int kDistanceBase[30] = {
+      1,    2,    3,    4,    5,    7,    9,     13,    17,    25,
+      33,   49,   65,   97,   129,  193,  257,   385,   513,   769,
+      1025, 1537, 2049, 3073, 4097, 6145, 8193,  12289, 16385, 24577};
+  static constexpr int kDistanceExtra[30] = {
+      0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+      6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+  std::size_t steps = 0;
+  const std::size_t maxSteps = maxOutput * 4 + 4096;
+  while (steps++ < maxSteps) {
+    int symbol = 0;
+    if (!DecodeHuffmanSymbol(reader, literalTable, symbol)) {
+      return false;
+    }
+    if (symbol < 256) {
+      if (output.size() >= maxOutput) {
+        limitReached = true;
+        return false;
+      }
+      output.push_back(static_cast<char>(symbol));
+      continue;
+    }
+    if (symbol == 256) {
+      return true;
+    }
+    const int lengthIndex = symbol - 257;
+    if (lengthIndex < 0 || lengthIndex >= 29) {
+      return false;
+    }
+    std::uint32_t extra = 0;
+    if (kLengthExtra[lengthIndex] > 0 &&
+        !reader.ReadBits(kLengthExtra[lengthIndex], extra)) {
+      return false;
+    }
+    const std::size_t length = static_cast<std::size_t>(
+        kLengthBase[lengthIndex] + static_cast<int>(extra));
+    int distanceSymbol = 0;
+    if (!DecodeHuffmanSymbol(reader, distanceTable, distanceSymbol)) {
+      return false;
+    }
+    if (distanceSymbol < 0 || distanceSymbol >= 30) {
+      return false;
+    }
+    std::uint32_t distanceExtra = 0;
+    if (kDistanceExtra[distanceSymbol] > 0 &&
+        !reader.ReadBits(kDistanceExtra[distanceSymbol], distanceExtra)) {
+      return false;
+    }
+    const std::size_t distance = static_cast<std::size_t>(
+        kDistanceBase[distanceSymbol] + static_cast<int>(distanceExtra));
+    if (distance == 0 || distance > output.size()) {
+      return false;
+    }
+    if (output.size() + length > maxOutput) {
+      limitReached = true;
+      return false;
+    }
+    for (std::size_t index = 0; index < length; ++index) {
+      const char value = output[output.size() - distance];
+      output.push_back(value);
+    }
+  }
+  return false;
+}
+
+bool ReadDynamicHuffmanTables(DeflateBitReader& reader,
+                              HuffmanTable& literalTable,
+                              HuffmanTable& distanceTable) {
+  std::uint32_t hlit = 0;
+  std::uint32_t hdist = 0;
+  std::uint32_t hclen = 0;
+  if (!reader.ReadBits(5, hlit) || !reader.ReadBits(5, hdist) ||
+      !reader.ReadBits(4, hclen)) {
+    return false;
+  }
+  const int literalCount = static_cast<int>(hlit) + 257;
+  const int distanceCount = static_cast<int>(hdist) + 1;
+  const int codeCount = static_cast<int>(hclen) + 4;
+  if (literalCount > 286 || distanceCount > 30) {
+    return false;
+  }
+  static constexpr int kOrder[19] = {16, 17, 18, 0,  8,  7, 9,  6,  10, 5,
+                                     11, 4,  12, 3,  13, 2, 14, 1,  15};
+  std::array<std::uint8_t, 19> codeLengths{};
+  for (int index = 0; index < codeCount; ++index) {
+    std::uint32_t value = 0;
+    if (!reader.ReadBits(3, value)) {
+      return false;
+    }
+    codeLengths[static_cast<std::size_t>(kOrder[index])] =
+        static_cast<std::uint8_t>(value);
+  }
+  HuffmanTable codeTable;
+  if (!BuildHuffmanTable(codeLengths.data(), 19, codeTable)) {
+    return false;
+  }
+  std::vector<std::uint8_t> lengths(
+      static_cast<std::size_t>(literalCount + distanceCount), 0);
+  int index = 0;
+  const int total = literalCount + distanceCount;
+  while (index < total) {
+    int symbol = 0;
+    if (!DecodeHuffmanSymbol(reader, codeTable, symbol)) {
+      return false;
+    }
+    if (symbol < 16) {
+      lengths[static_cast<std::size_t>(index++)] =
+          static_cast<std::uint8_t>(symbol);
+      continue;
+    }
+    std::uint8_t repeatValue = 0;
+    int repeat = 0;
+    if (symbol == 16) {
+      if (index == 0) {
+        return false;
+      }
+      repeatValue = lengths[static_cast<std::size_t>(index - 1)];
+      std::uint32_t extra = 0;
+      if (!reader.ReadBits(2, extra)) {
+        return false;
+      }
+      repeat = 3 + static_cast<int>(extra);
+    } else if (symbol == 17) {
+      std::uint32_t extra = 0;
+      if (!reader.ReadBits(3, extra)) {
+        return false;
+      }
+      repeat = 3 + static_cast<int>(extra);
+    } else if (symbol == 18) {
+      std::uint32_t extra = 0;
+      if (!reader.ReadBits(7, extra)) {
+        return false;
+      }
+      repeat = 11 + static_cast<int>(extra);
+    } else {
+      return false;
+    }
+    if (index + repeat > total) {
+      return false;
+    }
+    for (int count = 0; count < repeat; ++count) {
+      lengths[static_cast<std::size_t>(index++)] = repeatValue;
+    }
+  }
+  if (!BuildHuffmanTable(lengths.data(), literalCount, literalTable)) {
+    return false;
+  }
+  return BuildHuffmanTable(lengths.data() + literalCount, distanceCount,
+                           distanceTable);
+}
+
+bool InflateRaw(std::string_view input, std::size_t maxOutput,
+                std::string& output, bool& limitReached) {
+  output.clear();
+  limitReached = false;
+  DeflateBitReader reader(input);
+  bool finalBlock = false;
+  int blockGuard = 0;
+  while (!finalBlock && blockGuard++ < 100000) {
+    std::uint32_t finalFlag = 0;
+    std::uint32_t blockType = 0;
+    if (!reader.ReadBits(1, finalFlag) || !reader.ReadBits(2, blockType)) {
+      return false;
+    }
+    finalBlock = finalFlag != 0;
+    if (blockType == 0) {
+      reader.AlignToByte();
+      std::uint16_t length = 0;
+      std::uint16_t complement = 0;
+      if (!reader.ReadU16(length) || !reader.ReadU16(complement)) {
+        return false;
+      }
+      if (static_cast<std::uint16_t>(~length) != complement) {
+        return false;
+      }
+      if (output.size() + length > maxOutput) {
+        limitReached = true;
+        return false;
+      }
+      if (!reader.AppendBytes(length, output)) {
+        return false;
+      }
+    } else if (blockType == 1) {
+      if (!InflateHuffmanBlock(reader, FixedLiteralTable(),
+                               FixedDistanceTable(), maxOutput, output,
+                               limitReached)) {
+        return false;
+      }
+    } else if (blockType == 2) {
+      HuffmanTable literalTable;
+      HuffmanTable distanceTable;
+      if (!ReadDynamicHuffmanTables(reader, literalTable, distanceTable)) {
+        return false;
+      }
+      if (!InflateHuffmanBlock(reader, literalTable, distanceTable, maxOutput,
+                               output, limitReached)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return finalBlock;
+}
+
+std::uint32_t Adler32(std::string_view data) {
+  std::uint32_t a = 1;
+  std::uint32_t b = 0;
+  for (const char character : data) {
+    a = (a + static_cast<unsigned char>(character)) % 65521u;
+    b = (b + a) % 65521u;
+  }
+  return (b << 16) | a;
+}
+
+bool InflateZlib(std::string_view input, std::size_t maxOutput,
+                 std::string& output, bool& limitReached) {
+  output.clear();
+  limitReached = false;
+  if (input.size() < 6) {
+    return false;
+  }
+  const unsigned cmf = static_cast<unsigned char>(input[0]);
+  const unsigned flg = static_cast<unsigned char>(input[1]);
+  if ((cmf & 0x0F) != 8) {
+    return false;
+  }
+  if (((cmf << 8) | flg) % 31 != 0) {
+    return false;
+  }
+  if ((flg & 0x20) != 0) {
+    return false;  // Preset dictionary is not supported.
+  }
+  const std::string_view raw = input.substr(2, input.size() - 6);
+  if (!InflateRaw(raw, maxOutput, output, limitReached)) {
+    output.clear();
+    return false;
+  }
+  const std::size_t tail = input.size() - 4;
+  const std::uint32_t expected =
+      (static_cast<std::uint32_t>(
+           static_cast<unsigned char>(input[tail]))
+       << 24) |
+      (static_cast<std::uint32_t>(
+           static_cast<unsigned char>(input[tail + 1]))
+       << 16) |
+      (static_cast<std::uint32_t>(
+           static_cast<unsigned char>(input[tail + 2]))
+       << 8) |
+      static_cast<unsigned char>(input[tail + 3]);
+  if (Adler32(output) != expected) {
+    output.clear();
+    return false;
+  }
+  return true;
+}
+
+const std::array<std::uint32_t, 256>& Crc32Table() {
+  static const std::array<std::uint32_t, 256> table = [] {
+    std::array<std::uint32_t, 256> result{};
+    for (std::uint32_t index = 0; index < 256; ++index) {
+      std::uint32_t value = index;
+      for (int bit = 0; bit < 8; ++bit) {
+        value = (value & 1u) != 0 ? (0xEDB88320u ^ (value >> 1)) : (value >> 1);
+      }
+      result[index] = value;
+    }
+    return result;
+  }();
+  return table;
+}
+
+std::uint32_t Crc32(std::string_view data) {
+  std::uint32_t crc = 0xFFFFFFFFu;
+  const std::array<std::uint32_t, 256>& table = Crc32Table();
+  for (const char character : data) {
+    crc = table[(crc ^ static_cast<unsigned char>(character)) & 0xFFu] ^
+          (crc >> 8);
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+// ---------------------------------------------------------------------------
+// OOXML document properties (META-003): docProps/core.xml + docProps/app.xml
+// ---------------------------------------------------------------------------
+//
+// The ZIP package is read in-process: the end-of-central-directory record and
+// the central directory are located from the tail, then only the two property
+// entries are read. Entries may be stored (method 0) or deflated (method 8).
+// Limits: at most 1 MiB uncompressed per property entry (larger entries are
+// skipped), CRC32 is verified, ZIP64 and multi-disk archives are rejected, and
+// ZIP-level encrypted entries mark the document as encrypted. OLE/CFB
+// containers (password-protected OOXML or legacy binary files using an OOXML
+// extension) are reported through `encrypted` and never parsed. A ZIP that
+// lacks [Content_Types].xml is not an OOXML package and yields no fields.
+
+constexpr std::size_t kOfficeMaxXmlBytes = 1024u * 1024u;
+
+struct ZipEntry {
+  std::string name;
+  std::uint16_t flags = 0;
+  std::uint16_t method = 0;
+  std::uint32_t crc = 0;
+  std::uint64_t compressedSize = 0;
+  std::uint64_t uncompressedSize = 0;
+  std::uint64_t localHeaderOffset = 0;
+};
+
+struct ZipArchive {
+  std::uint64_t fileSize = 0;
+  std::vector<ZipEntry> entries;
+  bool hasEncryptedEntry = false;
+  bool valid = false;
+};
+
+bool ParseZipArchive(const FsPath& path, ZipArchive& archive) {
+  archive = ZipArchive{};
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return false;
+  }
+  input.seekg(0, std::ios::end);
+  const std::streamoff sizeOff = input.tellg();
+  if (sizeOff < 22) {
+    return false;
+  }
+  archive.fileSize = static_cast<std::uint64_t>(sizeOff);
+  const std::uint64_t tailSize =
+      std::min<std::uint64_t>(archive.fileSize, 65557);
+  input.seekg(static_cast<std::streamoff>(archive.fileSize - tailSize),
+              std::ios::beg);
+  std::string tail(static_cast<std::size_t>(tailSize), '\0');
+  if (!ReadStreamExact(input, tail.data(), tail.size())) {
+    return false;
+  }
+  const std::string_view eocdSignature("PK\x05\x06", 4);
+  std::size_t eocd = tail.rfind(eocdSignature);
+  while (eocd != std::string::npos) {
+    if (eocd + 22 <= tail.size()) {
+      const std::uint16_t candidateComment = ReadU16LE(tail, eocd + 20);
+      if (eocd + 22 + candidateComment == tail.size()) {
+        break;
+      }
+    }
+    eocd = eocd == 0 ? std::string::npos : tail.rfind(eocdSignature, eocd - 1);
+  }
+  if (eocd == std::string::npos || eocd + 22 > tail.size()) {
+    return false;
+  }
+  const std::string_view record = std::string_view(tail).substr(eocd, 22);
+  const std::uint16_t diskNumber = ReadU16LE(record, 4);
+  const std::uint16_t cdDisk = ReadU16LE(record, 6);
+  const std::uint16_t entriesOnDisk = ReadU16LE(record, 8);
+  const std::uint16_t entriesTotal = ReadU16LE(record, 10);
+  const std::uint32_t cdSize = ReadU32LE(record, 12);
+  const std::uint32_t cdOffset = ReadU32LE(record, 16);
+  const std::uint16_t commentLength = ReadU16LE(record, 20);
+  if (eocd + 22 + commentLength > tail.size()) {
+    return false;
+  }
+  if (diskNumber != 0 || cdDisk != 0 || entriesOnDisk != entriesTotal) {
+    return false;  // Multi-disk archives are not supported.
+  }
+  if (entriesTotal == 0xFFFF || cdSize == 0xFFFFFFFFu ||
+      cdOffset == 0xFFFFFFFFu) {
+    return false;  // ZIP64 archives are not supported.
+  }
+  if (cdSize > 16u * 1024u * 1024u) {
+    return false;
+  }
+  if (static_cast<std::uint64_t>(cdOffset) + cdSize > archive.fileSize) {
+    return false;
+  }
+  std::string directory;
+  if (cdSize > 0 && !ReadFileAt(path, cdOffset, cdSize, directory)) {
+    return false;
+  }
+  if (directory.size() != cdSize) {
+    return false;
+  }
+  std::size_t pos = 0;
+  for (std::uint32_t index = 0; index < entriesTotal; ++index) {
+    if (pos + 46 > directory.size()) {
+      return false;
+    }
+    if (directory.compare(pos, 4, "PK\x01\x02") != 0) {
+      return false;
+    }
+    ZipEntry entry;
+    entry.flags = ReadU16LE(directory, pos + 8);
+    entry.method = ReadU16LE(directory, pos + 10);
+    entry.crc = ReadU32LE(directory, pos + 16);
+    entry.compressedSize = ReadU32LE(directory, pos + 20);
+    entry.uncompressedSize = ReadU32LE(directory, pos + 24);
+    const std::uint16_t nameLength = ReadU16LE(directory, pos + 28);
+    const std::uint16_t extraLength = ReadU16LE(directory, pos + 30);
+    const std::uint16_t entryCommentLength = ReadU16LE(directory, pos + 32);
+    const std::uint16_t startDisk = ReadU16LE(directory, pos + 34);
+    entry.localHeaderOffset = ReadU32LE(directory, pos + 42);
+    pos += 46;
+    if (pos + nameLength + extraLength + entryCommentLength >
+        directory.size()) {
+      return false;
+    }
+    entry.name.assign(directory, pos, nameLength);
+    pos += nameLength + extraLength + entryCommentLength;
+    if (entry.uncompressedSize == 0xFFFFFFFFu ||
+        entry.compressedSize == 0xFFFFFFFFu ||
+        entry.localHeaderOffset == 0xFFFFFFFFu || startDisk == 0xFFFF) {
+      return false;  // ZIP64 entry; not supported.
+    }
+    if ((entry.flags & 1u) != 0) {
+      archive.hasEncryptedEntry = true;
+    }
+    if (entry.localHeaderOffset + 30 > archive.fileSize) {
+      return false;
+    }
+    if (archive.entries.size() < 65535) {
+      archive.entries.push_back(std::move(entry));
+    }
+  }
+  archive.valid = true;
+  return true;
+}
+
+std::string AsciiLower(std::string_view value) {
+  std::string output;
+  output.reserve(value.size());
+  for (const char character : value) {
+    output.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(character))));
+  }
+  return output;
+}
+
+const ZipEntry* FindZipEntry(const ZipArchive& archive, std::string_view name) {
+  for (const ZipEntry& entry : archive.entries) {
+    if (entry.name == name) {
+      return &entry;
+    }
+  }
+  const std::string lowerName = AsciiLower(name);
+  for (const ZipEntry& entry : archive.entries) {
+    if (AsciiLower(entry.name) == lowerName) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+bool ExtractZipEntry(const FsPath& path, const ZipArchive& archive,
+                     const ZipEntry& entry, std::size_t maxUncompressed,
+                     std::string& out, bool& tooLarge) {
+  out.clear();
+  tooLarge = false;
+  if ((entry.flags & 1u) != 0) {
+    return false;
+  }
+  if (entry.uncompressedSize > maxUncompressed) {
+    tooLarge = true;
+    return false;
+  }
+  const std::uint64_t maxCompressed =
+      static_cast<std::uint64_t>(maxUncompressed) * 2 + 1024u * 1024u;
+  if (entry.compressedSize > maxCompressed) {
+    tooLarge = true;
+    return false;
+  }
+  if (entry.uncompressedSize == 0) {
+    return entry.crc == 0;
+  }
+  std::string localHeader;
+  if (!ReadFileAt(path, entry.localHeaderOffset, 30, localHeader) ||
+      localHeader.size() != 30 ||
+      localHeader.compare(0, 4, "PK\x03\x04") != 0) {
+    return false;
+  }
+  const std::uint16_t localNameLength = ReadU16LE(localHeader, 26);
+  const std::uint16_t localExtraLength = ReadU16LE(localHeader, 28);
+  const std::uint64_t dataOffset = entry.localHeaderOffset + 30 +
+                                   localNameLength + localExtraLength;
+  if (dataOffset > archive.fileSize ||
+      entry.compressedSize > archive.fileSize - dataOffset) {
+    return false;
+  }
+  std::string compressed;
+  if (!ReadFileAt(path, dataOffset, entry.compressedSize, compressed) ||
+      compressed.size() != entry.compressedSize) {
+    return false;
+  }
+  if (entry.method == 0) {
+    if (compressed.size() != entry.uncompressedSize) {
+      return false;
+    }
+    out = std::move(compressed);
+  } else if (entry.method == 8) {
+    bool limitReached = false;
+    if (!InflateRaw(compressed, maxUncompressed, out, limitReached)) {
+      tooLarge = limitReached;
+      out.clear();
+      return false;
+    }
+    if (out.size() != entry.uncompressedSize) {
+      out.clear();
+      return false;
+    }
+  } else {
+    return false;  // Unsupported compression method.
+  }
+  if (Crc32(out) != entry.crc) {
+    out.clear();
+    return false;
+  }
+  return true;
+}
+
+bool OfficeXmlSpace(char character) {
+  return character == ' ' || character == '\t' || character == '\r' ||
+         character == '\n';
+}
+
+std::string TrimOfficeXmlText(std::string value) {
+  std::size_t start = 0;
+  while (start < value.size() && OfficeXmlSpace(value[start])) {
+    ++start;
+  }
+  std::size_t end = value.size();
+  while (end > start && OfficeXmlSpace(value[end - 1])) {
+    --end;
+  }
+  return value.substr(start, end - start);
+}
+
+// Reads the text of the first element whose local name (namespace prefix
+// stripped) matches `localName`. Attributes, namespace prefixes and
+// pretty-printed whitespace are handled; a self-closing element yields an
+// empty value. Missing or truncated elements return an empty string.
+std::string ReadXmlLocalTag(std::string_view xml, std::string_view localName) {
+  std::size_t position = 0;
+  while (position < xml.size()) {
+    const std::size_t open = xml.find('<', position);
+    if (open == std::string_view::npos) {
+      return {};
+    }
+    position = open + 1;
+    if (position >= xml.size()) {
+      return {};
+    }
+    const char first = xml[position];
+    if (first == '/') {
+      continue;
+    }
+    if (first == '?') {
+      const std::size_t end = xml.find("?>", position + 1);
+      if (end == std::string_view::npos) {
+        return {};
+      }
+      position = end + 2;
+      continue;
+    }
+    if (first == '!') {
+      if (xml.compare(position, 3, "!--") == 0) {
+        const std::size_t end = xml.find("-->", position + 3);
+        if (end == std::string_view::npos) {
+          return {};
+        }
+        position = end + 3;
+      } else {
+        const std::size_t end = xml.find('>', position + 1);
+        if (end == std::string_view::npos) {
+          return {};
+        }
+        position = end + 1;
+      }
+      continue;
+    }
+    std::size_t nameEnd = position;
+    while (nameEnd < xml.size() && !OfficeXmlSpace(xml[nameEnd]) &&
+           xml[nameEnd] != '>' && xml[nameEnd] != '/') {
+      ++nameEnd;
+    }
+    if (nameEnd == position) {
+      ++position;
+      continue;
+    }
+    const std::string_view name = xml.substr(position, nameEnd - position);
+    const std::size_t colon = name.rfind(':');
+    const std::string_view local =
+        colon == std::string_view::npos ? name : name.substr(colon + 1);
+    if (local != localName) {
+      position = nameEnd;
+      continue;
+    }
+    std::size_t cursor = nameEnd;
+    char quote = 0;
+    while (cursor < xml.size()) {
+      const char character = xml[cursor];
+      if (quote != 0) {
+        if (character == quote) {
+          quote = 0;
+        }
+      } else if (character == '"' || character == '\'') {
+        quote = character;
+      } else if (character == '>') {
+        break;
+      }
+      ++cursor;
+    }
+    if (cursor >= xml.size()) {
+      return {};
+    }
+    std::size_t back = cursor;
+    while (back > nameEnd && OfficeXmlSpace(xml[back - 1])) {
+      --back;
+    }
+    if (back > nameEnd && xml[back - 1] == '/') {
+      return {};  // Self-closing element.
+    }
+    const std::string closeName = "</" + std::string(name) + ">";
+    std::size_t close = xml.find(closeName, cursor + 1);
+    if (close == std::string_view::npos) {
+      const std::string closeLocal = "</" + std::string(local) + ">";
+      close = xml.find(closeLocal, cursor + 1);
+    }
+    if (close == std::string_view::npos) {
+      return {};
+    }
+    return TrimOfficeXmlText(XmlUnescape(
+        std::string(xml.substr(cursor + 1, close - cursor - 1))));
+  }
+  return {};
+}
+
+void ApplyCoreXml(std::string_view xml, MetadataInfo& out) {
+  if (xml.empty() || xml.size() > kOfficeMaxXmlBytes ||
+      xml.find("coreProperties") == std::string_view::npos) {
+    return;
+  }
+  const std::string title = ReadXmlLocalTag(xml, "title");
+  if (!title.empty()) {
+    out.title = title;
+  }
+  const std::string creator = ReadXmlLocalTag(xml, "creator");
+  if (!creator.empty()) {
+    out.author = creator;
+  }
+  const std::string subject = ReadXmlLocalTag(xml, "subject");
+  if (!subject.empty()) {
+    out.subject = subject;
+  }
+  const std::string description = ReadXmlLocalTag(xml, "description");
+  if (!description.empty()) {
+    out.description = description;
+  }
+  const std::string keywords = ReadXmlLocalTag(xml, "keywords");
+  if (!keywords.empty()) {
+    out.keywords = keywords;
+  }
+  const std::string category = ReadXmlLocalTag(xml, "category");
+  if (!category.empty()) {
+    out.category = category;
+  }
+  const std::string created = ReadXmlLocalTag(xml, "created");
+  if (!created.empty()) {
+    out.created = NormalizeDateDigits(created);
+  }
+  const std::string modified = ReadXmlLocalTag(xml, "modified");
+  if (!modified.empty()) {
+    out.modified = NormalizeDateDigits(modified);
+  }
+  const std::string lastModifiedBy = ReadXmlLocalTag(xml, "lastModifiedBy");
+  if (!lastModifiedBy.empty()) {
+    out.last_modified_by = lastModifiedBy;
+  }
+}
+
+// OOXML property parts are normally UTF-8, but some producers write UTF-16
+// with a BOM. Normalize those to UTF-8 before tag scanning.
+std::string NormalizeOfficeXml(std::string_view xml) {
+  if (xml.size() >= 2) {
+    const unsigned char first = static_cast<unsigned char>(xml[0]);
+    const unsigned char second = static_cast<unsigned char>(xml[1]);
+    if ((first == 0xFE && second == 0xFF) ||
+        (first == 0xFF && second == 0xFE)) {
+      return DecodePdfBytes(std::string(xml));
+    }
+  }
+  return std::string(xml);
+}
+
+void ApplyAppXml(std::string_view xml, MetadataInfo& out) {
+  if (xml.empty() || xml.size() > kOfficeMaxXmlBytes ||
+      xml.find("Properties") == std::string_view::npos) {
+    return;
+  }
+  const std::string application = ReadXmlLocalTag(xml, "Application");
+  if (!application.empty()) {
+    out.application = application;
+  }
+  const std::string appVersion = ReadXmlLocalTag(xml, "AppVersion");
+  if (!appVersion.empty()) {
+    out.app_version = appVersion;
+  }
+  const std::string company = ReadXmlLocalTag(xml, "Company");
+  if (!company.empty()) {
+    out.company = company;
+  }
+  const std::string manager = ReadXmlLocalTag(xml, "Manager");
+  if (!manager.empty()) {
+    out.manager = manager;
+  }
+}
+
+void ReadOfficeMetadata(const FsPath& path, MetadataInfo& out) {
+  // OLE/CFB compound container: normally a password-protected OOXML package,
+  // or a legacy binary document using an OOXML extension. Never parsed.
+  std::string magic;
+  if (ReadFileAt(path, 0, 8, magic) && magic.size() == 8) {
+    static const unsigned char kCfbMagic[8] = {0xD0, 0xCF, 0x11, 0xE0,
+                                               0xA1, 0xB1, 0x1A, 0xE1};
+    if (std::memcmp(magic.data(), kCfbMagic, 8) == 0) {
+      out.encrypted = true;
+      return;
+    }
+  }
+  ZipArchive archive;
+  if (!ParseZipArchive(path, archive) || !archive.valid) {
+    return;
+  }
+  if (archive.hasEncryptedEntry) {
+    out.encrypted = true;
+    return;
+  }
+  if (FindZipEntry(archive, "[Content_Types].xml") == nullptr) {
+    return;  // Not an OOXML package.
+  }
+  const ZipEntry* core = FindZipEntry(archive, "docProps/core.xml");
+  const ZipEntry* app = FindZipEntry(archive, "docProps/app.xml");
+  std::string xml;
+  bool tooLarge = false;
+  if (core != nullptr &&
+      ExtractZipEntry(path, archive, *core, kOfficeMaxXmlBytes, xml,
+                      tooLarge)) {
+    ApplyCoreXml(NormalizeOfficeXml(xml), out);
+  }
+  if (app != nullptr &&
+      ExtractZipEntry(path, archive, *app, kOfficeMaxXmlBytes, xml,
+                      tooLarge)) {
+    ApplyAppXml(NormalizeOfficeXml(xml), out);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3964,6 +5498,12 @@ std::string IptcDecode(std::string_view raw) {
   if (raw.empty()) {
     return {};
   }
+  // The IPTC CodedCharacterSet dataset (1:90) is treated as a hint only and is
+  // not trusted blindly: valid UTF-8 is decoded as UTF-8 (which also covers
+  // producers that declare ISO-8859-1 / ESC % @ but write UTF-8), invalid or
+  // unknown byte sequences fall back to ISO-8859-1, and unknown/illegal escape
+  // sequences are ignored. This never throws and never produces empty output
+  // for non-empty input.
   if (IsValidUtf8(raw)) {
     return std::string(raw);
   }
@@ -4010,7 +5550,7 @@ void ParseIptcIim(std::string_view data, IptcFields& fields) {
         data.substr(position + header, length);
     position += header + length;
     if (record == 1 && dataset == 90) {
-      continue;  // Coded character set (decoded per value below).
+      continue;  // Coded character set (hint only; see IptcDecode).
     }
     const std::string value = IptcDecode(raw);
     if (value.empty() || record != 2) {
@@ -4312,7 +5852,7 @@ void ReadPngTextMetadata(const FsPath& path, MetadataInfo& out) {
     if (type == "IEND") {
       break;
     }
-    if (type != "iTXt" && type != "tEXt") {
+    if (type != "iTXt" && type != "tEXt" && type != "zTXt") {
       input.seekg(static_cast<std::streamoff>(length) + 4, std::ios::cur);
       if (!input) {
         break;
@@ -4356,9 +5896,39 @@ void ReadPngTextMetadata(const FsPath& path, MetadataInfo& out) {
       }
       position = translatedEnd + 1;
       if (compressionFlag != 0) {
-        continue;  // zlib-compressed iTXt is not supported.
+        if (compressionFlag != 1) {
+          continue;
+        }
+        // Compressed iTXt: zlib stream with method 0; bounded inflate, corrupt
+        // or oversized payloads are skipped.
+        bool limitReached = false;
+        std::string inflated;
+        if (!InflateZlib(std::string_view(payload).substr(position),
+                         4u * 1024u * 1024u, inflated, limitReached)) {
+          continue;
+        }
+        text = DecodeTextBytes(inflated);
+      } else {
+        text = DecodeTextBytes(std::string_view(payload).substr(position));
       }
-      text = DecodeTextBytes(std::string_view(payload).substr(position));
+    } else if (type == "zTXt") {
+      std::size_t position = keywordEnd + 1;
+      if (position >= payload.size()) {
+        continue;
+      }
+      const unsigned char compressionMethod =
+          static_cast<unsigned char>(payload[position]);
+      ++position;
+      if (compressionMethod != 0) {
+        continue;
+      }
+      bool limitReached = false;
+      std::string inflated;
+      if (!InflateZlib(std::string_view(payload).substr(position),
+                       4u * 1024u * 1024u, inflated, limitReached)) {
+        continue;
+      }
+      text = DecodeTextBytes(inflated);
     } else {
       text = DecodeTextBytes(
           std::string_view(payload).substr(keywordEnd + 1));
@@ -5003,6 +6573,718 @@ void ReadImageExifMetadata(const FsPath& path, const std::string& extension,
 }
 
 // ---------------------------------------------------------------------------
+// HEIC/HEIF/AVIF still images (ISOBMFF)
+// ---------------------------------------------------------------------------
+//
+// Supported:
+//   * ftyp brands heic/heix/hevc/hevx/heim/heis/hevm/hevs/mif1/msf1/avif/avis
+//     (major brand or any compatible brand).
+//   * A top-level `meta` box with hdlr (ignored), pitm, iinf/infe (version 2
+//     and 3), iloc (versions 0, 1 and 2; construction methods 0 = file offsets
+//     and 1 = idat offsets), iref (cdsc references), iprp/ipco/ispe + ipma and
+//     idat.
+//   * EXIF: an item with item_type "Exif", resolved through iloc; the payload
+//     may start with the 4-byte TIFF-header offset (ISO/IEC 23008-12), then an
+//     optional "Exif\0\0" signature, then the TIFF/EXIF block. When several
+//     Exif items exist, the one referenced from the primary item through a
+//     `cdsc` reference is preferred, otherwise the first Exif item is used.
+//   * XMP: a top-level `uuid` box with UUID BE7ACFCB-97A9-42E8-9C71-999491E3AFAC,
+//     and/or a `mime` item whose content type is application/rdf+xml (or
+//     application/xmp+xml), resolved through iloc.
+//   * Dimensions: the ispe property associated with the primary item
+//     (pitm + ipma), falling back to the first ispe property in ipco. Exif
+//     pixel dimensions are used as a further fallback.
+//
+// Not supported (safe empty/ignored): item construction method 2 (item
+// offsets), compressed items, external data references, HEIF image sequences,
+// AVIF animations and grids (only the primary item is inspected), thumbnails
+// and auxiliary images, and metadata stored in non-standard boxes. Limits:
+// meta boxes up to 16 MiB, uuid/XMP payloads and item data up to 8 MiB, 4096
+// items/extents per structure; truncated or malformed boxes stop parsing
+// without throwing.
+
+struct HeifItem {
+  std::uint32_t id = 0;
+  std::string type;
+  std::string name;
+  std::string contentType;
+};
+
+struct HeifExtent {
+  std::uint64_t offset = 0;
+  std::uint64_t length = 0;
+};
+
+struct HeifLocation {
+  std::uint8_t constructionMethod = 0;
+  std::uint64_t baseOffset = 0;
+  std::vector<HeifExtent> extents;
+};
+
+struct HeifReference {
+  std::string type;
+  std::uint32_t from = 0;
+  std::vector<std::uint32_t> to;
+};
+
+struct HeifProperty {
+  std::string type;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+};
+
+struct HeifAssociation {
+  std::uint32_t itemId = 0;
+  std::vector<std::uint32_t> propertyIndices;
+};
+
+struct HeifMeta {
+  std::vector<HeifItem> items;
+  std::vector<std::pair<std::uint32_t, HeifLocation>> locations;
+  std::vector<HeifReference> references;
+  std::vector<HeifProperty> properties;
+  std::vector<HeifAssociation> associations;
+  std::vector<std::uint32_t> primaryItems;
+  std::string idat;
+  bool hasIdat = false;
+};
+
+bool ReadHeifUInt(std::string_view data, std::size_t& pos, std::size_t bytes,
+                  std::uint64_t& out) {
+  if (bytes > 8 || pos > data.size() || bytes > data.size() - pos) {
+    return false;
+  }
+  std::uint64_t value = 0;
+  for (std::size_t index = 0; index < bytes; ++index) {
+    value = (value << 8) |
+            static_cast<unsigned char>(data[pos + index]);
+  }
+  pos += bytes;
+  out = value;
+  return true;
+}
+
+std::string ReadHeifCString(std::string_view data, std::size_t& pos) {
+  std::string value;
+  while (pos < data.size() && data[pos] != '\0') {
+    if (value.size() < 512) {
+      value.push_back(data[pos]);
+    }
+    ++pos;
+  }
+  if (pos < data.size() && data[pos] == '\0') {
+    ++pos;
+  }
+  return value;
+}
+
+void ParseHeifInfe(std::string_view body, HeifMeta& meta) {
+  if (body.size() < 4 || meta.items.size() >= 4096) {
+    return;
+  }
+  const int version = static_cast<unsigned char>(body[0]);
+  if (version < 2) {
+    return;  // Versions 0/1 carry no item_type and cannot be identified.
+  }
+  std::size_t pos = 4;
+  HeifItem item;
+  if (version == 2) {
+    if (pos + 4 > body.size()) {
+      return;
+    }
+    item.id = ReadU16BE(body, pos);
+    pos += 2;
+  } else {
+    if (pos + 6 > body.size()) {
+      return;
+    }
+    item.id = ReadU32BE(body, pos);
+    pos += 4;
+  }
+  pos += 2;  // item_protection_index
+  if (pos + 4 > body.size()) {
+    return;
+  }
+  item.type.assign(body.substr(pos, 4));
+  pos += 4;
+  item.name = ReadHeifCString(body, pos);
+  if (item.type == "mime") {
+    item.contentType = ReadHeifCString(body, pos);
+  }
+  if (item.id != 0) {
+    meta.items.push_back(std::move(item));
+  }
+}
+
+void ParseHeifIinf(std::string_view body, int version, HeifMeta& meta) {
+  std::size_t pos = 0;
+  if (version == 0) {
+    if (body.size() < 2) {
+      return;
+    }
+    pos = 2;
+  } else {
+    if (body.size() < 4) {
+      return;
+    }
+    pos = 4;
+  }
+  ForEachMp4Box(body.substr(pos),
+                [&](std::string_view type, std::string_view payload) {
+                  if (type == "infe") {
+                    ParseHeifInfe(payload, meta);
+                  }
+                });
+}
+
+void ParseHeifIloc(std::string_view body, int version, HeifMeta& meta) {
+  if (body.size() < 4) {
+    return;
+  }
+  const std::size_t offsetSize = static_cast<unsigned char>(body[0]) >> 4;
+  const std::size_t lengthSize = static_cast<unsigned char>(body[0]) & 0x0F;
+  const std::size_t baseOffsetSize =
+      static_cast<unsigned char>(body[1]) >> 4;
+  const std::size_t indexSize =
+      (version == 1 || version == 2)
+          ? (static_cast<unsigned char>(body[1]) & 0x0F)
+          : 0;
+  if (offsetSize > 8 || lengthSize > 8 || baseOffsetSize > 8 ||
+      indexSize > 8) {
+    return;
+  }
+  std::size_t pos = 2;
+  std::uint64_t itemCount = 0;
+  if (version < 2) {
+    if (pos + 2 > body.size()) {
+      return;
+    }
+    itemCount = ReadU16BE(body, pos);
+    pos += 2;
+  } else {
+    if (pos + 4 > body.size()) {
+      return;
+    }
+    itemCount = ReadU32BE(body, pos);
+    pos += 4;
+  }
+  if (itemCount > 4096) {
+    return;
+  }
+  for (std::uint64_t itemIndex = 0; itemIndex < itemCount; ++itemIndex) {
+    std::uint32_t itemId = 0;
+    if (version < 2) {
+      if (pos + 2 > body.size()) {
+        return;
+      }
+      itemId = ReadU16BE(body, pos);
+      pos += 2;
+    } else {
+      if (pos + 4 > body.size()) {
+        return;
+      }
+      itemId = ReadU32BE(body, pos);
+      pos += 4;
+    }
+    HeifLocation location;
+    if (version == 1 || version == 2) {
+      if (pos + 2 > body.size()) {
+        return;
+      }
+      location.constructionMethod =
+          static_cast<std::uint8_t>(ReadU16BE(body, pos) & 0x0F);
+      pos += 2;
+    }
+    if (pos + 2 > body.size()) {
+      return;
+    }
+    pos += 2;  // data_reference_index
+    std::uint64_t baseOffset = 0;
+    if (!ReadHeifUInt(body, pos, baseOffsetSize, baseOffset)) {
+      return;
+    }
+    location.baseOffset = baseOffset;
+    if (pos + 2 > body.size()) {
+      return;
+    }
+    const std::uint16_t extentCount = ReadU16BE(body, pos);
+    pos += 2;
+    if (extentCount > 64) {
+      return;
+    }
+    for (std::uint16_t extentIndex = 0; extentIndex < extentCount;
+         ++extentIndex) {
+      std::uint64_t ignoredIndex = 0;
+      std::uint64_t offset = 0;
+      std::uint64_t length = 0;
+      if (version == 1 || version == 2) {
+        if (!ReadHeifUInt(body, pos, indexSize, ignoredIndex)) {
+          return;
+        }
+      }
+      if (!ReadHeifUInt(body, pos, offsetSize, offset) ||
+          !ReadHeifUInt(body, pos, lengthSize, length)) {
+        return;
+      }
+      location.extents.push_back({offset, length});
+    }
+    if (meta.locations.size() < 4096) {
+      meta.locations.emplace_back(itemId, std::move(location));
+    }
+  }
+}
+
+void ParseHeifIref(std::string_view body, int version, HeifMeta& meta) {
+  ForEachMp4Box(body, [&](std::string_view type, std::string_view payload) {
+    HeifReference reference;
+    reference.type.assign(type);
+    std::size_t pos = 0;
+    if (version == 0) {
+      if (payload.size() < 4) {
+        return;
+      }
+      reference.from = ReadU16BE(payload, 0);
+      pos = 2;
+    } else {
+      if (payload.size() < 6) {
+        return;
+      }
+      reference.from = ReadU32BE(payload, 0);
+      pos = 4;
+    }
+    if (pos + 2 > payload.size()) {
+      return;
+    }
+    const std::uint16_t count = ReadU16BE(payload, pos);
+    pos += 2;
+    if (count > 256) {
+      return;
+    }
+    for (std::uint16_t index = 0; index < count; ++index) {
+      if (version == 0) {
+        if (pos + 2 > payload.size()) {
+          return;
+        }
+        reference.to.push_back(ReadU16BE(payload, pos));
+        pos += 2;
+      } else {
+        if (pos + 4 > payload.size()) {
+          return;
+        }
+        reference.to.push_back(ReadU32BE(payload, pos));
+        pos += 4;
+      }
+    }
+    if (meta.references.size() < 4096) {
+      meta.references.push_back(std::move(reference));
+    }
+  });
+}
+
+void ParseHeifIprp(std::string_view body, HeifMeta& meta) {
+  ForEachMp4Box(body, [&](std::string_view type, std::string_view payload) {
+    if (type == "ipco") {
+      ForEachMp4Box(payload, [&](std::string_view propertyType,
+                                 std::string_view propertyBody) {
+        if (meta.properties.size() >= 1024) {
+          return;
+        }
+        HeifProperty property;
+        property.type.assign(propertyType);
+        if (propertyType == "ispe" && propertyBody.size() >= 12) {
+          property.width = ReadU32BE(propertyBody, 4);
+          property.height = ReadU32BE(propertyBody, 8);
+        }
+        meta.properties.push_back(std::move(property));
+      });
+      return;
+    }
+    if (type != "ipma" || payload.size() < 8) {
+      return;
+    }
+    const int version = static_cast<unsigned char>(payload[0]);
+    const std::uint32_t flags = ReadU32BE(payload, 0) & 0xFFFFFFu;
+    const bool wideIndex = (flags & 1u) != 0;
+    std::size_t pos = 4;
+    const std::uint32_t entryCount = ReadU32BE(payload, pos);
+    pos += 4;
+    if (entryCount > 4096) {
+      return;
+    }
+    for (std::uint32_t entry = 0; entry < entryCount; ++entry) {
+      HeifAssociation association;
+      if (version < 1) {
+        if (pos + 2 > payload.size()) {
+          return;
+        }
+        association.itemId = ReadU16BE(payload, pos);
+        pos += 2;
+      } else {
+        if (pos + 4 > payload.size()) {
+          return;
+        }
+        association.itemId = ReadU32BE(payload, pos);
+        pos += 4;
+      }
+      if (pos >= payload.size()) {
+        return;
+      }
+      const std::uint8_t associationCount =
+          static_cast<unsigned char>(payload[pos++]);
+      if (associationCount > 64) {
+        return;
+      }
+      for (std::uint8_t index = 0; index < associationCount; ++index) {
+        if (wideIndex) {
+          if (pos + 2 > payload.size()) {
+            return;
+          }
+          association.propertyIndices.push_back(ReadU16BE(payload, pos) &
+                                                0x7FFFu);
+          pos += 2;
+        } else {
+          if (pos + 1 > payload.size()) {
+            return;
+          }
+          association.propertyIndices.push_back(
+              static_cast<unsigned char>(payload[pos]) & 0x7Fu);
+          ++pos;
+        }
+      }
+      meta.associations.push_back(std::move(association));
+    }
+  });
+}
+
+void ParseHeifMeta(std::string_view payload, HeifMeta& meta) {
+  if (payload.size() < 4) {
+    return;
+  }
+  ForEachMp4Box(payload.substr(4),
+                [&](std::string_view type, std::string_view child) {
+                  const int version =
+                      child.size() >= 4
+                          ? static_cast<unsigned char>(child[0])
+                          : 0;
+                  const std::string_view body =
+                      child.size() > 4 ? child.substr(4) : std::string_view();
+                  if (type == "iinf") {
+                    ParseHeifIinf(body, version, meta);
+                  } else if (type == "iloc") {
+                    ParseHeifIloc(body, version, meta);
+                  } else if (type == "iref") {
+                    ParseHeifIref(body, version, meta);
+                  } else if (type == "iprp") {
+                    ParseHeifIprp(body, meta);
+                  } else if (type == "pitm") {
+                    if (version == 0 && child.size() >= 6) {
+                      meta.primaryItems.push_back(ReadU16BE(child, 4));
+                    } else if (version != 0 && child.size() >= 8) {
+                      meta.primaryItems.push_back(ReadU32BE(child, 4));
+                    }
+                  } else if (type == "idat") {
+                    if (child.size() <= 16u * 1024u * 1024u) {
+                      meta.idat.assign(child);
+                      meta.hasIdat = true;
+                    }
+                  }
+                });
+}
+
+bool ReadHeifItemData(const FsPath& path, const HeifMeta& meta,
+                      std::uint32_t itemId, std::size_t maxBytes,
+                      std::string& out) {
+  out.clear();
+  const HeifLocation* location = nullptr;
+  for (const auto& entry : meta.locations) {
+    if (entry.first == itemId) {
+      location = &entry.second;
+      break;
+    }
+  }
+  if (location == nullptr || location->constructionMethod > 1) {
+    return false;
+  }
+  std::uint64_t total = 0;
+  for (const HeifExtent& extent : location->extents) {
+    if (extent.length > maxBytes || total + extent.length > maxBytes) {
+      return false;
+    }
+    total += extent.length;
+  }
+  if (total == 0) {
+    return false;
+  }
+  for (const HeifExtent& extent : location->extents) {
+    if (extent.length == 0) {
+      continue;
+    }
+    if (extent.offset > 0xFFFFFFFFFFFFFFFFull - location->baseOffset) {
+      return false;
+    }
+    const std::uint64_t offset = location->baseOffset + extent.offset;
+    if (location->constructionMethod == 0) {
+      std::string chunk;
+      if (!ReadFileAt(path, offset, extent.length, chunk) ||
+          chunk.size() != extent.length) {
+        return false;
+      }
+      out += chunk;
+    } else {
+      if (!meta.hasIdat || offset > meta.idat.size() ||
+          extent.length > meta.idat.size() - offset) {
+        return false;
+      }
+      out.append(meta.idat, static_cast<std::size_t>(offset),
+                 static_cast<std::size_t>(extent.length));
+    }
+  }
+  return !out.empty();
+}
+
+bool ExtractHeifExifTiff(std::string_view item, std::string& tiff) {
+  tiff.clear();
+  std::string_view rest;
+  if (item.size() >= 6 &&
+      item.compare(0, 6, std::string_view("Exif\0\0", 6)) == 0) {
+    // Some writers store the Exif signature at byte 0 without the leading
+    // TIFF-header offset field.
+    rest = item.substr(6);
+  } else {
+    if (item.size() < 8) {
+      return false;
+    }
+    const std::uint32_t offset = ReadU32BE(item, 0);
+    if (offset > item.size() - 4) {
+      return false;
+    }
+    rest = item.substr(4 + offset);
+    if (rest.size() >= 6 &&
+        rest.compare(0, 6, std::string_view("Exif\0\0", 6)) == 0) {
+      rest.remove_prefix(6);
+    }
+  }
+  if (rest.size() < 8) {
+    return false;
+  }
+  if (!((rest[0] == 'I' && rest[1] == 'I') ||
+        (rest[0] == 'M' && rest[1] == 'M'))) {
+    return false;
+  }
+  tiff.assign(rest);
+  return true;
+}
+
+bool HeifBrandIsStillImage(std::string_view brand) {
+  static const char* kBrands[] = {"heic", "heix", "hevc", "hevx", "heim",
+                                  "heis", "hevm", "hevs", "mif1", "msf1",
+                                  "avif", "avis"};
+  for (const char* candidate : kBrands) {
+    if (brand == candidate) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ReadHeifMetadata(const FsPath& path, MetadataInfo& out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  input.seekg(0, std::ios::end);
+  const std::streamoff sizeOff = input.tellg();
+  if (sizeOff < 8) {
+    return;
+  }
+  const std::uint64_t fileSize = static_cast<std::uint64_t>(sizeOff);
+  input.seekg(0, std::ios::beg);
+  bool brandRecognized = false;
+  bool hasMeta = false;
+  std::string metaPayload;
+  std::vector<std::string> xmpPackets;
+  std::uint64_t position = 0;
+  int guard = 0;
+  while (position + 8 <= fileSize && guard++ < 4096) {
+    input.seekg(static_cast<std::streamoff>(position), std::ios::beg);
+    if (!input) {
+      break;
+    }
+    unsigned char header[16] = {0};
+    if (!ReadStreamExact(input, header, 8)) {
+      break;
+    }
+    const std::string_view headerView(reinterpret_cast<const char*>(header),
+                                      8);
+    std::uint64_t size = ReadU32BE(headerView, 0);
+    const std::string type(headerView.substr(4, 4));
+    std::uint64_t headerSize = 8;
+    if (size == 1) {
+      if (!ReadStreamExact(input, header + 8, 8)) {
+        break;
+      }
+      size = ReadU64BE(
+          std::string_view(reinterpret_cast<const char*>(header) + 8, 8), 0);
+      headerSize = 16;
+    } else if (size == 0) {
+      size = fileSize - position;
+    }
+    if (size < headerSize || size > fileSize - position) {
+      break;
+    }
+    const std::uint64_t payloadSize = size - headerSize;
+    if (type == "ftyp" && payloadSize >= 4 && payloadSize <= 4096) {
+      std::string ftyp;
+      if (ReadFileAt(path, position + headerSize, payloadSize, ftyp) &&
+          ftyp.size() >= 4) {
+        if (HeifBrandIsStillImage(std::string_view(ftyp).substr(0, 4))) {
+          brandRecognized = true;
+        }
+        for (std::size_t index = 8; index + 4 <= ftyp.size(); index += 4) {
+          if (HeifBrandIsStillImage(
+                  std::string_view(ftyp).substr(index, 4))) {
+            brandRecognized = true;
+          }
+        }
+      }
+    } else if (type == "meta" && !hasMeta && payloadSize >= 4 &&
+               payloadSize <= 16u * 1024u * 1024u) {
+      if (ReadFileAt(path, position + headerSize, payloadSize, metaPayload)) {
+        hasMeta = true;
+      }
+    } else if (type == "uuid" && payloadSize >= 16 &&
+               payloadSize <= 8u * 1024u * 1024u + 16) {
+      std::string uuidBox;
+      if (ReadFileAt(path, position + headerSize, payloadSize, uuidBox) &&
+          uuidBox.size() >= 16) {
+        static const unsigned char kXmpUuid[16] = {
+            0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8,
+            0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC};
+        if (std::memcmp(uuidBox.data(), kXmpUuid, 16) == 0) {
+          xmpPackets.push_back(uuidBox.substr(16));
+        }
+      }
+    }
+    position += size;
+  }
+  if (!brandRecognized) {
+    return;
+  }
+  HeifMeta meta;
+  if (hasMeta) {
+    ParseHeifMeta(metaPayload, meta);
+  }
+  // Dimensions: primary item's ispe first, then the first ispe property.
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  const std::uint32_t primaryId =
+      meta.primaryItems.empty() ? 0 : meta.primaryItems.front();
+  bool haveDimensions = false;
+  if (primaryId != 0) {
+    for (const HeifAssociation& association : meta.associations) {
+      if (association.itemId != primaryId) {
+        continue;
+      }
+      for (const std::uint32_t propertyIndex :
+           association.propertyIndices) {
+        if (propertyIndex == 0 ||
+            propertyIndex > meta.properties.size()) {
+          continue;
+        }
+        const HeifProperty& property =
+            meta.properties[propertyIndex - 1];
+        if (property.type == "ispe" && property.width > 0 &&
+            property.height > 0) {
+          width = property.width;
+          height = property.height;
+          haveDimensions = true;
+          break;
+        }
+      }
+      if (haveDimensions) {
+        break;
+      }
+    }
+  }
+  if (!haveDimensions) {
+    for (const HeifProperty& property : meta.properties) {
+      if (property.type == "ispe" && property.width > 0 &&
+          property.height > 0) {
+        width = property.width;
+        height = property.height;
+        haveDimensions = true;
+        break;
+      }
+    }
+  }
+  // EXIF first, then XMP, matching the precedence used for JPEG/PNG/WebP
+  // (XMP fills or overrides fields that EXIF also carries).
+  const HeifItem* chosenExif = nullptr;
+  if (primaryId != 0) {
+    for (const HeifReference& reference : meta.references) {
+      if (reference.type != "cdsc") {
+        continue;
+      }
+      if (std::find(reference.to.begin(), reference.to.end(), primaryId) ==
+          reference.to.end()) {
+        continue;
+      }
+      for (const HeifItem& item : meta.items) {
+        if (item.id == reference.from && item.type == "Exif") {
+          chosenExif = &item;
+          break;
+        }
+      }
+      if (chosenExif != nullptr) {
+        break;
+      }
+    }
+  }
+  if (chosenExif == nullptr) {
+    for (const HeifItem& item : meta.items) {
+      if (item.type == "Exif") {
+        chosenExif = &item;
+        break;
+      }
+    }
+  }
+  if (chosenExif != nullptr) {
+    std::string exifItem;
+    std::string tiff;
+    if (ReadHeifItemData(path, meta, chosenExif->id, 8u * 1024u * 1024u,
+                         exifItem) &&
+        ExtractHeifExifTiff(exifItem, tiff)) {
+      ExifInfo exif;
+      if (ParseExifTiff(tiff, exif)) {
+        ApplyExifInfo(exif, out);
+      }
+    }
+  }
+  for (const std::string& packet : xmpPackets) {
+    ApplyXmpPacket(packet, out);
+  }
+  for (const HeifItem& item : meta.items) {
+    if (item.type != "mime") {
+      continue;
+    }
+    if (item.contentType != "application/rdf+xml" &&
+        item.contentType != "application/xmp+xml") {
+      continue;
+    }
+    std::string data;
+    if (ReadHeifItemData(path, meta, item.id, 8u * 1024u * 1024u, data)) {
+      ApplyXmpPacket(data, out);
+    }
+  }
+  if (haveDimensions) {
+    // ispe is authoritative for the container's display dimensions; EXIF
+    // pixel dimensions remain a fallback when no ispe property is present.
+    out.width = static_cast<int>(width);
+    out.height = static_cast<int>(height);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Offline GPS reverse lookup (META-006 optional): small curated city table.
 // ---------------------------------------------------------------------------
 
@@ -5341,6 +7623,42 @@ void ReverseGeocodeGps(MetadataInfo& out) {
   }
 }
 
+// Clamps every text field to 64 KiB of UTF-8 without splitting a multi-byte
+// sequence, and drops trailing NULs. This bounds memory and downstream rename
+// buffers even when a source file carries an oversized metadata value.
+void ClampUtf8String(std::string& value, std::size_t maxBytes) {
+  while (!value.empty() && value.back() == '\0') {
+    value.pop_back();
+  }
+  if (value.size() <= maxBytes) {
+    return;
+  }
+  std::size_t length = maxBytes;
+  while (length > 0 &&
+         (static_cast<unsigned char>(value[length]) & 0xC0) == 0x80) {
+    --length;
+  }
+  value.resize(length);
+}
+
+void ClampMetadataStrings(MetadataInfo& out) {
+  constexpr std::size_t kMaxTextBytes = 64u * 1024u;
+  std::string* fields[] = {
+      &out.title,       &out.author,      &out.subject,
+      &out.description, &out.keywords,    &out.copyright,
+      &out.created,     &out.modified,    &out.taken,
+      &out.make,        &out.model,       &out.artist,
+      &out.album,       &out.track,       &out.year,
+      &out.codec,       &out.font_family, &out.font_subfamily,
+      &out.font_full_name, &out.gps,      &out.gps_city,
+      &out.gps_region,  &out.gps_country, &out.category,
+      &out.application, &out.app_version, &out.company,
+      &out.manager,     &out.last_modified_by};
+  for (std::string* field : fields) {
+    ClampUtf8String(*field, kMaxTextBytes);
+  }
+}
+
 }  // namespace
 
 bool ReadMetadata(const FsPath& source, MetadataInfo& out) {
@@ -5359,13 +7677,23 @@ bool ReadMetadata(const FsPath& source, MetadataInfo& out) {
     } else if (extension == ".jpg" || extension == ".jpeg" ||
                extension == ".png" || extension == ".tif" ||
                extension == ".tiff" || extension == ".bmp" ||
-               extension == ".gif" || extension == ".webp" ||
-               extension == ".heic" || extension == ".heif") {
+               extension == ".gif" || extension == ".webp") {
 #ifdef _WIN32
       ReadImageMetadata(source, out);
 #endif
       ReadImageExifMetadata(source, extension, out);
       ReadImageTextMetadata(source, extension, out);
+      if (out.subject.empty() && !out.description.empty()) {
+        out.subject = out.description;
+      } else if (out.description.empty() && !out.subject.empty()) {
+        out.description = out.subject;
+      }
+    } else if (extension == ".heic" || extension == ".heif" ||
+               extension == ".avif" || extension == ".avifs") {
+#ifdef _WIN32
+      ReadImageMetadata(source, out);
+#endif
+      ReadHeifMetadata(source, out);
       if (out.subject.empty() && !out.description.empty()) {
         out.subject = out.description;
       } else if (out.description.empty() && !out.subject.empty()) {
@@ -5388,10 +7716,19 @@ bool ReadMetadata(const FsPath& source, MetadataInfo& out) {
                extension == ".ttc" || extension == ".otc") {
       ReadFontMetadata(source, out);
     }
+    if (out.encrypted) {
+      // Encrypted/password-protected sources: report the condition and leave
+      // every metadata field (including filesystem date fallbacks) empty.
+      const bool encrypted = out.encrypted;
+      out = MetadataInfo{};
+      out.encrypted = encrypted;
+      return true;
+    }
     FillFileTimes(source, out);
     if (out.has_gps) {
       ReverseGeocodeGps(out);
     }
+    ClampMetadataStrings(out);
     return true;
   } catch (...) {
     out = MetadataInfo{};

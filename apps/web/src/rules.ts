@@ -22,6 +22,13 @@ export interface RuleItem {
   counterScope: "global" | "parent";
   delimiter: string;
   trimFields: boolean;
+  // RULE-001 insert_at: zero-based code-point position (negative counts from
+  // the end; "start"/"end" aliases accepted) and insert target.
+  insertPosition: string;
+  insertTarget: "stem" | "full";
+  // RULE-010 date rule: timestamp source and time zone.
+  dateSource: "modified" | "created" | "accessed";
+  dateTimezone: "local" | "utc";
   // RULE-017: restricted sandbox script source (complete new file name must be
   // returned). Empty for every other rule type.
   script: string;
@@ -166,6 +173,18 @@ export const RULE_TYPE_GROUPS: RuleTypeGroup[] = [
         },
       },
       {
+        value: "insert_at",
+        get label() {
+          return t("rule.type.insert_at.label");
+        },
+        get hint() {
+          return t("rule.type.insert_at.hint");
+        },
+        get example() {
+          return t("rule.type.insert_at.example");
+        },
+      },
+      {
         value: "case",
         get label() {
           return t("rule.type.case.label");
@@ -282,6 +301,9 @@ export const RULE_LABELS: Record<RuleType, string> = {
   get split_template() {
     return t("rule.type.split_template.label");
   },
+  get insert_at() {
+    return t("rule.type.insert_at.label");
+  },
   get script() {
     return t("rule.type.script.label");
   },
@@ -337,6 +359,10 @@ const BASE_RULE: Omit<RuleItem, "id" | "type"> = {
   counterScope: "global",
   delimiter: "-",
   trimFields: false,
+  insertPosition: "0",
+  insertTarget: "stem",
+  dateSource: "modified",
+  dateTimezone: "local",
   script: "",
 };
 
@@ -368,6 +394,13 @@ export function createRule(type: RuleType, overrides: Partial<RuleItem> = {}): R
       rule.format = "yyyyMMdd";
       rule.position = "prefix";
       rule.separator = "-";
+      rule.dateSource = "modified";
+      rule.dateTimezone = "local";
+      break;
+    case "insert_at":
+      rule.insertPosition = "0";
+      rule.insertTarget = "stem";
+      rule.text = "";
       break;
     case "template":
       rule.text = "{name}-{date:yyyyMMdd}{ext}";
@@ -400,12 +433,20 @@ export function createRuleFromApi(api: ApiRule): RuleItem {
   if (api.step !== undefined) overrides.step = api.step;
   if (api.padding !== undefined) overrides.padding = api.padding;
   if (api.separator !== undefined) overrides.separator = api.separator;
-  if (api.position !== undefined) overrides.position = api.position;
+  if (api.position === "prefix" || api.position === "suffix" || api.position === "only") {
+    overrides.position = api.position;
+  }
   if (api.format !== undefined) overrides.format = api.format;
   if (api.seed !== undefined) overrides.seed = api.seed;
   if (api.counter_scope !== undefined) overrides.counterScope = api.counter_scope;
   if (api.delimiter !== undefined) overrides.delimiter = api.delimiter;
   if (api.trim_fields !== undefined) overrides.trimFields = api.trim_fields;
+  if (api.type === "insert_at" && api.position !== undefined) {
+    overrides.insertPosition = String(api.position);
+  }
+  if (api.target !== undefined) overrides.insertTarget = api.target;
+  if (api.source !== undefined) overrides.dateSource = api.source;
+  if (api.timezone !== undefined) overrides.dateTimezone = api.timezone;
   if (api.script !== undefined) overrides.script = api.script;
   return createRule(api.type, overrides);
 }
@@ -433,6 +474,20 @@ export function ruleToApi(rule: RuleItem): ApiRule {
     case "add_prefix":
     case "add_suffix":
       return { type: rule.type, text: rule.text };
+    case "insert_at": {
+      // Numeric strings become JSON integers; "start"/"end" stay strings.
+      const positionText = rule.insertPosition.trim();
+      const numeric = /^-?[0-9]+$/.test(positionText);
+      const position: number | string = numeric
+        ? Math.max(-10000, Math.min(10000, Number(positionText)))
+        : positionText || "0";
+      return {
+        type: rule.type,
+        position,
+        text: rule.text,
+        target: rule.insertTarget === "full" ? "full" : "stem",
+      };
+    }
     case "numbering":
       return {
         type: rule.type,
@@ -469,6 +524,8 @@ export function ruleToApi(rule: RuleItem): ApiRule {
         format: rule.format,
         position: rule.position,
         separator: rule.separator,
+        ...(rule.dateSource !== "modified" ? { source: rule.dateSource } : {}),
+        ...(rule.dateTimezone !== "local" ? { timezone: rule.dateTimezone } : {}),
       };
     case "template":
       return { type: rule.type, text: rule.text };
@@ -514,6 +571,26 @@ export function validateRule(rule: RuleItem): string | null {
     case "add_prefix":
     case "add_suffix":
       return rule.text ? null : t("rule.validate.textRequired");
+    case "insert_at": {
+      if (!rule.text) {
+        return t("rule.validate.insertTextRequired");
+      }
+      const positionText = rule.insertPosition.trim();
+      if (positionText === "start" || positionText === "end") {
+        return null;
+      }
+      if (!/^-?[0-9]+$/.test(positionText)) {
+        return t("rule.validate.insertPosition");
+      }
+      const position = Number(positionText);
+      if (!Number.isFinite(position) || position < -10000 || position > 10000) {
+        return t("rule.validate.insertPositionRange");
+      }
+      if (rule.insertTarget !== "stem" && rule.insertTarget !== "full") {
+        return t("rule.validate.insertTarget");
+      }
+      return null;
+    }
     case "numbering":
       if (rule.start < 0) {
         return t("rule.validate.startNonNegative");
@@ -537,6 +614,12 @@ export function validateRule(rule: RuleItem): string | null {
       }
       if (/[{}]/.test(rule.format)) {
         return t("rule.validate.dateFormatBraces");
+      }
+      if (!["modified", "created", "accessed"].includes(rule.dateSource)) {
+        return t("rule.validate.dateSource");
+      }
+      if (!["local", "utc"].includes(rule.dateTimezone)) {
+        return t("rule.validate.dateTimezone");
       }
       return null;
     case "template":
@@ -799,7 +882,7 @@ function modeLabel(mode: string | undefined, fallback: string): string {
   return text === key ? value : text;
 }
 
-function positionLabel(position: string | undefined): string {
+function positionLabel(position: string | number | undefined): string {
   if (position === "only") return t("rule.param.position.only");
   if (position === "suffix") return t("rule.param.position.suffix");
   return t("rule.param.position.prefix");
@@ -829,6 +912,17 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
     case "add_prefix":
     case "add_suffix":
       return [{ label: t("rule.param.text"), value: rule.text ?? "", code: true }];
+    case "insert_at":
+      return [
+        { label: t("rule.param.position"), value: String(rule.position ?? 0) },
+        {
+          value:
+            rule.target === "full"
+              ? t("rule.param.insertTargetFull")
+              : t("rule.param.insertTargetStem"),
+        },
+        { label: t("rule.param.text"), value: rule.text ?? "", code: true },
+      ];
     case "numbering":
       if (rule.mode === "uuid") {
         return [
@@ -867,6 +961,18 @@ export function ruleParameters(rule: ApiRule): RuleParameter[] {
     case "date":
       return [
         { label: t("rule.param.format"), value: rule.format ?? "yyyyMMdd", code: true },
+        ...(rule.source && rule.source !== "modified"
+          ? [
+              {
+                label: t("rule.param.dateSource"),
+                value:
+                  rule.source === "created"
+                    ? t("rule.param.dateSourceCreated")
+                    : t("rule.param.dateSourceAccessed"),
+              },
+            ]
+          : []),
+        ...(rule.timezone === "utc" ? [{ value: t("rule.param.dateTimezoneUtc") }] : []),
         { label: t("rule.param.separator"), value: rule.separator ?? "-", code: true },
         { value: rule.position === "suffix" ? t("rule.param.position.suffix") : t("rule.param.position.prefix") },
       ];

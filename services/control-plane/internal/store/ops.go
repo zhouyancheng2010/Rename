@@ -90,6 +90,67 @@ var ErrRestoreInvalid = errors.New("backup document is not restorable")
 // account; restoring it would leave the control plane unadministrable.
 var ErrRestoreNoAdmin = errors.New("backup does not contain an administrator account")
 
+// restoreColumnDefaults supplies values for columns that were added after a
+// backup was taken (for example round-2 backups do not contain the round-3
+// agent mTLS columns). RestoreMetadata uses INSERT ... SELECT * FROM
+// json_populate_recordset, which yields NULL for missing JSON keys; without
+// these defaults an older backup would fail on NOT NULL constraints. Keeping
+// the defaults here preserves backward compatibility with backups produced by
+// earlier releases while still failing and rolling back on genuinely
+// incompatible documents (missing core columns, broken foreign keys).
+var restoreColumnDefaults = map[string]map[string]any{
+	"agents": {
+		"owner_user_id":    "",
+		"path_scopes":      []string{},
+		"registered_roots": []string{},
+		"mtls_fingerprint": "",
+		"mtls_subject":     "",
+		"mtls_san":         []string{},
+		"mtls_bound_at":    nil,
+	},
+	"sessions": {
+		"organization_id": "",
+	},
+	"webauthn_credentials": {
+		"alg":    0,
+		"aaguid": "",
+	},
+}
+
+// injectRestoreDefaults adds missing columns with their defaults to every row
+// of a backup table. Tables without added columns are returned unchanged; a
+// malformed row array is returned unchanged so the insert reports the error.
+func injectRestoreDefaults(table string, raw []byte) []byte {
+	defaults := restoreColumnDefaults[table]
+	if len(defaults) == 0 {
+		return raw
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return raw
+	}
+	for index := range rows {
+		if rows[index] == nil {
+			rows[index] = map[string]json.RawMessage{}
+		}
+		for column, value := range defaults {
+			if _, present := rows[index][column]; present {
+				continue
+			}
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				continue
+			}
+			rows[index][column] = encoded
+		}
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
 // RestoreResult reports the outcome of a metadata restore.
 type RestoreResult struct {
 	Tables              map[string]int `json:"tables"`
@@ -175,9 +236,10 @@ func (s *Store) RestoreMetadata(ctx context.Context, tables map[string]json.RawM
 		if trimmed[0] != '[' {
 			return RestoreResult{}, fmt.Errorf("%w: table %q is not a JSON array", ErrRestoreInvalid, table)
 		}
+		normalized := injectRestoreDefaults(table, trimmed)
 		insertSQL := fmt.Sprintf(
 			`INSERT INTO %s SELECT * FROM json_populate_recordset(NULL::%s, $1::json)`, table, table)
-		tag, execErr := tx.Exec(ctx, insertSQL, string(trimmed))
+		tag, execErr := tx.Exec(ctx, insertSQL, string(normalized))
 		if execErr != nil {
 			return RestoreResult{}, fmt.Errorf("restore table %s: %w", table, execErr)
 		}

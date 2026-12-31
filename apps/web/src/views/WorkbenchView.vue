@@ -61,6 +61,7 @@ import {
   stateLabel,
 } from "../utils";
 import { addRecentDir, pendingPath, workbenchPath } from "../workbenchState";
+import { t } from "../i18n";
 
 interface Crumb {
   label: string;
@@ -104,11 +105,11 @@ const previewCardRef = ref<HTMLElement | null>(null);
 const commonMethods = computed(() => RULE_TYPE_GROUPS[0]?.options ?? []);
 const moreMethods = computed(() => RULE_TYPE_GROUPS.slice(1).flatMap((group) => group.options));
 
-const wizardSteps = [
-  { n: 1 as const, title: "选择文件", desc: "勾选要改名的文件" },
-  { n: 2 as const, title: "选择改名方式", desc: "选一个最接近的方式" },
-  { n: 3 as const, title: "预览并执行", desc: "核对新名称后执行" },
-];
+const wizardSteps = computed(() => [
+  { n: 1 as const, title: t("workbench.step.files.title"), desc: t("workbench.step.files.desc") },
+  { n: 2 as const, title: t("workbench.step.method.title"), desc: t("workbench.step.method.desc") },
+  { n: 3 as const, title: t("workbench.step.preview.title"), desc: t("workbench.step.preview.desc") },
+]);
 
 let previewSequence = 0;
 let selectionSyncSuppressed = false;
@@ -161,7 +162,7 @@ const canExecute = computed(() => {
 });
 const executeLabel = computed(() => {
   const ready = previewResult.value?.summary.ready ?? 0;
-  return ready > 0 ? `执行 ${ready} 项改名` : "执行改名";
+  return ready > 0 ? t("workbench.executeReady", { n: ready }) : t("workbench.execute");
 });
 
 const crumbs = computed<Crumb[]>(() => {
@@ -206,19 +207,19 @@ function ruleError(rule: RuleItem): string {
 }
 
 function ruleTitle(rule: RuleItem): string {
-  return RULE_LABELS[rule.type] ?? "改名方式";
+  return RULE_LABELS[rule.type] ?? t("workbench.ruleFallback");
 }
 
-const TEMPLATE_HINTS = [
-  { token: "{name}", desc: "原文件名主体" },
-  { token: "{ext}", desc: "扩展名（含点）" },
-  { token: "{parent}", desc: "父文件夹名" },
-  { token: "{index}", desc: "序号（从 1 开始）" },
-  { token: "{index:3}", desc: "补零到 3 位的序号" },
-  { token: "{date}", desc: "修改日期 yyyyMMdd" },
-  { token: "{date:yyyy-MM-dd}", desc: "自定义日期格式" },
-  { token: "{size}", desc: "文件字节数" },
-];
+const TEMPLATE_HINTS = computed(() => [
+  { token: "{name}", desc: t("workbench.tpl.name") },
+  { token: "{ext}", desc: t("workbench.tpl.ext") },
+  { token: "{parent}", desc: t("workbench.tpl.parent") },
+  { token: "{index}", desc: t("workbench.tpl.index") },
+  { token: "{index:3}", desc: t("workbench.tpl.indexPad") },
+  { token: "{date}", desc: t("workbench.tpl.date") },
+  { token: "{date:yyyy-MM-dd}", desc: t("workbench.tpl.dateCustom") },
+  { token: "{size}", desc: t("workbench.tpl.size") },
+]);
 
 function insertTemplateToken(rule: RuleItem, token: string) {
   const active = document.activeElement as HTMLTextAreaElement | null;
@@ -251,21 +252,22 @@ function filtersToApi(): Filters | undefined {
 }
 
 function driveLabel(drive: DriveInfo): string {
+  const free = formatBytes(drive.free_bytes);
   if (drive.letter.toUpperCase() === "C") {
-    return `${drive.letter}: 系统盘 · 可用 ${formatBytes(drive.free_bytes)}`;
+    return t("workbench.drive.system", { letter: drive.letter, free });
   }
   const kind =
     drive.type === "fixed"
-      ? "本地磁盘"
+      ? t("workbench.drive.fixed")
       : drive.type === "removable"
-        ? "可移动磁盘"
+        ? t("workbench.drive.removable")
         : drive.type === "remote"
-          ? "网络磁盘"
+          ? t("workbench.drive.remote")
           : drive.type === "cdrom"
-            ? "光盘"
-            : "磁盘";
+            ? t("workbench.drive.cdrom")
+            : t("workbench.drive.disk");
   const label = drive.label ? ` ${drive.label}` : "";
-  return `${drive.letter}: ${kind}${label} · 可用 ${formatBytes(drive.free_bytes)}`;
+  return t("workbench.drive.other", { letter: drive.letter, kind, label, free });
 }
 
 function updateSelectedDrive(path: string) {
@@ -354,7 +356,7 @@ async function loadMore() {
 async function openDirectory(path: string) {
   const target = path.trim();
   if (!target) {
-    ElMessage.warning("请输入文件夹路径");
+    ElMessage.warning(t("workbench.msg.enterPath"));
     return;
   }
   loadingDir.value = true;
@@ -415,7 +417,7 @@ function goToStep(step: 1 | 2 | 3) {
 
 function goNextFromFiles() {
   if (effectiveSelectedPaths.value.length === 0) {
-    ElMessage.warning("请先勾选至少一个要改名的文件");
+    ElMessage.warning(t("workbench.msg.selectFirst"));
     return;
   }
   currentStep.value = 2;
@@ -463,12 +465,12 @@ function rulesToApi() {
 
 async function runPreview(autoStep: boolean) {
   if (effectiveSelectedPaths.value.length === 0) {
-    ElMessage.warning("请先勾选至少一个文件");
+    ElMessage.warning(t("workbench.msg.selectFirstGeneric"));
     currentStep.value = 1;
     return;
   }
   if (rules.value.length === 0) {
-    ElMessage.warning("请先选择一种改名方式");
+    ElMessage.warning(t("workbench.msg.chooseMethod"));
     currentStep.value = 2;
     methodPickerOpen.value = true;
     return;
@@ -476,7 +478,7 @@ async function runPreview(autoStep: boolean) {
   for (let index = 0; index < rules.value.length; index += 1) {
     const problem = validateRule(rules.value[index]);
     if (problem) {
-      ElMessage.warning(`第 ${index + 1} 条规则：${problem}`);
+      ElMessage.warning(t("workbench.msg.ruleError", { index: index + 1, problem }));
       currentStep.value = 2;
       return;
     }
@@ -488,7 +490,7 @@ async function runPreview(autoStep: boolean) {
     if (sequence !== previewSequence) return;
     previewResult.value = result;
     if (result.summary.ready === 0 && result.summary.conflict === 0 && result.summary.error === 0) {
-      ElMessage.info("当前选择在规则下不会产生名称变化");
+      ElMessage.info(t("workbench.msg.noChange"));
     }
     if (autoStep) {
       currentStep.value = 3;
@@ -515,11 +517,11 @@ async function executeChanges() {
   if (!previewResult.value || !canExecute.value) return;
   try {
     await ElMessageBox.confirm(
-      `将执行 ${previewResult.value.summary.ready} 项文件改名。执行后可在任务记录中撤销，是否继续？`,
-      "确认执行改名",
+      t("workbench.confirm.executeMessage", { ready: previewResult.value.summary.ready }),
+      t("workbench.confirm.executeTitle"),
       {
-        confirmButtonText: "执行改名",
-        cancelButtonText: "再检查一下",
+        confirmButtonText: t("workbench.confirm.executeOk"),
+        cancelButtonText: t("workbench.confirm.reviewAgain"),
         type: "warning",
         distinguishCancelAndClose: true,
       },
@@ -535,12 +537,19 @@ async function executeChanges() {
     lastJob.value = job;
     if (job.state === "succeeded") {
       ElMessage.success(
-        `已完成 ${job.summary.done ?? 0} 项改名${job.summary.unchanged ? `，跳过 ${job.summary.unchanged} 项未变化` : ""}`,
+        t("workbench.result.success", {
+          done: job.summary.done ?? 0,
+          unchanged: job.summary.unchanged
+            ? t("workbench.result.unchanged", { n: job.summary.unchanged })
+            : "",
+        }),
       );
     } else if (job.state === "partial") {
-      ElMessage.warning(`部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`);
+      ElMessage.warning(
+        t("workbench.result.partial", { done: job.summary.done ?? 0, failed: job.summary.failed ?? 0 }),
+      );
     } else {
-      ElMessage.error(`改名失败：${job.summary.failed ?? 0} 项`);
+      ElMessage.error(t("workbench.result.failed", { failed: job.summary.failed ?? 0 }));
     }
     externalPaths.value = [];
     await refreshCurrent();
@@ -555,9 +564,13 @@ async function undoLast() {
   if (!lastJob.value) return;
   try {
     await ElMessageBox.confirm(
-      "撤销会把本次已改名的文件恢复为原名；若原路径已被占用则无法恢复。是否继续？",
-      "确认撤销",
-      { confirmButtonText: "撤销改名", cancelButtonText: "取消", type: "warning" },
+      t("workbench.undo.message"),
+      t("workbench.undo.title"),
+      {
+        confirmButtonText: t("workbench.undo.ok"),
+        cancelButtonText: t("workbench.undo.cancel"),
+        type: "warning",
+      },
     );
   } catch {
     return;
@@ -567,9 +580,9 @@ async function undoLast() {
     const job = await undoJob(lastJob.value.id);
     lastJob.value = job;
     if (job.state === "undone") {
-      ElMessage.success("本次改名已撤销");
+      ElMessage.success(t("workbench.undo.done"));
     } else if (job.state === "undo_partial") {
-      ElMessage.warning("部分项目未能撤销，请检查文件状态后重试");
+      ElMessage.warning(t("workbench.undo.partial"));
     }
     await refreshCurrent();
   } catch (error) {
@@ -659,9 +672,13 @@ watch(
     if (effectiveSelectedPaths.value.length > 0 || previewResult.value) {
       try {
         await ElMessageBox.confirm(
-          "切换目录会清空当前选择与预览结果，是否继续？",
-          "切换目录",
-          { confirmButtonText: "切换目录", cancelButtonText: "取消", type: "warning" },
+          t("workbench.confirm.switchMessage"),
+          t("workbench.confirm.switchTitle"),
+          {
+            confirmButtonText: t("workbench.confirm.switchOk"),
+            cancelButtonText: t("workbench.undo.cancel"),
+            type: "warning",
+          },
         );
       } catch {
         return;
@@ -749,7 +766,7 @@ onMounted(async () => {
     const preset = presetId ? findPreset(presetId) : undefined;
     if (preset) {
       rules.value = rulesFromPreset(preset.rules);
-      ElMessage.success(`已应用模板：${preset.name}`);
+      ElMessage.success(t("workbench.msg.presetApplied", { name: preset.name }));
     } else if (
       draft &&
       Array.isArray(draft.rules) &&
@@ -784,7 +801,7 @@ onMounted(async () => {
           "";
       }
       if (!initialPath) {
-        ElMessage.warning("没有发现可用磁盘");
+        ElMessage.warning(t("workbench.msg.noDrives"));
       } else {
         await openDirectory(initialPath);
       }
@@ -837,7 +854,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="workbench">
     <div class="wizard-head">
-      <div class="wizard-steps" role="list" aria-label="重命名步骤">
+      <div class="wizard-steps" role="list" :aria-label="t('workbench.stepsAria')">
         <template v-for="(step, index) in wizardSteps" :key="step.n">
           <button
             type="button"
@@ -860,17 +877,17 @@ onBeforeUnmount(() => {
       </div>
       <div class="wizard-selection">
         <span v-if="effectiveSelectedPaths.length > 0" class="rh-pill is-accent">
-          已选 {{ effectiveSelectedPaths.length }} 个文件 · {{ formatBytes(selectedBytes) }}
+          {{ t("workbench.selectedCount", { n: effectiveSelectedPaths.length, size: formatBytes(selectedBytes) }) }}
         </span>
-        <span v-else-if="lastJob" class="rh-pill is-success">本次任务已完成</span>
-        <span v-else class="rh-pill">未选择文件</span>
+        <span v-else-if="lastJob" class="rh-pill is-success">{{ t("workbench.taskDone") }}</span>
+        <span v-else class="rh-pill">{{ t("workbench.noFilesSelected") }}</span>
       </div>
     </div>
 
     <div v-if="externalPaths.length > 0" class="external-selection">
       <el-icon><FolderOpened /></el-icon>
-      <span>已从资源管理器带入 {{ externalPaths.length }} 个文件（可跨文件夹），将与其他已选文件一起参与预览与执行。</span>
-      <el-button text type="primary" size="small" @click="clearExternalSelection">移除</el-button>
+      <span>{{ t("workbench.externalNotice", { n: externalPaths.length }) }}</span>
+      <el-button text type="primary" size="small" @click="clearExternalSelection">{{ t("workbench.remove") }}</el-button>
     </div>
 
     <!-- Step 1: files -->
@@ -878,8 +895,8 @@ onBeforeUnmount(() => {
       <section class="rh-card file-card">
         <div class="rh-card-head">
           <div>
-            <h3 class="rh-card-title">选择要改名的文件</h3>
-            <p class="rh-card-sub">点击文件夹进入，勾选需要处理的文件；也可以从资源管理器右键“使用 RenameHub 重命名”带入。</p>
+            <h3 class="rh-card-title">{{ t("workbench.files.title") }}</h3>
+            <p class="rh-card-sub">{{ t("workbench.files.subtitle") }}</p>
           </div>
         </div>
 
@@ -887,7 +904,7 @@ onBeforeUnmount(() => {
           <el-select
             v-model="selectedDrive"
             class="drive-select"
-            placeholder="选择磁盘"
+            :placeholder="t('workbench.placeholder.drive')"
             @change="onDriveChange"
           >
             <el-option
@@ -900,7 +917,7 @@ onBeforeUnmount(() => {
           <el-input
             v-model="pathInput"
             class="path-input"
-            placeholder="输入文件夹的绝对路径，例如 D:\资料\项目"
+            :placeholder="t('workbench.placeholder.path')"
             clearable
             @keyup.enter="openCurrentPath"
           >
@@ -908,20 +925,20 @@ onBeforeUnmount(() => {
               <el-icon><Folder /></el-icon>
             </template>
           </el-input>
-          <el-button type="primary" @click="openCurrentPath">打开</el-button>
-          <el-tooltip content="刷新当前目录" placement="top">
-            <el-button :icon="Refresh" class="refresh-button" aria-label="刷新当前目录" @click="refreshCurrent" />
+          <el-button type="primary" @click="openCurrentPath">{{ t("workbench.open") }}</el-button>
+          <el-tooltip :content="t('workbench.refreshDir')" placement="top">
+            <el-button :icon="Refresh" class="refresh-button" :aria-label="t('workbench.refreshDir')" @click="refreshCurrent" />
           </el-tooltip>
         </div>
 
         <div class="browser-bar">
           <div class="crumbs">
-            <el-tooltip content="上一级" placement="top">
+            <el-tooltip :content="t('workbench.up')" placement="top">
               <button
                 type="button"
                 class="crumb-up"
                 :disabled="!canGoUp"
-                aria-label="上一级"
+                :aria-label="t('workbench.up')"
                 @click="goUp"
               >
                 <el-icon><ArrowUp /></el-icon>
@@ -940,19 +957,19 @@ onBeforeUnmount(() => {
                 </button>
               </template>
             </template>
-            <span v-else class="crumb is-current">尚未打开目录</span>
+            <span v-else class="crumb is-current">{{ t("workbench.noDir") }}</span>
           </div>
           <div class="browser-tools">
             <el-input
               v-model="filterText"
               class="filter-input"
-              placeholder="筛选当前目录"
+              :placeholder="t('workbench.placeholder.filter')"
               clearable
               :prefix-icon="Search"
               @input="handleFilterChange"
             />
             <el-button text type="primary" :disabled="visibleFiles.length === 0" @click="toggleSelectAll">
-              {{ allVisibleSelected ? "取消全选" : "全选文件" }}
+              {{ allVisibleSelected ? t("workbench.unselectAll") : t("workbench.selectAll") }}
             </el-button>
           </div>
         </div>
@@ -968,12 +985,12 @@ onBeforeUnmount(() => {
             @selection-change="handleSelectionChange"
           >
             <el-table-column type="selection" width="42" :selectable="isSelectable" />
-            <el-table-column label="名称" min-width="190">
+            <el-table-column :label="t('workbench.col.name')" min-width="190">
               <template #default="{ row }">
                 <button
                   type="button"
                   class="file-name"
-                  :title="row.is_directory ? `打开文件夹 ${row.name}` : row.name"
+                  :title="row.is_directory ? t('workbench.openFolderTitle', { name: row.name }) : row.name"
                   @click="row.is_directory ? openDirectory(row.path) : toggleFileSelection(row)"
                 >
                   <FileTypeIcon :name="row.name" :is-directory="row.is_directory" />
@@ -981,17 +998,17 @@ onBeforeUnmount(() => {
                 </button>
               </template>
             </el-table-column>
-            <el-table-column label="类型" width="64">
+            <el-table-column :label="t('workbench.col.type')" width="64">
               <template #default="{ row }">
-                <span class="cell-muted">{{ row.is_directory ? "文件夹" : "文件" }}</span>
+                <span class="cell-muted">{{ row.is_directory ? t("workbench.kind.folder") : t("workbench.kind.file") }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="大小" width="76" align="right">
+            <el-table-column :label="t('workbench.col.size')" width="76" align="right">
               <template #default="{ row }">
                 <span class="cell-muted cell-num">{{ row.is_directory ? "—" : formatBytes(row.size) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="修改时间" width="140">
+            <el-table-column :label="t('workbench.col.modified')" width="140">
               <template #default="{ row }">
                 <span class="cell-muted cell-num">{{ formatFileTime(row.modified_filetime) }}</span>
               </template>
@@ -1001,9 +1018,9 @@ onBeforeUnmount(() => {
                 <span class="empty-art">
                   <el-icon><Folder /></el-icon>
                 </span>
-                <strong>{{ filterText ? "没有匹配的文件" : "这个文件夹是空的" }}</strong>
+                <strong>{{ filterText ? t("workbench.empty.noMatch") : t("workbench.empty.folder") }}</strong>
                 <p>
-                  {{ filterText ? "调整筛选关键字，或清空筛选查看全部内容。" : "请选择其他磁盘或输入包含文件的路径。" }}
+                  {{ filterText ? t("workbench.empty.noMatchHint") : t("workbench.empty.folderHint") }}
                 </p>
               </div>
             </template>
@@ -1012,23 +1029,23 @@ onBeforeUnmount(() => {
 
         <div class="list-footer">
           <span>
-            {{ filterText ? `筛选出 ${filteredEntries.length} 项` : `当前目录 ${entries.length} 项` }}
-            <template v-if="effectiveSelectedPaths.length > 0"> · 已选 {{ effectiveSelectedPaths.length }} 个文件</template>
-            <template v-if="hiddenSelectedCount > 0">（其中 {{ hiddenSelectedCount }} 项被筛选隐藏）</template>
+            {{ filterText ? t("workbench.footer.filtered", { n: filteredEntries.length }) : t("workbench.footer.current", { n: entries.length }) }}
+            <template v-if="effectiveSelectedPaths.length > 0"> · {{ t("workbench.footer.selected", { n: effectiveSelectedPaths.length }) }}</template>
+            <template v-if="hiddenSelectedCount > 0">{{ t("workbench.footer.hidden", { n: hiddenSelectedCount }) }}</template>
           </span>
           <div class="list-footer-actions">
-            <el-button v-if="effectiveSelectedPaths.length > 0" text @click="clearSelection">清空选择</el-button>
-            <el-button v-if="hasMore" link type="primary" :loading="loadingMore" @click="loadMore">加载更多</el-button>
+            <el-button v-if="effectiveSelectedPaths.length > 0" text @click="clearSelection">{{ t("workbench.clearSelection") }}</el-button>
+            <el-button v-if="hasMore" link type="primary" :loading="loadingMore" @click="loadMore">{{ t("workbench.loadMore") }}</el-button>
           </div>
         </div>
       </section>
 
       <div class="step-actions">
         <span class="step-hint">
-          {{ effectiveSelectedPaths.length > 0 ? `已选择 ${effectiveSelectedPaths.length} 个文件，下一步选择改名方式` : "先勾选要改名的文件" }}
+          {{ effectiveSelectedPaths.length > 0 ? t("workbench.nextHint.selected", { n: effectiveSelectedPaths.length }) : t("workbench.nextHint.pick") }}
         </span>
         <el-button type="primary" :disabled="effectiveSelectedPaths.length === 0" @click="goNextFromFiles">
-          下一步：选择改名方式
+          {{ t("workbench.nextMethod") }}
           <el-icon class="el-icon--right"><ArrowRight /></el-icon>
         </el-button>
       </div>
@@ -1039,10 +1056,10 @@ onBeforeUnmount(() => {
       <section class="rh-card method-card">
         <div class="rh-card-head">
           <div>
-            <h3 class="rh-card-title">想怎么改文件名？</h3>
-            <p class="rh-card-sub">选一个最接近的方式，下一步就能看到实际效果；不用懂正则或模板。</p>
+            <h3 class="rh-card-title">{{ t("workbench.method.title") }}</h3>
+            <p class="rh-card-sub">{{ t("workbench.method.subtitle") }}</p>
           </div>
-          <el-button text type="primary" @click="goTemplates">不知道选哪个？看场景模板</el-button>
+          <el-button text type="primary" @click="goTemplates">{{ t("workbench.method.templates") }}</el-button>
         </div>
 
         <div v-if="rules.length === 0 || methodPickerOpen" class="method-picker">
@@ -1060,7 +1077,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <button type="button" class="method-more" :aria-expanded="showMoreMethods" @click="showMoreMethods = !showMoreMethods">
-            <span>{{ showMoreMethods ? "收起更多方式" : "更多方式：去掉结尾编号、清理空格、加日期、英文大小写、正则、模板" }}</span>
+            <span>{{ showMoreMethods ? t("workbench.method.less") : t("workbench.method.more") }}</span>
             <el-icon :class="{ 'is-open': showMoreMethods }"><ArrowDown /></el-icon>
           </button>
           <div v-if="showMoreMethods" class="method-grid method-grid-more">
@@ -1096,33 +1113,33 @@ onBeforeUnmount(() => {
                     <span class="rule-type-name">{{ ruleTitle(rule) }}</span>
                   </div>
                   <div class="rule-actions">
-                    <el-tooltip content="上移" placement="top">
+                    <el-tooltip :content="t('workbench.rule.moveUp')" placement="top">
                       <button
                         type="button"
                         class="rule-action"
                         :disabled="index === 0"
-                        aria-label="上移规则"
+                        :aria-label="t('workbench.rule.moveUpAria')"
                         @click="moveRule(index, -1)"
                       >
                         <el-icon><ArrowUp /></el-icon>
                       </button>
                     </el-tooltip>
-                    <el-tooltip content="下移" placement="top">
+                    <el-tooltip :content="t('workbench.rule.moveDown')" placement="top">
                       <button
                         type="button"
                         class="rule-action"
                         :disabled="index === rules.length - 1"
-                        aria-label="下移规则"
+                        :aria-label="t('workbench.rule.moveDownAria')"
                         @click="moveRule(index, 1)"
                       >
                         <el-icon><ArrowDown /></el-icon>
                       </button>
                     </el-tooltip>
-                    <el-tooltip content="删除这条方式" placement="top">
+                    <el-tooltip :content="t('workbench.rule.delete')" placement="top">
                       <button
                         type="button"
                         class="rule-action is-danger"
-                        aria-label="删除规则"
+                        :aria-label="t('workbench.rule.deleteAria')"
                         @click="removeRule(index)"
                       >
                         <el-icon><Delete /></el-icon>
@@ -1131,20 +1148,20 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <p class="rule-example">示例：{{ ruleTypeExample(rule.type) }}</p>
+                <p class="rule-example">{{ t("workbench.rule.example", { example: ruleTypeExample(rule.type) }) }}</p>
 
                 <template v-if="rule.type === 'strip_prefix' || rule.type === 'strip_suffix'">
-                  <p class="rule-hint">默认会去掉文件名开头的数字编号（如 001-、02_）；不用修改，直接下一步预览即可。</p>
+                  <p class="rule-hint">{{ t("workbench.rule.stripHint") }}</p>
                   <details class="rule-advanced">
-                    <summary>高级选项（匹配规则）</summary>
+                    <summary>{{ t("workbench.rule.advancedPattern") }}</summary>
                     <el-input
                       v-model="rule.pattern"
                       class="pattern-input mono field-gap"
                       spellcheck="false"
-                      :placeholder="rule.type === 'strip_prefix' ? '例如 ^[0-9]+[-_ ]+' : '例如 [-_ ]v[0-9]+$'"
+                      :placeholder="rule.type === 'strip_prefix' ? t('workbench.placeholder.stripPrefix') : t('workbench.placeholder.stripSuffix')"
                       @keyup.enter="previewChangesClicked"
                     >
-                      <template #prefix><span class="pattern-prefix">正则</span></template>
+                      <template #prefix><span class="pattern-prefix">{{ t("workbench.prefix.regex") }}</span></template>
                     </el-input>
                   </details>
                 </template>
@@ -1153,27 +1170,27 @@ onBeforeUnmount(() => {
                   <div class="field-row">
                     <el-input
                       v-model="rule.search"
-                      placeholder="输入查找内容"
+                      :placeholder="t('workbench.placeholder.find')"
                       clearable
                       @keyup.enter="previewChangesClicked"
                     >
-                      <template #prefix><span class="field-prefix">查找</span></template>
+                      <template #prefix><span class="field-prefix">{{ t("workbench.prefix.find") }}</span></template>
                     </el-input>
                     <el-input
                       v-model="rule.replace"
-                      placeholder="输入替换内容（可留空）"
+                      :placeholder="t('workbench.placeholder.replace')"
                       clearable
                       @keyup.enter="previewChangesClicked"
                     >
-                      <template #prefix><span class="field-prefix">替换</span></template>
+                      <template #prefix><span class="field-prefix">{{ t("workbench.prefix.replace") }}</span></template>
                     </el-input>
                   </div>
                   <div class="field-row field-row-options">
                     <el-select v-model="rule.match" class="compact-select">
-                      <el-option label="全部替换" value="all" />
-                      <el-option label="仅替换首个" value="first" />
+                      <el-option :label="t('workbench.opt.replaceAll')" value="all" />
+                      <el-option :label="t('workbench.opt.replaceFirst')" value="first" />
                     </el-select>
-                    <el-checkbox v-model="rule.caseSensitive">区分大小写</el-checkbox>
+                    <el-checkbox v-model="rule.caseSensitive">{{ t("workbench.opt.caseSensitive") }}</el-checkbox>
                   </div>
                 </template>
 
@@ -1182,79 +1199,79 @@ onBeforeUnmount(() => {
                     v-model="rule.pattern"
                     class="pattern-input mono"
                     spellcheck="false"
-                    placeholder="例如 ^([0-9]+)-(.+)$"
+                    :placeholder="t('workbench.placeholder.regexPattern')"
                     @keyup.enter="previewChangesClicked"
                   >
-                    <template #prefix><span class="pattern-prefix">正则</span></template>
+                    <template #prefix><span class="pattern-prefix">{{ t("workbench.prefix.regex") }}</span></template>
                   </el-input>
                   <el-input
                     v-model="rule.replacement"
                     class="pattern-input mono field-gap"
                     spellcheck="false"
-                    placeholder="例如 $2-$1"
+                    :placeholder="t('workbench.placeholder.regexReplacement')"
                     @keyup.enter="previewChangesClicked"
                   >
-                    <template #prefix><span class="pattern-prefix">替换</span></template>
+                    <template #prefix><span class="pattern-prefix">{{ t("workbench.prefix.replace") }}</span></template>
                   </el-input>
                 </template>
 
                 <template v-else-if="rule.type === 'case'">
                   <el-select v-model="rule.mode" class="mode-select">
-                    <el-option label="全部小写" value="lower" />
-                    <el-option label="全部大写" value="upper" />
-                    <el-option label="标题式（每个单词首字母大写）" value="title" />
-                    <el-option label="首字母大写" value="capitalize" />
+                    <el-option :label="t('workbench.opt.lower')" value="lower" />
+                    <el-option :label="t('workbench.opt.upper')" value="upper" />
+                    <el-option :label="t('workbench.opt.title')" value="title" />
+                    <el-option :label="t('workbench.opt.capitalize')" value="capitalize" />
                   </el-select>
                 </template>
 
                 <template v-else-if="rule.type === 'add_prefix' || rule.type === 'add_suffix'">
                   <el-input
                     v-model="rule.text"
-                    :placeholder="rule.type === 'add_prefix' ? '例如 2026- 或 项目A-' : '例如 -终版 或 -v2'"
+                    :placeholder="rule.type === 'add_prefix' ? t('workbench.placeholder.addPrefix') : t('workbench.placeholder.addSuffix')"
                     clearable
                     @keyup.enter="previewChangesClicked"
                   >
                     <template #prefix>
-                      <span class="pattern-prefix">{{ rule.type === "add_prefix" ? "前缀" : "后缀" }}</span>
+                      <span class="pattern-prefix">{{ rule.type === "add_prefix" ? t("workbench.prefix.prefix") : t("workbench.prefix.suffix") }}</span>
                     </template>
                   </el-input>
                 </template>
 
                 <template v-else-if="rule.type === 'trim'">
                   <el-select v-model="rule.mode" class="mode-select">
-                    <el-option label="去除首尾空白" value="both" />
-                    <el-option label="仅去除开头空白" value="start" />
-                    <el-option label="仅去除结尾空白" value="end" />
+                    <el-option :label="t('workbench.opt.trimBoth')" value="both" />
+                    <el-option :label="t('workbench.opt.trimStart')" value="start" />
+                    <el-option :label="t('workbench.opt.trimEnd')" value="end" />
                   </el-select>
                 </template>
 
                 <template v-else-if="rule.type === 'numbering'">
                   <div class="number-grid">
                     <label class="number-field">
-                      <span>起始</span>
+                      <span>{{ t("workbench.num.start") }}</span>
                       <el-input-number v-model="rule.start" :min="0" :max="999999" :controls="false" />
                     </label>
                     <label class="number-field">
-                      <span>补零</span>
+                      <span>{{ t("workbench.num.padding") }}</span>
                       <el-input-number v-model="rule.padding" :min="0" :max="12" :controls="false" />
                     </label>
                     <label class="number-field number-field-wide">
-                      <span>位置</span>
+                      <span>{{ t("workbench.num.position") }}</span>
                       <el-select v-model="rule.position">
-                        <el-option label="放在名称开头" value="prefix" />
-                        <el-option label="放在名称末尾" value="suffix" />
+                        <el-option :label="t('workbench.num.prefix')" value="prefix" />
+                        <el-option :label="t('workbench.num.suffix')" value="suffix" />
                       </el-select>
                     </label>
                   </div>
                   <details class="rule-advanced">
-                    <summary>高级选项（步长、分隔符）</summary>
+                    <summary>{{ t("workbench.num.advancedStepSep") }}</summary>
                     <div class="number-grid">
                       <label class="number-field">
-                        <span>步长</span>
+                        <span>{{ t("workbench.num.step") }}</span>
                         <el-input-number v-model="rule.step" :min="1" :max="10000" :controls="false" />
                       </label>
                       <label class="number-field">
-                        <span>分隔符</span>
+                        <span>{{ t("workbench.num.separator") }}</span>
                         <el-input v-model="rule.separator" maxlength="16" />
                       </label>
                     </div>
@@ -1264,22 +1281,22 @@ onBeforeUnmount(() => {
                 <template v-else-if="rule.type === 'date'">
                   <div class="date-grid">
                     <label class="number-field">
-                      <span>日期格式</span>
+                      <span>{{ t("workbench.date.format") }}</span>
                       <el-input v-model="rule.format" class="pattern-input mono" placeholder="yyyyMMdd" />
                     </label>
                     <label class="number-field">
-                      <span>位置</span>
+                      <span>{{ t("workbench.num.position") }}</span>
                       <el-select v-model="rule.position">
-                        <el-option label="放在名称开头" value="prefix" />
-                        <el-option label="放在名称末尾" value="suffix" />
+                        <el-option :label="t('workbench.num.prefix')" value="prefix" />
+                        <el-option :label="t('workbench.num.suffix')" value="suffix" />
                       </el-select>
                     </label>
                   </div>
                   <details class="rule-advanced">
-                    <summary>高级选项（分隔符）</summary>
+                    <summary>{{ t("workbench.date.advancedSep") }}</summary>
                     <div class="number-grid">
                       <label class="number-field">
-                        <span>分隔符</span>
+                        <span>{{ t("workbench.num.separator") }}</span>
                         <el-input v-model="rule.separator" maxlength="16" />
                       </label>
                     </div>
@@ -1294,7 +1311,7 @@ onBeforeUnmount(() => {
                     resize="none"
                     class="pattern-input mono"
                     spellcheck="false"
-                    placeholder="例如 {name}-{date:yyyyMMdd}{ext}"
+                    :placeholder="t('workbench.placeholder.template')"
                     :data-rule-id="rule.id"
                   />
                   <div class="template-vars">
@@ -1314,7 +1331,7 @@ onBeforeUnmount(() => {
 
                 <div v-else class="rule-note">
                   <el-icon><Document /></el-icon>
-                  保留扩展名，把文件名替换成所在文件夹的名称；适合项目归档、受控图纸等资料。
+                  {{ t("workbench.rule.parentNote") }}
                 </div>
                 <p
                   v-if="rule.type !== 'parent_name' && rule.type !== 'strip_prefix' && rule.type !== 'strip_suffix'"
@@ -1328,30 +1345,30 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="rule-editor-actions">
-            <el-button text @click="openMethodPicker(true)">更换方式</el-button>
-            <el-button text type="primary" @click="openMethodPicker(false)">+ 再添加一条规则</el-button>
+            <el-button text @click="openMethodPicker(true)">{{ t("workbench.rule.changeMethod") }}</el-button>
+            <el-button text type="primary" @click="openMethodPicker(false)">{{ t("workbench.rule.addAnother") }}</el-button>
           </div>
         </div>
 
         <details class="advanced-box">
-          <summary>只处理部分文件（可选）</summary>
-          <p class="advanced-box-hint">按原始文件名匹配，不匹配的文件会被跳过；多个模式用 ; 分隔。</p>
+          <summary>{{ t("workbench.filter.title") }}</summary>
+          <p class="advanced-box-hint">{{ t("workbench.filter.hint") }}</p>
           <div class="filter-row">
-            <el-input v-model="filterInclude" placeholder="例如 *.pdf;*.docx" clearable>
-              <template #prefix><span class="pattern-prefix">包含</span></template>
+            <el-input v-model="filterInclude" :placeholder="t('workbench.placeholder.include')" clearable>
+              <template #prefix><span class="pattern-prefix">{{ t("workbench.prefix.include") }}</span></template>
             </el-input>
-            <el-input v-model="filterExclude" placeholder="例如 ~$*;*.tmp" clearable>
-              <template #prefix><span class="pattern-prefix">排除</span></template>
+            <el-input v-model="filterExclude" :placeholder="t('workbench.placeholder.exclude')" clearable>
+              <template #prefix><span class="pattern-prefix">{{ t("workbench.prefix.exclude") }}</span></template>
             </el-input>
           </div>
         </details>
       </section>
 
       <div class="step-actions">
-        <el-button @click="goToStep(1)">上一步：选择文件</el-button>
+        <el-button @click="goToStep(1)">{{ t("workbench.prevFiles") }}</el-button>
         <div class="step-actions-right">
           <span class="step-hint">
-            {{ rules.length === 0 ? "请先选择一种改名方式" : `已选 ${effectiveSelectedPaths.length} 个文件，将按 ${rules.length} 条规则依次改名` }}
+            {{ rules.length === 0 ? t("workbench.stepHint.pickMethod") : t("workbench.stepHint.rules", { files: effectiveSelectedPaths.length, rules: rules.length }) }}
           </span>
           <el-button
             type="primary"
@@ -1360,7 +1377,7 @@ onBeforeUnmount(() => {
             :disabled="effectiveSelectedPaths.length === 0 || rules.length === 0"
             @click="runPreview(true)"
           >
-            下一步：预览结果
+            {{ t("workbench.nextPreview") }}
           </el-button>
         </div>
       </div>
@@ -1371,22 +1388,22 @@ onBeforeUnmount(() => {
       <section ref="previewCardRef" class="rh-card preview-card">
         <div class="rh-card-head">
           <div>
-            <h3 class="rh-card-title">预览并执行</h3>
-            <p class="rh-card-sub">核对每个新名称；存在冲突或错误时不会执行，执行后可在任务记录中撤销。</p>
+            <h3 class="rh-card-title">{{ t("workbench.preview.title") }}</h3>
+            <p class="rh-card-sub">{{ t("workbench.preview.subtitle") }}</p>
           </div>
           <div class="preview-head-actions">
             <span v-if="previewResult" class="rh-pill" :class="blockerCount > 0 ? 'is-warning' : 'is-success'">
-              {{ blockerCount > 0 ? `${blockerCount} 项需处理` : `${previewResult.summary.ready} 项可执行` }}
+              {{ blockerCount > 0 ? t("workbench.preview.blockers", { n: blockerCount }) : t("workbench.preview.ready", { n: previewResult.summary.ready }) }}
             </span>
-            <span v-else-if="lastJob" class="rh-pill is-success">已完成</span>
-            <span v-else class="rh-pill">等待预览</span>
+            <span v-else-if="lastJob" class="rh-pill is-success">{{ t("workbench.preview.done") }}</span>
+            <span v-else class="rh-pill">{{ t("workbench.preview.waiting") }}</span>
             <el-button
               v-if="previewResult"
               :icon="Refresh"
               :loading="previewLoading"
               @click="previewChangesClicked"
             >
-              重新预览
+              {{ t("workbench.preview.reRun") }}
             </el-button>
             <el-button
               v-if="previewResult"
@@ -1408,19 +1425,19 @@ onBeforeUnmount(() => {
           </span>
           <div class="job-result-copy">
             <strong>
-              {{ lastJob.state === "undone" ? "改名已撤销" : `任务${stateLabel(lastJob.state)}` }}
+              {{ lastJob.state === "undone" ? t("workbench.job.undone") : t("workbench.job.state", { state: stateLabel(lastJob.state) }) }}
               <span class="mono job-result-id">{{ shortenId(lastJob.id) }}</span>
             </strong>
             <span>
-              成功 {{ lastJob.summary.done ?? 0 }} 项
-              <template v-if="lastJob.summary.unchanged"> · 未变化 {{ lastJob.summary.unchanged }} 项</template>
-              <template v-if="lastJob.summary.skipped"> · 已过滤 {{ lastJob.summary.skipped }} 项</template>
-              <template v-if="lastJob.summary.failed"> · 失败 {{ lastJob.summary.failed }} 项</template>
-              <template v-if="lastJob.summary.undone"> · 已撤销 {{ lastJob.summary.undone }} 项</template>
+              {{ t("workbench.job.done", { n: lastJob.summary.done ?? 0 }) }}
+              <template v-if="lastJob.summary.unchanged">{{ t("workbench.job.unchanged", { n: lastJob.summary.unchanged }) }}</template>
+              <template v-if="lastJob.summary.skipped">{{ t("workbench.job.skipped", { n: lastJob.summary.skipped }) }}</template>
+              <template v-if="lastJob.summary.failed">{{ t("workbench.job.failed", { n: lastJob.summary.failed }) }}</template>
+              <template v-if="lastJob.summary.undone">{{ t("workbench.job.undoneCount", { n: lastJob.summary.undone }) }}</template>
             </span>
           </div>
           <div class="job-result-actions">
-            <el-button size="small" :icon="Clock" @click="goJobs">任务详情</el-button>
+            <el-button size="small" :icon="Clock" @click="goJobs">{{ t("workbench.job.details") }}</el-button>
             <el-button
               v-if="lastJob.can_undo"
               size="small"
@@ -1430,7 +1447,7 @@ onBeforeUnmount(() => {
               :loading="undoing"
               @click="undoLast"
             >
-              撤销本次
+              {{ t("workbench.job.undo") }}
             </el-button>
           </div>
         </div>
@@ -1439,23 +1456,23 @@ onBeforeUnmount(() => {
           <div class="preview-summary">
             <div class="preview-tile is-ready">
               <span class="tile-value">{{ previewResult.summary.ready }}</span>
-              <span class="tile-label">可执行</span>
+              <span class="tile-label">{{ t("workbench.tile.ready") }}</span>
             </div>
             <div class="preview-tile is-unchanged">
               <span class="tile-value">{{ previewResult.summary.unchanged }}</span>
-              <span class="tile-label">未变化</span>
+              <span class="tile-label">{{ t("workbench.tile.unchanged") }}</span>
             </div>
             <div class="preview-tile is-conflict">
               <span class="tile-value">{{ previewResult.summary.conflict }}</span>
-              <span class="tile-label">冲突</span>
+              <span class="tile-label">{{ t("workbench.tile.conflict") }}</span>
             </div>
             <div class="preview-tile is-error">
               <span class="tile-value">{{ previewResult.summary.error }}</span>
-              <span class="tile-label">错误</span>
+              <span class="tile-label">{{ t("workbench.tile.error") }}</span>
             </div>
             <div class="preview-tile is-skipped">
               <span class="tile-value">{{ previewResult.summary.skipped }}</span>
-              <span class="tile-label">已过滤</span>
+              <span class="tile-label">{{ t("workbench.tile.skipped") }}</span>
             </div>
           </div>
 
@@ -1465,8 +1482,8 @@ onBeforeUnmount(() => {
             type="warning"
             :closable="false"
             show-icon
-            :title="`存在 ${blockerCount} 项冲突或错误，执行已禁用`"
-            description="请回到上一步调整方式，或取消勾选有问题的文件后重新预览。"
+            :title="t('workbench.alert.title', { n: blockerCount })"
+            :description="t('workbench.alert.desc')"
           />
 
           <div class="table-shell preview-table-shell">
@@ -1477,17 +1494,17 @@ onBeforeUnmount(() => {
               class="rh-table preview-table"
               :row-class-name="previewRowClass"
             >
-              <el-table-column label="原文件名" min-width="150">
+              <el-table-column :label="t('workbench.col.oldName')" min-width="150">
                 <template #default="{ row }">
                   <NameDiff :old-name="row.old_name" :new-name="row.new_name" variant="old" />
                 </template>
               </el-table-column>
-              <el-table-column label="新文件名（变更高亮）" min-width="170">
+              <el-table-column :label="t('workbench.col.newName')" min-width="170">
                 <template #default="{ row }">
                   <NameDiff :old-name="row.old_name" :new-name="row.new_name" />
                 </template>
               </el-table-column>
-              <el-table-column label="说明" min-width="170">
+              <el-table-column :label="t('workbench.col.note')" min-width="170">
                 <template #default="{ row }">
                   <span v-if="row.code" class="status-reason" :title="row.message">
                     {{ describeCode(row.code, row.message) }}
@@ -1495,7 +1512,7 @@ onBeforeUnmount(() => {
                   <span v-else class="cell-muted">—</span>
                 </template>
               </el-table-column>
-              <el-table-column label="状态" width="92">
+              <el-table-column :label="t('workbench.col.status')" width="92">
                 <template #default="{ row }">
                   <span class="status-tag" :class="`is-${planStatusType(row.status)}`">
                     {{ planStatusLabel(row.status) }}
@@ -1508,26 +1525,26 @@ onBeforeUnmount(() => {
 
         <div v-else-if="lastJob" class="done-panel">
           <span class="empty-art"><el-icon><CircleCheck /></el-icon></span>
-          <strong>{{ lastJob.state === "undone" ? "本次改名已撤销" : "本次改名已完成" }}</strong>
-          <p>可以在任务记录中查看逐项结果；也可以继续处理其他文件。</p>
+          <strong>{{ lastJob.state === "undone" ? t("workbench.done.undone") : t("workbench.done.done") }}</strong>
+          <p>{{ t("workbench.done.hint") }}</p>
           <div class="done-actions">
-            <el-button type="primary" @click="startNewTask">继续处理其他文件</el-button>
-            <el-button @click="goJobs">查看任务记录</el-button>
+            <el-button type="primary" @click="startNewTask">{{ t("workbench.done.continue") }}</el-button>
+            <el-button @click="goJobs">{{ t("workbench.done.viewJobs") }}</el-button>
           </div>
         </div>
 
         <div v-else class="empty-state preview-empty">
           <span class="empty-art"><el-icon><MagicStick /></el-icon></span>
-          <strong>还没有预览结果</strong>
-          <p>回到上一步选择改名方式，点击“下一步：预览结果”即可看到每个文件的新名称。</p>
-          <el-button type="primary" plain @click="goToStep(2)">去选择改名方式</el-button>
+          <strong>{{ t("workbench.previewEmpty.title") }}</strong>
+          <p>{{ t("workbench.previewEmpty.body") }}</p>
+          <el-button type="primary" plain @click="goToStep(2)">{{ t("workbench.previewEmpty.action") }}</el-button>
         </div>
       </section>
 
       <div class="step-actions">
-        <el-button @click="goToStep(2)">上一步：修改改名方式</el-button>
+        <el-button @click="goToStep(2)">{{ t("workbench.prevMethod") }}</el-button>
         <span class="step-hint">
-          {{ previewResult ? "核对无误后点击右上角“执行”按钮；执行前会再次确认。" : "修改方式后需要重新预览。" }}
+          {{ previewResult ? t("workbench.stepHint.check") : t("workbench.stepHint.rePreview") }}
         </span>
       </div>
     </template>

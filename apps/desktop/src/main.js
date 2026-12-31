@@ -15,6 +15,13 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const {
+  SERVICE_NAME,
+  detectElevated,
+  getServiceStatus,
+  resolveServicePaths,
+  runServiceAction,
+} = require("./service-control");
 
 const APP_NAME = "RenameHub";
 const APP_ID = "com.renamehub.desktop";
@@ -25,6 +32,7 @@ const LAN_STATE_FILE = "lan-access-state.json";
 const LAN_ENV_TRUTHY = new Set(["1", "true", "on", "yes"]);
 const LAN_ENV_FALSY = new Set(["0", "false", "off", "no"]);
 const isE2E = process.env.RENAMEHUB_E2E === "1";
+const isE2EHooks = process.env.RENAMEHUB_E2E_HOOKS === "1";
 const explicitUrl = (process.env.RENAMEHUB_URL || "").trim().replace(/\/+$/, "");
 const hubPort = parsePort(process.env.RENAMEHUB_HUB_PORT, DEFAULT_HUB_PORT);
 let hubUrl = explicitUrl || `http://${DEFAULT_HUB_HOST}:${hubPort}`;
@@ -51,6 +59,10 @@ let lanAccessState = {
 };
 let lanPollTimer = null;
 let lanPollSnapshot = { mode: "loopback", bindAddress: "" };
+let trayCreated = false;
+let trayClickCount = 0;
+let trayDoubleClickCount = 0;
+let elevatedPromise = null;
 
 app.setName(APP_NAME);
 app.setAppUserModelId(APP_ID);
@@ -393,6 +405,82 @@ function getDataDir() {
     return launchInfo.dataDir;
   }
   return path.join(app.getPath("userData"), "data");
+}
+
+function getServicePaths() {
+  return resolveServicePaths({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    repoRoot: getRepoRoot(),
+    launchInfo: getHubLaunchInfo(),
+    env: process.env,
+  });
+}
+
+function isProcessElevated() {
+  if (!elevatedPromise) {
+    elevatedPromise = detectElevated().catch(() => false);
+  }
+  return elevatedPromise;
+}
+
+function registerServiceIpc() {
+  ipcMain.handle("renamehub:service-status", async () => {
+    try {
+      const paths = getServicePaths();
+      const status = await getServiceStatus({
+        serviceName: SERVICE_NAME,
+        rhServiceExe: paths.rhServiceExe,
+      });
+      return {
+        ...status,
+        isAdmin: await isProcessElevated(),
+        paths,
+      };
+    } catch (error) {
+      log(`service status failed: ${error.message}`);
+      return {
+        serviceName: SERVICE_NAME,
+        installed: false,
+        state: "unknown",
+        pid: 0,
+        hubHealthy: false,
+        startType: "unknown",
+        displayName: "",
+        binaryPath: "",
+        account: "",
+        toolAvailable: false,
+        checkedAt: new Date().toISOString(),
+        error: error.message,
+        isAdmin: false,
+        paths: getServicePaths(),
+      };
+    }
+  });
+  ipcMain.handle("renamehub:service-action", async (_event, action, options) => {
+    const requestedAction = typeof action === "string" ? action : "";
+    const elevate = Boolean(options && options.elevate === true);
+    const paths = getServicePaths();
+    const isAdmin = await isProcessElevated();
+    const result = await runServiceAction({
+      action: requestedAction,
+      elevated: elevate,
+      isAdmin,
+      serviceName: SERVICE_NAME,
+      rhServiceExe: paths.rhServiceExe,
+      hubExe: paths.hubExe,
+      webRoot: paths.webRoot,
+    });
+    log(
+      `service action=${requestedAction} elevate=${elevate} ok=${result.ok} code=${result.exitCode} errorCode=${result.errorCode}`,
+    );
+    if (result.ok && (requestedAction === "start" || requestedAction === "restart" || requestedAction === "repair")) {
+      // Give the Hub a moment to come up, then refresh the tray LAN label.
+      await delay(600);
+      await syncHubLanState({ manageUrl: false }).catch(() => null);
+    }
+    return { ...result, isAdmin, paths };
+  });
 }
 
 function log(message) {
@@ -964,8 +1052,8 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-function buildTrayMenu() {
-  return Menu.buildFromTemplate([
+function buildTrayMenuTemplate() {
+  return [
     {
       label: "打开重命名工作台",
       click: showMainWindow,
@@ -1004,7 +1092,11 @@ function buildTrayMenu() {
         app.quit();
       },
     },
-  ]);
+  ];
+}
+
+function buildTrayMenu() {
+  return Menu.buildFromTemplate(buildTrayMenuTemplate());
 }
 
 function refreshTrayMenu() {
@@ -1027,8 +1119,18 @@ function createTray() {
   tray = new Tray(nativeImage.createFromPath(trayIconPath));
   tray.setToolTip(APP_NAME);
   tray.setContextMenu(buildTrayMenu());
-  tray.on("click", showMainWindow);
-  tray.on("double-click", showMainWindow);
+  tray.on("click", () => {
+    trayClickCount += 1;
+    log("tray click: showing main window");
+    showMainWindow();
+  });
+  tray.on("double-click", () => {
+    trayDoubleClickCount += 1;
+    log("tray double-click: showing main window");
+    showMainWindow();
+  });
+  trayCreated = true;
+  log("tray icon created");
 }
 
 function createWindow() {
@@ -1063,6 +1165,7 @@ function createWindow() {
     }
   });
   mainWindow.on("closed", () => {
+    log("main window closed");
     mainWindow = null;
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -1098,7 +1201,89 @@ async function showStartupError(error) {
   }
 }
 
+// Test-only inspection/control surface for the Playwright packaged E2E. It is
+// only installed when RENAMEHUB_E2E_HOOKS=1 and never exposes IPC to the
+// renderer, so production behaviour is unchanged.
+function installE2EHooks() {
+  globalThis.__renamehubE2E = {
+    state() {
+      const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+      return {
+        appName: APP_NAME,
+        isPackaged: app.isPackaged,
+        userData: app.getPath("userData"),
+        hubUrl,
+        hubPort,
+        explicitUrl: Boolean(explicitUrl),
+        lanMode: lanAccessState.mode,
+        lanLabel: getLanStatusLabel(),
+        ownedHubPid: ownedHub ? ownedHub.pid : null,
+        isQuitting,
+        trayCreated,
+        trayClickCount,
+        trayDoubleClickCount,
+        trayMenu: buildTrayMenuTemplate().map((item) => ({
+          label: item.label || "",
+          type: item.type || "normal",
+          enabled: item.enabled !== false,
+          hasClick: typeof item.click === "function",
+        })),
+        window: window
+          ? {
+              visible: window.isVisible(),
+              minimized: window.isMinimized(),
+              menuBarVisible: window.isMenuBarVisible(),
+              menuBarAutoHide: window.isMenuBarAutoHide(),
+              bounds: window.getBounds(),
+              title: window.getTitle(),
+              url: window.webContents.getURL(),
+              loading: window.webContents.isLoading(),
+            }
+          : null,
+        logDir: getLogDir(),
+        dataDir: getDataDir(),
+      };
+    },
+    invokeTrayItem(label) {
+      const item = buildTrayMenuTemplate().find(
+        (entry) => entry.label === label && typeof entry.click === "function",
+      );
+      if (!item) {
+        return false;
+      }
+      item.click();
+      return true;
+    },
+    emitTray(eventName) {
+      if (!tray || (eventName !== "click" && eventName !== "double-click")) {
+        return false;
+      }
+      tray.emit(eventName);
+      return true;
+    },
+    hideWindow() {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+        return true;
+      }
+      return false;
+    },
+    closeWindow() {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.close();
+        return true;
+      }
+      return false;
+    },
+  };
+  log("E2E hooks installed");
+}
+
 async function onReady() {
+  registerServiceIpc();
+  if (isE2EHooks) {
+    installE2EHooks();
+  }
   ipcMain.handle("renamehub:open-path", async (_event, target) => {
     const allowed = new Set([
       path.resolve(getLogDir()),
@@ -1161,6 +1346,14 @@ async function onReady() {
   } catch (error) {
     await showStartupError(error);
   }
+  if (isE2EHooks && process.env.RENAMEHUB_E2E_AUTO_QUIT_MS) {
+    const delayMs = Math.max(500, Number.parseInt(process.env.RENAMEHUB_E2E_AUTO_QUIT_MS, 10) || 3000);
+    setTimeout(() => {
+      log(`E2E auto-quit after ${delayMs}ms`);
+      isQuitting = true;
+      app.quit();
+    }, delayMs);
+  }
 }
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -1168,6 +1361,7 @@ if (!hasSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", async (_event, commandLine) => {
+    log("second-instance activation received; focusing the existing window");
     showMainWindow();
     const selectionPaths = readSelectionPaths(extractSelectionFile(commandLine));
     if (selectionPaths.length === 0 || !mainWindow || mainWindow.isDestroyed()) {
@@ -1182,9 +1376,18 @@ if (!hasSingleInstanceLock) {
   });
 
   app.on("before-quit", () => {
+    log("before-quit");
     isQuitting = true;
     stopLanStatePolling();
     stopOwnedHub();
+  });
+
+  app.on("will-quit", () => {
+    log("will-quit");
+  });
+
+  app.on("quit", (_event, exitCode) => {
+    log(`quit exitCode=${exitCode}`);
   });
 
   app.on("window-all-closed", () => {

@@ -8,6 +8,23 @@ namespace rh {
 // Best-effort metadata collected from documents, images, audio, video and
 // fonts. Every field is optional: unsupported formats or malformed files leave
 // the corresponding fields empty (or zero) instead of failing the read.
+//
+// Supported container families (see engine/src/metadata.cpp for the exact
+// limits and unsupported features):
+//   * PDF: Info dictionary (/Title, /Author, /Subject, /Keywords,
+//     /CreationDate, /ModDate, /Creator, /Producer) read from the trailer
+//     /Info reference or, when no trailer is present, from an unambiguous
+//     object dictionary. Encrypted PDFs (/Encrypt) are never decrypted and are
+//     reported through `encrypted`.
+//   * OOXML (docx/xlsx/pptx/docm/xlsm/pptm): docProps/core.xml and
+//     docProps/app.xml read in-process from the ZIP package (stored and
+//     deflated entries, bounded size).
+//   * Images: JPEG/PNG/TIFF/WebP EXIF + XMP + IPTC (JPEG APP1/APP13, PNG
+//     eXIf/iTXt/tEXt/zTXt, TIFF IFD, WebP EXIF/XMP chunks); HEIC/HEIF/AVIF
+//     still images via ISOBMFF (ftyp brand, meta/iinf/iloc/iref/iprp/ispe,
+//     Exif item, XMP uuid box or mime item). HEIF/AVIF thumbnails, grids,
+//     image sequences and multi-frame animations are not decoded; only the
+//     primary item's metadata is read.
 struct MetadataInfo {
   // Common document/image tags.
   std::string title;
@@ -76,12 +93,42 @@ struct MetadataInfo {
   std::string gps_city;
   std::string gps_region;
   std::string gps_country;
+
+  // Document properties (META-002/META-003). `category` comes from
+  // docProps/core.xml (cp:category) and `last_modified_by` from
+  // cp:lastModifiedBy. `application`, `app_version`, `company` and `manager`
+  // come from docProps/app.xml (Application/AppVersion/Company/Manager); for
+  // PDFs `application` is the /Creator entry with /Producer as fallback.
+  // Empty when not present. Note: the rules engine mapping for these fields is
+  // intentionally left to a follow-up change so this header change stays
+  // additive.
+  std::string category;
+  std::string application;
+  std::string app_version;
+  std::string company;
+  std::string manager;
+  std::string last_modified_by;
+
+  // True when the source is encrypted or password-protected and was therefore
+  // not read: PDFs with an /Encrypt dictionary (user or owner password), OOXML
+  // files whose bytes are an OLE/CFB compound container (normally a
+  // password-protected package, or a legacy binary file using an OOXML
+  // extension), and ZIP entries with the encryption flag. All other metadata
+  // fields are left empty in that case; the read itself still succeeds
+  // (ReadMetadata returns true unless the file cannot be opened).
+  bool encrypted = false;
 };
 
 // Reads common document/image/audio/video/font metadata on a best-effort
 // basis. Missing handlers or malformed files leave the corresponding fields
 // empty instead of failing the whole batch. Returns false only when the source
 // does not exist (or an unexpected internal error occurs).
+//
+// Safety limits: individual text fields are clamped to 64 KiB of UTF-8; PDF
+// files larger than 32 MiB are skipped; OOXML core.xml/app.xml entries are
+// rejected above 1 MiB uncompressed; HEIF/AVIF meta boxes are capped at
+// 16 MiB. Parsers never follow external references, never execute code and
+// never write to disk.
 bool ReadMetadata(const std::filesystem::path& source, MetadataInfo& out);
 
 }  // namespace rh

@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"renamehub.local/control-plane/internal/auth"
@@ -27,6 +30,7 @@ type Store interface {
 	FindUserByName(ctx context.Context, name string) (store.User, error)
 	FindUserByID(ctx context.Context, userID string) (store.User, error)
 	CreateUser(ctx context.Context, name, displayName, role, passwordHash string) (store.User, error)
+	CreateUserLimited(ctx context.Context, name, displayName, role, passwordHash string, seatLimit int) (store.User, error)
 	UpdateUserPassword(ctx context.Context, userID, passwordHash string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	CreateSession(ctx context.Context, userID, tokenHash string, expiresAt time.Time, ip, userAgent string) error
@@ -124,6 +128,16 @@ type Store interface {
 	CountMFARecoveryCodes(ctx context.Context, userID string) (int, int, error)
 	DeleteMFARecoveryCodes(ctx context.Context, userID string) error
 	ListWebAuthnCredentials(ctx context.Context, userID string) ([]store.WebAuthnCredential, error)
+	CreateWebAuthnChallenge(ctx context.Context, challengeHash, challenge, purpose, userID string, expiresAt time.Time) error
+	ConsumeWebAuthnChallenge(ctx context.Context, challengeHash, purpose, userID string, now time.Time) (store.WebAuthnChallenge, error)
+	FindWebAuthnCredentialByCredentialID(ctx context.Context, credentialID string) (store.WebAuthnCredential, error)
+	CreateWebAuthnCredential(ctx context.Context, input store.WebAuthnCredentialInput) (store.WebAuthnCredential, error)
+	UpdateWebAuthnCredentialUsage(ctx context.Context, credentialID string, newSignCount int64, now time.Time) (bool, error)
+	RevokeWebAuthnCredential(ctx context.Context, userID, idOrCredentialID string, now time.Time) (bool, error)
+	RevokeAllWebAuthnCredentials(ctx context.Context, userID string, now time.Time) (int, error)
+	BindAgentMTLS(ctx context.Context, agentID, fingerprint, subject string, sans []string, now time.Time) (store.Agent, error)
+	ClearAgentMTLS(ctx context.Context, agentID string) (store.Agent, error)
+	ListResumableTasksForAgent(ctx context.Context, agentID string, limit int) ([]store.Task, error)
 	UpdateOrganization(ctx context.Context, id string, update store.OrganizationUpdate) (store.Organization, error)
 	OrganizationUsage(ctx context.Context, orgID string, now time.Time) (store.OrganizationUsage, error)
 	DeleteOrganization(ctx context.Context, orgID string, force bool, now time.Time) (store.OrganizationDeletion, error)
@@ -167,6 +181,38 @@ type Config struct {
 	SSOExchangeTTL time.Duration
 	// Now overrides the clock in tests. Production code leaves it nil.
 	Now func() time.Time
+	// --- WebAuthn / passkey (ENT-004) ---
+	// WebAuthnEnabled turns on registration and assertion ceremonies
+	// (RH_WEBAUTHN_ENABLED). Disabled by default.
+	WebAuthnEnabled bool
+	// WebAuthnRPID / WebAuthnRPName configure the relying party; an empty RP ID
+	// is derived from the request host.
+	WebAuthnRPID   string
+	WebAuthnRPName string
+	// WebAuthnOrigins is the allow-list of origins accepted in clientDataJSON.
+	// Empty derives the origin from the request (scheme + host).
+	WebAuthnOrigins []string
+	// WebAuthnChallengeTTL bounds a ceremony challenge lifetime (default 5m).
+	WebAuthnChallengeTTL time.Duration
+	// --- Agent mTLS / clock skew / reconnect (ENT-008) ---
+	// AgentMTLSRequired rejects agent API calls without a verified client
+	// certificate bound to the agent (RH_AGENT_MTLS_REQUIRED).
+	AgentMTLSRequired bool
+	// AgentMTLSClientCAs verifies client certificates presented via the TLS
+	// listener or a trusted reverse-proxy header. nil disables verification
+	// (the TLS listener may still verify certificates via its own config).
+	AgentMTLSClientCAs *x509.CertPool
+	// AgentMTLSProxyHeader names the reverse-proxy header carrying the client
+	// certificate (PEM or URL-encoded PEM). Empty disables header extraction.
+	AgentMTLSProxyHeader string
+	// AgentMTLSTrustedProxies restricts which peer IPs may supply the proxy
+	// header. Empty accepts any peer.
+	AgentMTLSTrustedProxies []string
+	// AgentClockSkew is the tolerated difference between an agent timestamp and
+	// the server clock. Negative disables validation; zero uses the 5m default.
+	AgentClockSkew time.Duration
+	// AgentHeartbeatInterval is the heartbeat cadence advertised to agents.
+	AgentHeartbeatInterval time.Duration
 }
 
 // Server implements the M0 control-plane HTTP API.
@@ -187,6 +233,31 @@ type Server struct {
 	ssoHTTP         *http.Client
 	oidcProvider    *oidc.Provider
 	ssoExchangeTTL  time.Duration
+
+	// WebAuthn configuration resolved at construction time.
+	webAuthnEnabled      bool
+	webAuthnRPID         string
+	webAuthnRPName       string
+	webAuthnOrigins      []string
+	webAuthnChallengeTTL time.Duration
+
+	// Agent mTLS / clock configuration resolved at construction time.
+	agentMTLSRequired     bool
+	agentMTLSCAs          *x509.CertPool
+	agentMTLSProxyHeader  string
+	agentMTLSTrustedNets  []*net.IPNet
+	agentMTLSTrustAnyPeer bool
+	agentClockSkew        time.Duration
+	agentHeartbeat        time.Duration
+
+	// Maintenance window state used during a backup restore: mutating requests
+	// are rejected with 503 maintenance_mode while a restore is running.
+	maintenanceMu        sync.RWMutex
+	maintenanceActive    bool
+	maintenanceReason    string
+	maintenanceStartedAt time.Time
+	restoreMu            sync.Mutex
+	restoreInProgress    bool
 }
 
 // New builds the HTTP handler tree.
@@ -218,6 +289,21 @@ func New(backend Store, cfg Config) *Server {
 	if cfg.SSOHTTPClient == nil {
 		cfg.SSOHTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	if cfg.WebAuthnRPName == "" {
+		cfg.WebAuthnRPName = "RenameHub"
+	}
+	if cfg.WebAuthnChallengeTTL <= 0 {
+		cfg.WebAuthnChallengeTTL = 5 * time.Minute
+	}
+	if cfg.AgentClockSkew == 0 {
+		cfg.AgentClockSkew = 5 * time.Minute
+	}
+	if cfg.AgentClockSkew < 0 {
+		cfg.AgentClockSkew = 0 // explicit "disabled" from RH_AGENT_CLOCK_SKEW_SECONDS=0
+	}
+	if cfg.AgentHeartbeatInterval <= 0 {
+		cfg.AgentHeartbeatInterval = 30 * time.Second
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -242,7 +328,18 @@ func New(backend Store, cfg Config) *Server {
 		ssoHTTP:         cfg.SSOHTTPClient,
 		oidcProvider:    oidc.New(cfg.SSOHTTPClient),
 		ssoExchangeTTL:  cfg.SSOExchangeTTL,
+		webAuthnEnabled:      cfg.WebAuthnEnabled,
+		webAuthnRPID:         strings.TrimSpace(cfg.WebAuthnRPID),
+		webAuthnRPName:       cfg.WebAuthnRPName,
+		webAuthnOrigins:      append([]string(nil), cfg.WebAuthnOrigins...),
+		webAuthnChallengeTTL: cfg.WebAuthnChallengeTTL,
+		agentMTLSRequired:    cfg.AgentMTLSRequired,
+		agentMTLSCAs:         cfg.AgentMTLSClientCAs,
+		agentMTLSProxyHeader: strings.TrimSpace(cfg.AgentMTLSProxyHeader),
+		agentClockSkew:       cfg.AgentClockSkew,
+		agentHeartbeat:       cfg.AgentHeartbeatInterval,
 	}
+	server.agentMTLSTrustedNets, server.agentMTLSTrustAnyPeer = parseTrustedProxies(cfg.AgentMTLSTrustedProxies)
 	server.licenseVerifier = license.Verifier{HMACSecret: cfg.LicenseHMACSecret}
 	if strings.TrimSpace(cfg.LicenseEd25519PublicKey) != "" {
 		publicKey, err := license.ParseEd25519PublicKey(cfg.LicenseEd25519PublicKey)
@@ -274,7 +371,7 @@ func New(backend Store, cfg Config) *Server {
 	mux.HandleFunc("GET /api/", server.handleAPINotFound)
 	mux.HandleFunc("POST /api/", server.handleAPINotFound)
 	mux.HandleFunc("GET /", server.handleStatic)
-	server.handler = recoveryMiddleware(securityHeaders(mux))
+	server.handler = recoveryMiddleware(securityHeaders(server.maintenanceMiddleware(mux)))
 	return server
 }
 
@@ -363,7 +460,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"uptime_s":             int64(time.Since(s.startedAt).Seconds()),
 		"session_ttl_hours":    int64(s.cfg.SessionTTL.Hours()),
 		"registration_enabled": s.cfg.AllowSelfRegistration,
+		"maintenance":          s.maintenancePayload(),
+		"webauthn_enabled":     s.webAuthnEnabled,
+		"agent_mtls_required":  s.agentMTLSRequired,
+		"agent_clock_skew_seconds": int64(s.agentClockSkew.Seconds()),
 	})
+}
+
+// maintenancePayload reports the current maintenance window state for /health
+// and restore responses.
+func (s *Server) maintenancePayload() map[string]any {
+	active, reason, startedAt := s.maintenanceSnapshot()
+	payload := map[string]any{"active": active}
+	if active {
+		payload["reason"] = reason
+		payload["started_at"] = startedAt.UTC().Format(time.RFC3339)
+	}
+	return payload
 }
 
 type loginRequest struct {
@@ -634,12 +747,30 @@ func (s *Server) mfaEnrollmentRequired(ctx context.Context, user store.User) (bo
 	}
 	credential, err := s.store.GetMFACredential(ctx, user.ID)
 	if errors.Is(err, store.ErrMFANotFound) {
-		return true, nil
+		// A registered passkey satisfies the MFA enrollment policy as well:
+		// WebAuthn is a possession factor and can be used as the second factor
+		// or as a passwordless login.
+		return !s.hasWebAuthnCredential(ctx, user.ID), nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return !credential.Enabled, nil
+	if credential.Enabled {
+		return false, nil
+	}
+	return !s.hasWebAuthnCredential(ctx, user.ID), nil
+}
+
+// hasWebAuthnCredential reports whether the account has at least one active
+// WebAuthn credential. Store errors are logged and treated as "no credential"
+// so a transient lookup failure never bypasses the MFA policy.
+func (s *Server) hasWebAuthnCredential(ctx context.Context, userID string) bool {
+	credentials, err := s.store.ListWebAuthnCredentials(ctx, userID)
+	if err != nil {
+		slog.Warn("could not list webauthn credentials for MFA policy", "error", err)
+		return false
+	}
+	return len(credentials) > 0
 }
 
 // mfaEnrollmentExemptPath lists the endpoints a policy-required account may
@@ -650,7 +781,9 @@ func mfaEnrollmentExemptPath(path string) bool {
 	case "/api/v1/auth/me", "/api/v1/auth/logout", "/api/v1/auth/mfa",
 		"/api/v1/auth/mfa/setup", "/api/v1/auth/mfa/enable",
 		"/api/v1/auth/mfa/disable", "/api/v1/auth/mfa/recovery-codes",
-		"/api/v1/auth/webauthn":
+		"/api/v1/auth/webauthn", "/api/v1/auth/webauthn/register",
+		"/api/v1/auth/webauthn/register/options", "/api/v1/auth/webauthn/register/verify",
+		"/api/v1/auth/webauthn/revoke":
 		return true
 	}
 	return false
@@ -699,6 +832,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			"password must be 6-72 characters")
 		return
 	}
+	seatLimit, seatErr := s.licenseSeatLimit(r.Context())
+	if seatErr != nil {
+		slog.Error("license state lookup failed", "error", seatErr)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not evaluate license limits")
+		return
+	}
 	if !s.enforceLicenseLimit(w, r, store.User{}, "seats") {
 		return
 	}
@@ -712,9 +852,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			"could not create account")
 		return
 	}
-	user, err := s.store.CreateUser(r.Context(), request.Name, request.DisplayName,
-		RoleOperator, hash)
+	user, err := s.store.CreateUserLimited(r.Context(), request.Name, request.DisplayName,
+		RoleOperator, hash, seatLimit)
 	if err != nil {
+		if errors.Is(err, store.ErrSeatLimitExceeded) {
+			s.writeLicenseSeatExceeded(w, r, store.User{})
+			return
+		}
 		slog.Error("self-registration failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
 			"could not create account")
@@ -931,11 +1075,22 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			"password must be 6-72 characters")
 		return
 	}
+	seatLimit, seatErr := s.licenseSeatLimit(r.Context())
+	if seatErr != nil {
+		slog.Error("license state lookup failed", "error", seatErr)
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"could not evaluate license limits")
+		return
+	}
 	if !s.enforceLicenseLimit(w, r, actor, "seats") {
 		return
 	}
-	user, err := s.store.CreateUser(r.Context(), request.Name, request.DisplayName, request.Role, hash)
+	user, err := s.store.CreateUserLimited(r.Context(), request.Name, request.DisplayName, request.Role, hash, seatLimit)
 	if err != nil {
+		if errors.Is(err, store.ErrSeatLimitExceeded) {
+			s.writeLicenseSeatExceeded(w, r, actor)
+			return
+		}
 		slog.Error("user creation failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error",
 			"could not create user")

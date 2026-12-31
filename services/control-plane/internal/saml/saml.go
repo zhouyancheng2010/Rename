@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/url"
 	"strings"
 	"time"
@@ -40,7 +41,32 @@ const (
 	c14nExcComments   = "http://www.w3.org/2001/10/xml-exc-c14n#WithComments"
 	c14nIncl          = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
 	c14nInclComments  = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments"
+
+	// Legacy / stronger algorithms that are recognised only so they can be
+	// rejected with an explicit, actionable error instead of a generic one.
+	algRSASHA1    = "http://www.w3.org/2000/09/xmldsig#rsa-sha1"
+	algDSASHA1    = "http://www.w3.org/2000/09/xmldsig#dsa-sha1"
+	algECDSASHA1  = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1"
+	algSHA1       = "http://www.w3.org/2000/09/xmldsig#sha1"
+	algSHA384     = "http://www.w3.org/2001/04/xmldsig-more#sha384"
+	algSHA512     = "http://www.w3.org/2001/04/xmlenc#sha512"
+	algRSASHA384  = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
+	algRSASHA512  = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
+	algECDSASHA384 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384"
+	algECDSASHA512 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512"
 )
+
+// ReferenceInfo describes one verified Reference inside SignedInfo. A
+// signature may carry several references (for example one covering the
+// assertion and another covering an attribute statement); every reference is
+// verified and at least one must cover the signed element itself.
+type ReferenceInfo struct {
+	URI                 string   `json:"uri"`
+	DigestMethod        string   `json:"digest_method"`
+	Canonicalization    string   `json:"canonicalization"`
+	Transforms          []string `json:"transforms"`
+	CoversSignedElement bool     `json:"covers_signed_element"`
+}
 
 // SignatureInfo describes a verified XML signature.
 type SignatureInfo struct {
@@ -50,6 +76,8 @@ type SignatureInfo struct {
 	DigestMethod    string `json:"digest_method"`
 	Canonicalization string `json:"canonicalization"`
 	VerifiedAt      string `json:"verified_at"`
+	ReferenceCount  int    `json:"reference_count"`
+	References      []ReferenceInfo `json:"references"`
 }
 
 // Metadata is the subset of SAML IdP metadata used for SP-initiated SSO.
@@ -345,6 +373,9 @@ func parseResponseDocument(doc *Document) (*Response, error) {
 	if root == nil || root.Local != "Response" || root.URI != NSProtocol {
 		return nil, errors.New("saml document root is not a Response")
 	}
+	if err := rejectEncryptedAssertion(root); err != nil {
+		return nil, err
+	}
 	response := &Response{}
 	response.ID, _ = root.AttrValue("ID")
 	response.InResponseTo, _ = root.AttrValue("InResponseTo")
@@ -626,6 +657,9 @@ func VerifyResponseSignatures(doc *Document, certificate *x509.Certificate, now 
 	if root.Local != "Response" || root.URI != NSProtocol {
 		return nil, errors.New("saml document root is not a Response")
 	}
+	if err := rejectEncryptedAssertion(root); err != nil {
+		return nil, err
+	}
 	assertions := root.ChildrenBy(NSAssertion, "Assertion")
 	if len(assertions) != 1 {
 		return nil, fmt.Errorf("saml response must contain exactly one assertion (found %d)", len(assertions))
@@ -652,6 +686,168 @@ func VerifyResponseSignatures(doc *Document, certificate *x509.Certificate, now 
 	return infos, nil
 }
 
+// rejectEncryptedAssertion refuses SAML responses that use XML encryption.
+// EncryptedAssertion / EncryptedData are deliberately unsupported: the server
+// cannot decrypt them, and silently skipping them could be mistaken for an
+// unsigned or empty response.
+func rejectEncryptedAssertion(root *Node) error {
+	if root == nil {
+		return nil
+	}
+	if root.FindDescendant(NSAssertion, "EncryptedAssertion") != nil ||
+		root.FindDescendant(NSXMLEnc, "EncryptedData") != nil ||
+		root.FindDescendant(NSXMLEnc, "EncryptedKey") != nil {
+		return errors.New("saml encrypted assertions are not supported; configure the IdP to send a plain (unencrypted) assertion")
+	}
+	return nil
+}
+
+// validateDigestAlgorithm accepts only SHA-256 and reports legacy SHA-1 and
+// stronger SHA-384/SHA-512 digests with explicit, actionable errors.
+func validateDigestAlgorithm(algorithm string) error {
+	switch strings.TrimSpace(algorithm) {
+	case algSHA256:
+		return nil
+	case algSHA1:
+		return fmt.Errorf("unsupported legacy SHA-1 digest algorithm %q: SHA-1 XML signatures are rejected as insecure; configure the IdP to use SHA-256", algorithm)
+	case algSHA384, algSHA512:
+		return fmt.Errorf("unsupported digest algorithm %q: only SHA-256 (http://www.w3.org/2001/04/xmlenc#sha256) is supported", algorithm)
+	default:
+		return fmt.Errorf("unsupported digest algorithm %q", algorithm)
+	}
+}
+
+// signatureAlgorithmError returns an explicit error for unsupported signature
+// algorithms, distinguishing legacy SHA-1 from stronger-than-SHA-256 and from
+// unknown algorithms.
+func signatureAlgorithmError(algorithm string) error {
+	switch strings.TrimSpace(algorithm) {
+	case algRSASHA1, algDSASHA1, algECDSASHA1:
+		return fmt.Errorf("unsupported legacy SHA-1 signature algorithm %q: SHA-1 XML signatures are rejected as insecure; configure the IdP to sign with RSA-SHA256 or ECDSA-SHA256", algorithm)
+	case algRSASHA384, algRSASHA512, algECDSASHA384, algECDSASHA512:
+		return fmt.Errorf("unsupported signature algorithm %q: only RSA-SHA256 (http://www.w3.org/2001/04/xmldsig-more#rsa-sha256) and ECDSA-SHA256 are supported", algorithm)
+	default:
+		return fmt.Errorf("unsupported signature algorithm %q", algorithm)
+	}
+}
+
+// canonicalizationMode resolves a canonicalization URI into the mode and the
+// comment flag. Exclusive and Inclusive C14N 1.0, with and without comments,
+// are supported; anything else (including C14N 1.1) is rejected explicitly.
+func canonicalizationMode(algorithm string) (CanonMode, bool, error) {
+	switch strings.TrimSpace(algorithm) {
+	case c14nExc:
+		return ExcC14N, false, nil
+	case c14nExcComments:
+		return ExcC14N, true, nil
+	case c14nIncl:
+		return InclC14N, false, nil
+	case c14nInclComments:
+		return InclC14N, true, nil
+	default:
+		return ExcC14N, false, fmt.Errorf("unsupported canonicalization algorithm %q (supported: Exclusive/Inclusive C14N 1.0 with or without comments)", algorithm)
+	}
+}
+
+// samePublicKey compares the public keys of two certificates.
+func samePublicKey(left, right *x509.Certificate) bool {
+	if left == nil || right == nil {
+		return false
+	}
+	leftDER, leftErr := x509.MarshalPKIXPublicKey(left.PublicKey)
+	rightDER, rightErr := x509.MarshalPKIXPublicKey(right.PublicKey)
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(leftDER, rightDER) == 1
+}
+
+// verifyKeyInfo cross-checks the optional ds:KeyInfo against the configured
+// IdP signing certificate. Supported forms:
+//   - absent KeyInfo: the configured certificate is used;
+//   - X509Data/X509Certificate: at least one embedded certificate must match
+//     the configured certificate's public key (supports certificate rollover);
+//   - KeyValue/RSAKeyValue: modulus and exponent must match the configured RSA
+//     certificate;
+//   - KeyName / RetrievalMethod / other informational elements are ignored
+//     (the signature is still verified with the configured certificate).
+//
+// KeyValue/ECKeyValue and PGPData/SPKIData are rejected explicitly because
+// they cannot be cross-checked safely here.
+func verifyKeyInfo(signature *Node, certificate *x509.Certificate) error {
+	keyInfo := signature.FirstChild(NSDSig, "KeyInfo")
+	if keyInfo == nil {
+		return nil
+	}
+	sawConstraint := false
+	matched := false
+	for _, x509Data := range keyInfo.ChildrenBy(NSDSig, "X509Data") {
+		for _, certNode := range x509Data.ChildrenBy(NSDSig, "X509Certificate") {
+			compact := strings.Join(strings.Fields(certNode.TextContent()), "")
+			if compact == "" {
+				continue
+			}
+			der, err := base64.StdEncoding.DecodeString(compact)
+			if err != nil {
+				return errors.New("KeyInfo X509Certificate is not valid base64")
+			}
+			embedded, err := x509.ParseCertificate(der)
+			if err != nil {
+				return errors.New("KeyInfo X509Certificate is not a valid certificate")
+			}
+			sawConstraint = true
+			if samePublicKey(embedded, certificate) {
+				matched = true
+			}
+		}
+	}
+	for _, keyValue := range keyInfo.ChildrenBy(NSDSig, "KeyValue") {
+		if ecKeyValue := keyValue.FirstChild(NSDSig, "ECKeyValue"); ecKeyValue != nil {
+			return errors.New("KeyInfo ECKeyValue is not supported; configure the IdP X.509 certificate and use X509Data or no KeyInfo")
+		}
+		rsaKeyValue := keyValue.FirstChild(NSDSig, "RSAKeyValue")
+		if rsaKeyValue == nil {
+			continue
+		}
+		sawConstraint = true
+		modulusNode := rsaKeyValue.FirstChild(NSDSig, "Modulus")
+		exponentNode := rsaKeyValue.FirstChild(NSDSig, "Exponent")
+		if modulusNode == nil || exponentNode == nil {
+			return errors.New("KeyInfo RSAKeyValue is missing Modulus or Exponent")
+		}
+		modulusBytes, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(modulusNode.TextContent()), ""))
+		if err != nil || len(modulusBytes) == 0 {
+			return errors.New("KeyInfo RSAKeyValue Modulus is not valid base64")
+		}
+		exponentBytes, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(exponentNode.TextContent()), ""))
+		if err != nil || len(exponentBytes) == 0 {
+			return errors.New("KeyInfo RSAKeyValue Exponent is not valid base64")
+		}
+		publicKey, ok := certificate.PublicKey.(*rsa.PublicKey)
+		if !ok {
+			return errors.New("KeyInfo RSAKeyValue is present but the configured certificate is not RSA")
+		}
+		modulus := new(big.Int).SetBytes(modulusBytes)
+		exponent := new(big.Int).SetBytes(exponentBytes)
+		if modulus.Cmp(publicKey.N) == 0 && exponent.IsInt64() && int(exponent.Int64()) == publicKey.E {
+			matched = true
+		}
+	}
+	if keyInfo.FirstChild(NSDSig, "PGPData") != nil || keyInfo.FirstChild(NSDSig, "SPKIData") != nil {
+		return errors.New("KeyInfo PGPData/SPKIData is not supported; configure the IdP X.509 certificate")
+	}
+	if sawConstraint && !matched {
+		return errors.New("KeyInfo does not match the configured IdP signing certificate")
+	}
+	return nil
+}
+
+// verifySignatureNode verifies one ds:Signature element. It supports one or
+// more References (every reference is verified; at least one must cover the
+// signed element itself), enveloped-signature removal, Exclusive/Inclusive
+// C14N 1.0 with or without comments, SHA-256 digests and RSA-SHA256 /
+// ECDSA-SHA256 signatures. SHA-1, SHA-384/512, XPath/XSLT transforms and
+// encrypted assertions are rejected with explicit errors.
 func verifySignatureNode(doc *Document, owner, signature *Node, certificate *x509.Certificate, now time.Time, elementName string) (SignatureInfo, error) {
 	signedInfo := signature.FirstChild(NSDSig, "SignedInfo")
 	if signedInfo == nil {
@@ -666,83 +862,120 @@ func verifySignatureNode(doc *Document, owner, signature *Node, certificate *x50
 		return SignatureInfo{}, errors.New("SignedInfo is missing SignatureMethod")
 	}
 	signatureAlgorithm, _ := signatureMethod.AttrValue("Algorithm")
+	if signatureAlgorithm != algRSASHA256 && signatureAlgorithm != algECDSASHA256 {
+		return SignatureInfo{}, signatureAlgorithmError(signatureAlgorithm)
+	}
 	canonicalization := signedInfo.FirstChild(NSDSig, "CanonicalizationMethod")
 	if canonicalization == nil {
 		return SignatureInfo{}, errors.New("SignedInfo is missing CanonicalizationMethod")
 	}
 	canonicalizationAlgorithm, _ := canonicalization.AttrValue("Algorithm")
-	signedInfoMode, err := canonicalizationMode(canonicalizationAlgorithm)
+	signedInfoMode, signedInfoComments, err := canonicalizationMode(canonicalizationAlgorithm)
 	if err != nil {
 		return SignatureInfo{}, err
 	}
+	if err := verifyKeyInfo(signature, certificate); err != nil {
+		return SignatureInfo{}, err
+	}
 	references := signedInfo.ChildrenBy(NSDSig, "Reference")
-	if len(references) != 1 {
-		return SignatureInfo{}, fmt.Errorf("expected exactly one Reference, found %d", len(references))
+	if len(references) == 0 {
+		return SignatureInfo{}, errors.New("SignedInfo is missing Reference")
 	}
-	reference := references[0]
-	referenceURI, _ := reference.AttrValue("URI")
-	if referenceURI == "" {
-		return SignatureInfo{}, errors.New("same-document reference without a URI is not supported")
-	}
-	if !strings.HasPrefix(referenceURI, "#") {
-		return SignatureInfo{}, errors.New("only same-document references are supported")
-	}
-	targetID := referenceURI[1:]
-	target := FindByID(doc.Root, targetID)
-	if target == nil {
-		return SignatureInfo{}, errors.New("signature reference target was not found")
-	}
-	if target != owner {
-		return SignatureInfo{}, errors.New("signature reference does not cover the signed element")
-	}
-	digestMethodNode := reference.FirstChild(NSDSig, "DigestMethod")
-	if digestMethodNode == nil {
-		return SignatureInfo{}, errors.New("Reference is missing DigestMethod")
-	}
-	digestAlgorithm, _ := digestMethodNode.AttrValue("Algorithm")
-	if digestAlgorithm != algSHA256 {
-		return SignatureInfo{}, fmt.Errorf("unsupported digest algorithm %q", digestAlgorithm)
-	}
-	digestValueNode := reference.FirstChild(NSDSig, "DigestValue")
-	if digestValueNode == nil {
-		return SignatureInfo{}, errors.New("Reference is missing DigestValue")
-	}
-	expectedDigest, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(digestValueNode.TextContent()), ""))
-	if err != nil || len(expectedDigest) == 0 {
-		return SignatureInfo{}, errors.New("DigestValue is not valid base64")
-	}
-	enveloped := false
-	referenceMode := InclC14N
-	if transforms := reference.FirstChild(NSDSig, "Transforms"); transforms != nil {
-		for _, transform := range transforms.ChildrenBy(NSDSig, "Transform") {
-			algorithm, _ := transform.AttrValue("Algorithm")
-			switch algorithm {
-			case transformEnvelope:
-				enveloped = true
-			case c14nExc, c14nExcComments:
-				referenceMode = ExcC14N
-			case c14nIncl, c14nInclComments:
-				referenceMode = InclC14N
-			default:
-				return SignatureInfo{}, fmt.Errorf("unsupported transform %q", algorithm)
+	infos := make([]ReferenceInfo, 0, len(references))
+	ownerCovered := false
+	ownerURI := ""
+	ownerDigest := ""
+	for index, reference := range references {
+		referenceURI, _ := reference.AttrValue("URI")
+		var target *Node
+		if referenceURI == "" {
+			// An empty URI is a same-document reference to the whole document;
+			// it only covers the signed element when that element is the root.
+			target = doc.Root
+		} else if strings.HasPrefix(referenceURI, "#") {
+			targetID := referenceURI[1:]
+			target = FindByID(doc.Root, targetID)
+			if target == nil {
+				return SignatureInfo{}, fmt.Errorf("signature reference #%d target %q was not found", index+1, targetID)
+			}
+		} else {
+			return SignatureInfo{}, fmt.Errorf("signature reference #%d uses unsupported URI %q: only same-document references are supported", index+1, referenceURI)
+		}
+		if !isDescendantOrSelf(owner, target) {
+			return SignatureInfo{}, fmt.Errorf("signature reference #%d (%q) does not cover the signed %s element or a descendant", index+1, referenceURI, elementName)
+		}
+		digestMethodNode := reference.FirstChild(NSDSig, "DigestMethod")
+		if digestMethodNode == nil {
+			return SignatureInfo{}, errors.New("Reference is missing DigestMethod")
+		}
+		digestAlgorithm, _ := digestMethodNode.AttrValue("Algorithm")
+		if err := validateDigestAlgorithm(digestAlgorithm); err != nil {
+			return SignatureInfo{}, err
+		}
+		digestValueNode := reference.FirstChild(NSDSig, "DigestValue")
+		if digestValueNode == nil {
+			return SignatureInfo{}, errors.New("Reference is missing DigestValue")
+		}
+		expectedDigest, decodeErr := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(digestValueNode.TextContent()), ""))
+		if decodeErr != nil || len(expectedDigest) == 0 {
+			return SignatureInfo{}, errors.New("DigestValue is not valid base64")
+		}
+		enveloped := false
+		referenceMode := InclC14N
+		referenceComments := false
+		transformsList := make([]string, 0, 2)
+		if transforms := reference.FirstChild(NSDSig, "Transforms"); transforms != nil {
+			for _, transform := range transforms.ChildrenBy(NSDSig, "Transform") {
+				algorithm, _ := transform.AttrValue("Algorithm")
+				transformsList = append(transformsList, algorithm)
+				switch algorithm {
+				case transformEnvelope:
+					enveloped = true
+				case c14nExc:
+					referenceMode, referenceComments = ExcC14N, false
+				case c14nExcComments:
+					referenceMode, referenceComments = ExcC14N, true
+				case c14nIncl:
+					referenceMode, referenceComments = InclC14N, false
+				case c14nInclComments:
+					referenceMode, referenceComments = InclC14N, true
+				default:
+					return SignatureInfo{}, fmt.Errorf("unsupported transform %q (supported: enveloped-signature, Exclusive/Inclusive C14N 1.0 with or without comments)", algorithm)
+				}
 			}
 		}
-	}
-	var digestInput []byte
-	if enveloped {
-		path := childPath(owner, signature)
-		if path == nil {
-			return SignatureInfo{}, errors.New("enveloped signature is not inside the referenced element")
+		var digestInput []byte
+		if enveloped {
+			if path := childPath(target, signature); path != nil {
+				digestInput = CanonicalizeWithComments(cloneWithoutSignature(target, path), referenceMode, referenceComments)
+			} else {
+				digestInput = CanonicalizeWithComments(target, referenceMode, referenceComments)
+			}
+		} else {
+			digestInput = CanonicalizeWithComments(target, referenceMode, referenceComments)
 		}
-		digestInput = Canonicalize(cloneWithoutSignature(owner, path), referenceMode)
-	} else {
-		digestInput = Canonicalize(owner, referenceMode)
+		digest := sha256.Sum256(digestInput)
+		if subtle.ConstantTimeCompare(digest[:], expectedDigest) != 1 {
+			return SignatureInfo{}, fmt.Errorf("reference %q digest does not match the signed content", referenceURI)
+		}
+		covers := target == owner
+		if covers {
+			ownerCovered = true
+			ownerURI = referenceURI
+			ownerDigest = digestAlgorithm
+		}
+		infos = append(infos, ReferenceInfo{
+			URI:                 referenceURI,
+			DigestMethod:        digestAlgorithm,
+			Canonicalization:    canonicalizationAlgorithm,
+			Transforms:          transformsList,
+			CoversSignedElement: covers,
+		})
 	}
-	digest := sha256.Sum256(digestInput)
-	if subtle.ConstantTimeCompare(digest[:], expectedDigest) != 1 {
-		return SignatureInfo{}, errors.New("reference digest does not match the signed content")
+	if !ownerCovered {
+		return SignatureInfo{}, fmt.Errorf("signature does not cover the signed %s element; at least one reference must target the signed element itself", elementName)
 	}
-	canonicalSignedInfo := Canonicalize(signedInfo, signedInfoMode)
+	canonicalSignedInfo := CanonicalizeWithComments(signedInfo, signedInfoMode, signedInfoComments)
 	signedInfoDigest := sha256.Sum256(canonicalSignedInfo)
 	signatureValue, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(signatureValueNode.TextContent()), ""))
 	if err != nil || len(signatureValue) == 0 {
@@ -765,28 +998,17 @@ func verifySignatureNode(doc *Document, owner, signature *Node, certificate *x50
 		if !ecdsa.VerifyASN1(publicKey, signedInfoDigest[:], signatureValue) {
 			return SignatureInfo{}, errors.New("ECDSA-SHA256 signature verification failed")
 		}
-	default:
-		return SignatureInfo{}, fmt.Errorf("unsupported signature algorithm %q", signatureAlgorithm)
 	}
 	return SignatureInfo{
 		SignedElement:    elementName,
-		ReferenceURI:     referenceURI,
+		ReferenceURI:     ownerURI,
 		SignatureMethod:  signatureAlgorithm,
-		DigestMethod:     digestAlgorithm,
+		DigestMethod:     ownerDigest,
 		Canonicalization: canonicalizationAlgorithm,
 		VerifiedAt:       now.UTC().Format(time.RFC3339),
+		ReferenceCount:   len(infos),
+		References:       infos,
 	}, nil
-}
-
-func canonicalizationMode(algorithm string) (CanonMode, error) {
-	switch strings.TrimSpace(algorithm) {
-	case c14nExc, c14nExcComments:
-		return ExcC14N, nil
-	case c14nIncl, c14nInclComments:
-		return InclC14N, nil
-	default:
-		return ExcC14N, fmt.Errorf("unsupported canonicalization algorithm %q", algorithm)
-	}
 }
 
 // ValidateResponseXML parses, signature-verifies and protocol-validates a

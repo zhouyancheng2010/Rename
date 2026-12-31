@@ -11,7 +11,20 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const bcryptCost = 12
+// bcryptCost is the work factor used for password hashing. Production uses 12
+// (the OWASP-recommended cost for bcrypt). Tests lower it through
+// SetBcryptCostForTesting so the suite stays within the default Go test
+// timeout; the production default is never changed by the server.
+var bcryptCost = 12
+
+// SetBcryptCostForTesting lowers the bcrypt work factor for tests. Values
+// outside bcrypt's valid range (or above the production default of 12) are
+// ignored, so the hook can never weaken production hashing.
+func SetBcryptCostForTesting(cost int) {
+	if cost >= bcrypt.MinCost && cost <= 12 {
+		bcryptCost = cost
+	}
+}
 
 const (
 	// AgentTokenScheme prefixes agent bearer tokens so they are easy to tell

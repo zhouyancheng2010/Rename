@@ -43,6 +43,14 @@ func enterpriseSchemaStatements() []string {
 		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS owner_user_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS path_scopes JSONB NOT NULL DEFAULT '[]'::jsonb`,
 		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS registered_roots JSONB NOT NULL DEFAULT '[]'::jsonb`,
+		// --- agent mTLS client-certificate binding (ENT-008) ---
+		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS mtls_fingerprint TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS mtls_subject TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS mtls_san JSONB NOT NULL DEFAULT '[]'::jsonb`,
+		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS mtls_bound_at TIMESTAMPTZ`,
+		// A client certificate may be bound to at most one non-revoked agent;
+		// revoking the agent frees the certificate for re-registration.
+		`CREATE UNIQUE INDEX IF NOT EXISTS agents_mtls_fingerprint_idx ON agents (mtls_fingerprint) WHERE mtls_fingerprint <> '' AND revoked_at IS NULL`,
 
 		// --- organization association for sessions and audit events ---
 		`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS organization_id TEXT NOT NULL DEFAULT ''`,
@@ -247,12 +255,14 @@ func enterpriseSchemaStatements() []string {
 		)`,
 		`CREATE INDEX IF NOT EXISTS mfa_recovery_codes_user_idx ON mfa_recovery_codes (user_id)`,
 
-		// --- WebAuthn / passkey credential model (interface only in this release) ---
+		// --- WebAuthn / passkey credentials and one-time ceremony challenges ---
 		`CREATE TABLE IF NOT EXISTS webauthn_credentials (
 			id TEXT PRIMARY KEY,
 			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			credential_id TEXT NOT NULL UNIQUE,
 			public_key TEXT NOT NULL DEFAULT '',
+			alg BIGINT NOT NULL DEFAULT 0,
+			aaguid TEXT NOT NULL DEFAULT '',
 			sign_count BIGINT NOT NULL DEFAULT 0,
 			name TEXT NOT NULL DEFAULT '',
 			transports JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -260,6 +270,22 @@ func enterpriseSchemaStatements() []string {
 			last_used_at TIMESTAMPTZ,
 			revoked_at TIMESTAMPTZ
 		)`,
+		`ALTER TABLE webauthn_credentials ADD COLUMN IF NOT EXISTS alg BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE webauthn_credentials ADD COLUMN IF NOT EXISTS aaguid TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS webauthn_credentials_user_idx ON webauthn_credentials (user_id)`,
+		// One-time, expiring WebAuthn ceremony challenges. The raw challenge is
+		// kept so verification can bind clientDataJSON to the stored nonce; the
+		// SHA-256 digest of the decoded challenge is the primary key.
+		`CREATE TABLE IF NOT EXISTS webauthn_challenges (
+			challenge_hash TEXT PRIMARY KEY,
+			challenge TEXT NOT NULL,
+			purpose TEXT NOT NULL,
+			user_id TEXT NOT NULL DEFAULT '',
+			expires_at TIMESTAMPTZ NOT NULL,
+			used_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
+		`CREATE INDEX IF NOT EXISTS webauthn_challenges_expires_idx ON webauthn_challenges (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS webauthn_challenges_user_idx ON webauthn_challenges (user_id)`,
 	}
 }

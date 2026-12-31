@@ -361,6 +361,38 @@ func (s *Store) ClaimTask(ctx context.Context, taskID, agentID string, now time.
 	return task, true, nil
 }
 
+// ListResumableTasksForAgent returns tasks that are already claimed or running
+// under this agent. Agents call it after reconnecting to resume in-flight work
+// that was claimed before the connection dropped, instead of waiting for new
+// queued tasks. Tasks are ordered by claim time so the oldest work resumes
+// first.
+func (s *Store) ListResumableTasksForAgent(ctx context.Context, agentID string, limit int) ([]Task, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+taskColumns+` FROM tasks
+		 WHERE agent_id = $1 AND status IN ($2, $3)
+		 ORDER BY claimed_at ASC NULLS LAST, id ASC
+		 LIMIT $4`, agentID, TaskStatusClaimed, TaskStatusRunning, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list resumable tasks for agent: %w", err)
+	}
+	defer rows.Close()
+	tasks := make([]Task, 0, limit)
+	for rows.Next() {
+		task, scanErr := scanTask(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan resumable task: %w", scanErr)
+		}
+		tasks = append(tasks, task)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate resumable tasks: %w", err)
+	}
+	return tasks, nil
+}
+
 // FinishTask records the terminal result of a claimed task. Only the agent
 // that claimed the task may report on it.
 func (s *Store) FinishTask(ctx context.Context, taskID, agentID, status, output string, result []byte, errMsg string, now time.Time) (Task, error) {

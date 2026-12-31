@@ -52,7 +52,14 @@ type fakeStore struct {
 	ssoCodes        map[string]store.SSOExchangeCode
 	recoveryCodes   map[string][]fakeRecoveryCode
 	webauthn        map[string][]store.WebAuthnCredential
+	webauthnChallenges map[string]store.WebAuthnChallenge
+	webauthnSeq     int
 	restoredTables  map[string]int
+	// restoreEntered/restoreRelease let tests hold a restore open to observe
+	// the maintenance window (nil in all other tests).
+	restoreEntered chan struct{}
+	restoreRelease chan struct{}
+	restoreErr     error
 }
 
 type fakeSession struct {

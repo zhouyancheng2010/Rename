@@ -32,6 +32,7 @@ import {
   type PlanResult,
 } from "../api";
 import { describeCode, errorText, stateLabel } from "../utils";
+import { t, type MessageKey } from "../i18n";
 
 const router = useRouter();
 
@@ -102,19 +103,26 @@ const rows = computed<FlattenRow[]>(() =>
 const primaryLabel = computed(() => {
   const summary = preview.result?.summary;
   if (summary && summary.ready > 0 && summary.conflict === 0 && summary.error === 0) {
-    return `展平 ${summary.ready} 个文件`;
+    return t("flatten.primaryReady", { n: summary.ready });
   }
-  return "执行展平";
+  return t("flatten.primary");
 });
 
 const primaryDisabled = computed(() => items.value.length === 0 || applying.value || adding.value);
 
-const actionLabel = computed(() => (saveMode.value === "move" ? "移动" : "复制"));
+const actionLabel = computed(() =>
+  saveMode.value === "move" ? t("tool.mode.moveLower") : t("tool.mode.copyLower"),
+);
+
+function conflictPolicyLabel(): string {
+  if (conflictPolicy.value === "fail") return t("wb.save.conflictFail");
+  if (conflictPolicy.value === "skip") return t("wb.save.conflictSkip");
+  if (conflictPolicy.value === "suffix") return t("wb.save.conflictSuffix");
+  return t("wb.save.conflictReplace");
+}
 
 const footerHint = computed(() =>
-  saveMode.value === "move"
-    ? "把文件从原位置移动到输出目录并展平（不保留原子文件夹层级）；执行后可在任务记录中撤销。"
-    : "原文件保持不变，在输出目录生成一份展平后的副本；撤销本次会删除这些副本。",
+  saveMode.value === "move" ? t("flatten.footer.move") : t("flatten.footer.copy"),
 );
 
 /* ------------------------------ helpers ------------------------------- */
@@ -165,44 +173,44 @@ function clearItems() {
   preview.result = null;
 }
 
-const PLAN_CODE_TEXT: Record<string, string> = {
-  ready: "目标路径可用",
-  target_suffixed: "目标已存在，已自动加序号",
-  target_exists_replace: "目标已存在，执行前备份并替换",
-  target_exists_skipped: "目标已存在，按冲突策略跳过",
-  unchanged: "文件已在目标目录且名称相同，无需处理",
-  duplicate_target: "多个文件会落到同一个目标名称",
-  output_inside_source: "输出目录不能位于要移动的文件夹内部",
-  target_parent_missing: "目标父目录不存在",
-  output_dir_invalid: "输出目录不可用",
-  not_found: "文件不存在或已被移除",
-  unsupported_source: "不支持的源文件类型",
-  identity_failed: "无法读取文件信息",
+const PLAN_CODE_TEXT: Record<string, MessageKey> = {
+  ready: "flatten.code.ready",
+  target_suffixed: "flatten.code.target_suffixed",
+  target_exists_replace: "flatten.code.target_exists_replace",
+  target_exists_skipped: "flatten.code.target_exists_skipped",
+  unchanged: "flatten.code.unchanged",
+  duplicate_target: "flatten.code.duplicate_target",
+  output_inside_source: "flatten.code.output_inside_source",
+  target_parent_missing: "flatten.code.target_parent_missing",
+  output_dir_invalid: "flatten.code.output_dir_invalid",
+  not_found: "flatten.code.not_found",
+  unsupported_source: "flatten.code.unsupported_source",
+  identity_failed: "flatten.code.identity_failed",
 };
 
 function planReason(plan: PlanItem): string {
   const mapped = PLAN_CODE_TEXT[plan.code];
-  if (mapped) return mapped;
-  if (!plan.code) return plan.status === "ready" ? "目标路径可用" : "—";
+  if (mapped) return t(mapped);
+  if (!plan.code) return plan.status === "ready" ? t("flatten.code.ready") : "—";
   return describeCode(plan.code, plan.message) || plan.message || "—";
 }
 
 function planStatusLabel(plan: PlanItem): string {
   switch (plan.status) {
     case "ready":
-      if (plan.code === "target_suffixed") return "自动加序号";
-      if (plan.code === "target_exists_replace") return "将替换";
-      return "可展平";
+      if (plan.code === "target_suffixed") return t("tool.status.suffixed");
+      if (plan.code === "target_exists_replace") return t("tool.status.replace");
+      return t("flatten.status.ready");
     case "conflict":
-      return "冲突";
+      return t("tool.status.conflict");
     case "error":
-      return "错误";
+      return t("tool.status.error");
     case "unchanged":
-      return "无需处理";
+      return t("tool.status.noAction");
     case "skipped":
-      return "已跳过";
+      return t("tool.status.skipped");
     default:
-      return "待预览";
+      return t("tool.pending.preview");
   }
 }
 
@@ -223,10 +231,10 @@ function planStatusClass(plan: PlanItem): string {
 }
 
 function pendingStatusLabel(): string {
-  if (!outputDir.value.trim()) return "待预览";
-  if (preview.error) return "预览失败";
-  if (preview.loading) return "计算中";
-  return "待预览";
+  if (!outputDir.value.trim()) return t("tool.pending.preview");
+  if (preview.error) return t("tool.pending.previewFailed");
+  if (preview.loading) return t("tool.pending.calculating");
+  return t("tool.pending.preview");
 }
 
 function pendingStatusClass(): string {
@@ -234,9 +242,9 @@ function pendingStatusClass(): string {
 }
 
 function pendingStatusReason(): string {
-  if (!outputDir.value.trim()) return "请先填写输出目录";
-  if (preview.error) return "请查看上方提示后重试";
-  return "等待预览结果…";
+  if (!outputDir.value.trim()) return t("tool.pending.noDir");
+  if (preview.error) return t("tool.pending.checkAbove");
+  return t("tool.pending.waiting");
 }
 
 function rowClass(row: FlattenRow): string {
@@ -246,19 +254,20 @@ function rowClass(row: FlattenRow): string {
 
 function previewError(error: unknown): string {
   if (error instanceof ApiError) {
-    const mapping: Record<string, string> = {
-      output_dir_missing: "输出目录不存在，请先创建或重新选择",
-      output_dir_invalid: "输出目录无效，请填写已存在的绝对路径",
-      invalid_output: "保存设置无效：移动/复制时需填写已存在的绝对路径输出目录",
-      invalid_conflict: "冲突处理设置无效",
-      invalid_filters: "筛选条件无效",
-      no_items: "没有可处理的文件",
-      plan_blocked: "预览结果存在冲突或错误，无法执行；请检查列表后重试",
-      busy: "另一项文件操作正在进行，请稍后重试",
-      too_many_sources: "文件数量超过上限（100000 项），请分批处理",
-      output_inside_source: "输出目录不能位于要移动的文件夹内部",
+    const mapping: Record<string, MessageKey> = {
+      output_dir_missing: "flatten.err.output_dir_missing",
+      output_dir_invalid: "flatten.err.output_dir_invalid",
+      invalid_output: "flatten.err.invalid_output",
+      invalid_conflict: "flatten.err.invalid_conflict",
+      invalid_filters: "flatten.err.invalid_filters",
+      no_items: "flatten.err.no_items",
+      plan_blocked: "flatten.err.plan_blocked",
+      busy: "flatten.err.busy",
+      too_many_sources: "flatten.err.too_many_sources",
+      output_inside_source: "flatten.err.output_inside_source",
     };
-    if (mapping[error.code]) return mapping[error.code];
+    const key = mapping[error.code];
+    if (key) return t(key);
   }
   return errorText(error);
 }
@@ -271,7 +280,7 @@ async function expandFolder(folder: string): Promise<SourceFile[]> {
   const result = await scanDirectory(folder, true, true, false, 5000);
   if (result.has_more) {
     scanTruncated.value += 1;
-    ElMessage.warning(`文件夹「${baseName(folder)}」内容超过 5000 项，仅添加了前 5000 项`);
+    ElMessage.warning(t("tool.msg.folderTruncated", { name: baseName(folder) }));
   }
   return result.entries
     .filter((entry) => !entry.is_directory)
@@ -291,36 +300,36 @@ async function addPaths(rawPaths: string[], hint: AddHint): Promise<{ added: num
       try {
         const files = await expandFolder(path);
         if (files.length === 0) {
-          ElMessage.info(`文件夹「${baseName(path)}」中没有可展平的文件`);
+          ElMessage.info(t("flatten.msg.folderEmpty", { name: baseName(path) }));
         }
         additions.push(...files);
       } catch (error) {
-        ElMessage.warning(`无法扫描文件夹「${baseName(path)}」：${errorText(error)}`);
+        ElMessage.warning(t("tool.msg.folderScanFailed", { name: baseName(path), detail: errorText(error) }));
       }
       continue;
     }
     try {
       const stat = await statPath(path);
       if (!stat.exists) {
-        ElMessage.warning(`路径不存在：${path}`);
+        ElMessage.warning(t("tool.msg.pathMissing", { path }));
         continue;
       }
       if (stat.is_directory) {
         const files = await expandFolder(path);
         if (files.length === 0) {
-          ElMessage.info(`文件夹「${baseName(path)}」中没有可展平的文件`);
+          ElMessage.info(t("flatten.msg.folderEmpty", { name: baseName(path) }));
         }
         additions.push(...files);
       } else {
         additions.push({ path, name: stat.name || baseName(path) });
       }
     } catch (error) {
-      ElMessage.warning(`无法读取路径「${path}」：${errorText(error)}`);
+      ElMessage.warning(t("tool.msg.pathReadFailed", { path, detail: errorText(error) }));
     }
   }
   const added = addItems(additions);
   if (additions.length > 0 && added === 0) {
-    ElMessage.info("所选文件已在列表中");
+    ElMessage.info(t("flatten.msg.alreadyListed"));
   }
   return { added, accepted: additions.length };
 }
@@ -339,7 +348,7 @@ async function pickPaths(mode: "file" | "folder") {
       picked = await pickNativePaths(mode, true);
     }
     if (picked === null) {
-      ElMessage.warning("系统选择框不可用，请在路径输入框中填写完整路径后点击“添加路径”");
+      ElMessage.warning(t("tool.msg.pickerUnavailable"));
       return;
     }
     if (picked.length === 0) return;
@@ -358,7 +367,7 @@ async function addPathInput() {
     .map((line) => line.trim())
     .filter(Boolean);
   if (raw.length === 0) {
-    ElMessage.warning("请输入文件或文件夹的完整路径");
+    ElMessage.warning(t("tool.msg.enterPath"));
     return;
   }
   adding.value = true;
@@ -390,7 +399,7 @@ async function pickOutputDir() {
       picked = await pickNativePaths("folder", false);
     }
     if (picked === null) {
-      ElMessage.warning("系统选择框不可用，请直接填写已存在的输出目录完整路径");
+      ElMessage.warning(t("tool.msg.outputPickerUnavailable"));
       return;
     }
     const dir = picked[0];
@@ -423,7 +432,7 @@ async function onDrop(event: DragEvent) {
   if (files.length === 0) return;
   const paths = files.map((file) => getDesktopPath(file)).filter(Boolean);
   if (paths.length === 0) {
-    ElMessage.warning("浏览器无法读取拖入文件的完整路径，请使用桌面端或点击“添加”按钮选择");
+    ElMessage.warning(t("tool.msg.dragUnavailable"));
     return;
   }
   adding.value = true;
@@ -461,7 +470,7 @@ async function runPreview(): Promise<PlanResult | null> {
   }
   if (!outputDir.value.trim()) {
     preview.loading = false;
-    preview.error = "请先填写输出目录（移动/复制都需要已存在的目标目录）";
+    preview.error = t("tool.err.needOutput");
     preview.result = null;
     return null;
   }
@@ -499,11 +508,11 @@ function refreshPreview() {
 async function executeFlatten() {
   if (applying.value || adding.value) return;
   if (items.value.length === 0) {
-    ElMessage.warning("请先添加要展平的文件或文件夹");
+    ElMessage.warning(t("flatten.msg.addFirst"));
     return;
   }
   if (!outputDir.value.trim()) {
-    ElMessage.warning("请先填写输出目录（需为已存在的绝对路径）");
+    ElMessage.warning(t("tool.msg.outputRequired"));
     return;
   }
   window.clearTimeout(previewTimer);
@@ -512,29 +521,31 @@ async function executeFlatten() {
     if (preview.error) {
       ElMessage.warning(preview.error);
     } else if (preview.loading) {
-      ElMessage.info("预览正在更新，请稍候再试");
+      ElMessage.info(t("tool.msg.previewUpdating"));
     }
     return;
   }
   const summary = result.summary;
   if (summary.conflict > 0 || summary.error > 0) {
-    ElMessage.warning(`存在 ${summary.conflict} 项冲突、${summary.error} 项错误，请先调整冲突策略或移除问题文件`);
+    ElMessage.warning(t("flatten.msg.summaryConflict", { conflict: summary.conflict, error: summary.error }));
     return;
   }
   if (summary.ready === 0) {
-    ElMessage.info("当前没有可展平的文件（可能已在目标目录或被跳过）");
+    ElMessage.info(t("flatten.msg.nothingReady"));
     return;
   }
-  const modeLabel = actionLabel.value;
+  const modeLower = actionLabel.value;
   const dir = outputDir.value.trim();
-  const message =
-    `将把 ${summary.ready} 个文件${modeLabel}并展平到：${dir}。` +
-    `${saveMode.value === "move" ? "原位置的文件将不再保留；" : "原文件保持不变；"}` +
-    "执行后可撤销，是否继续？";
+  const message = t("flatten.confirm.message", {
+    ready: summary.ready,
+    mode: modeLower,
+    dir,
+    keep: saveMode.value === "move" ? t("flatten.confirm.keepMove") : t("flatten.confirm.keepCopy"),
+  });
   try {
-    await ElMessageBox.confirm(message, "确认展平整理", {
-      confirmButtonText: `确认${modeLabel}`,
-      cancelButtonText: "再检查一下",
+    await ElMessageBox.confirm(message, t("flatten.confirm.title"), {
+      confirmButtonText: t("flatten.confirm.ok", { mode: modeLower }),
+      cancelButtonText: t("tool.confirm.cancel"),
       type: "warning",
       distinguishCancelAndClose: true,
     });
@@ -553,7 +564,10 @@ async function executeFlatten() {
     );
     lastJob.value = job;
     if (job.state === "succeeded") {
-      resultText.value = `已展平 ${job.summary.done ?? 0} 个文件${job.summary.unchanged ? `，${job.summary.unchanged} 项无需处理` : ""}`;
+      const unchanged = job.summary.unchanged
+        ? t("tool.result.unchanged", { n: job.summary.unchanged })
+        : "";
+      resultText.value = t("flatten.result.success", { done: job.summary.done ?? 0, unchanged });
       ElMessage.success(resultText.value);
       items.value = [];
       pathInput.value = "";
@@ -564,11 +578,15 @@ async function executeFlatten() {
       preview.result = null;
       preview.error = "";
     } else if (job.state === "partial") {
-      resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("tool.result.partial", { done: job.summary.done ?? 0, failed: job.summary.failed ?? 0 });
       ElMessage.warning(resultText.value);
       schedulePreview(0);
     } else {
-      resultText.value = `任务${stateLabel(job.state)}：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("tool.result.state", {
+        state: stateLabel(job.state),
+        done: job.summary.done ?? 0,
+        failed: job.summary.failed ?? 0,
+      });
       ElMessage.error(resultText.value);
       schedulePreview(0);
     }
@@ -579,7 +597,7 @@ async function executeFlatten() {
         preview.result = data;
         preview.error = "";
       }
-      ElMessage.warning("预览结果已变化（出现冲突或错误），已阻止执行；请检查列表后重试");
+      ElMessage.warning(t("tool.msg.previewChanged"));
       schedulePreview(0);
     } else {
       ElMessage.error(previewError(error));
@@ -592,14 +610,11 @@ async function executeFlatten() {
 async function undoLast() {
   if (!lastJob.value || undoing.value) return;
   const undoMode = lastJob.value.output_mode || "copy";
-  const undoMessage =
-    undoMode === "copy"
-      ? "撤销会删除本次复制到目标目录的文件，原文件保持不变。是否继续？"
-      : "撤销会把本次移动的文件移回原位置并恢复原目录结构；若原位置已被占用则无法恢复。是否继续？";
+  const undoMessage = undoMode === "copy" ? t("flatten.undo.confirmCopy") : t("flatten.undo.confirmMove");
   try {
-    await ElMessageBox.confirm(undoMessage, "确认撤销", {
-      confirmButtonText: "撤销本次",
-      cancelButtonText: "取消",
+    await ElMessageBox.confirm(undoMessage, t("tool.undo.title"), {
+      confirmButtonText: t("wb.action.undo"),
+      cancelButtonText: t("tool.undo.cancel"),
       type: "warning",
     });
   } catch {
@@ -610,11 +625,10 @@ async function undoLast() {
     const job = await undoJob(lastJob.value.id);
     lastJob.value = job;
     if (job.state === "undo_partial") {
-      resultText.value = "部分项目未能撤销，请到任务记录查看详情";
+      resultText.value = t("tool.undo.partial");
       ElMessage.warning(resultText.value);
     } else {
-      resultText.value =
-        undoMode === "copy" ? "已删除本次展平到目标目录的文件" : "已撤销本次展平，文件已回到原位置";
+      resultText.value = undoMode === "copy" ? t("flatten.undo.copyDone") : t("flatten.undo.moveDone");
       ElMessage.success(resultText.value);
     }
   } catch (error) {
@@ -633,7 +647,7 @@ function resetSettings() {
   saveMode.value = "copy";
   outputDir.value = "";
   conflictPolicy.value = "fail";
-  ElMessage.success("已重置展平设置");
+  ElMessage.success(t("flatten.msg.reset"));
 }
 
 /* ------------------------------- watchers ----------------------------- */
@@ -652,26 +666,26 @@ onBeforeUnmount(() => {
       <section class="tool-center">
         <div class="center-head">
           <div class="center-title">
-            <h1>展平整理 <span class="count">{{ items.length }}</span></h1>
-            <span class="center-sub">递归扫描文件夹，把文件展平到同一输出目录</span>
+            <h1>{{ t("flatten.title") }} <span class="count">{{ items.length }}</span></h1>
+            <span class="center-sub">{{ t("flatten.subtitle") }}</span>
           </div>
           <div class="center-actions">
-            <el-tooltip content="清空列表" placement="bottom">
+            <el-tooltip :content="t('wb.action.clear')" placement="bottom">
               <el-button
                 :icon="Delete"
                 :disabled="items.length === 0 || applying"
-                aria-label="清空列表"
+                :aria-label="t('wb.action.clear')"
                 @click="clearItems"
               />
             </el-tooltip>
-            <el-tooltip content="选择文件" placement="bottom">
+            <el-tooltip :content="t('flatten.tip.pickFile')" placement="bottom">
               <el-button :icon="Plus" :loading="adding" :disabled="applying" @click="pickPaths('file')">
-                添加文件
+                {{ t("wb.action.addFile") }}
               </el-button>
             </el-tooltip>
-            <el-tooltip content="递归扫描文件夹并展开其中全部文件（上限 5000 项）" placement="bottom">
+            <el-tooltip :content="t('flatten.tip.addFolder')" placement="bottom">
               <el-button :icon="FolderAdd" :loading="adding" :disabled="applying" @click="pickPaths('folder')">
-                添加文件夹
+                {{ t("wb.action.addFolder") }}
               </el-button>
             </el-tooltip>
             <el-button
@@ -693,7 +707,7 @@ onBeforeUnmount(() => {
               type="textarea"
               :autosize="{ minRows: 1, maxRows: 3 }"
               resize="none"
-              placeholder="输入完整路径，按 Enter 添加；每行一个"
+              :placeholder="t('tool.placeholder.path')"
               :disabled="adding || applying"
             />
           </div>
@@ -703,7 +717,7 @@ onBeforeUnmount(() => {
             :disabled="applying || !pathInput.trim()"
             @click="addPathInput"
           >
-            添加路径
+            {{ t("tool.action.addPath") }}
           </el-button>
         </div>
 
@@ -717,57 +731,48 @@ onBeforeUnmount(() => {
             :loading="undoing"
             @click="undoLast"
           >
-            撤销本次
+            {{ t("wb.action.undo") }}
           </el-button>
-          <el-button v-if="lastJob" size="small" text @click="goJob">任务详情</el-button>
-          <button type="button" class="banner-close" aria-label="关闭提示" @click="resultText = ''">×</button>
+          <el-button v-if="lastJob" size="small" text @click="goJob">{{ t("wb.action.jobDetail") }}</el-button>
+          <button type="button" class="banner-close" :aria-label="t('wb.action.closeBanner')" @click="resultText = ''">×</button>
         </div>
 
         <div v-if="scanTruncated > 0" class="warn-banner">
           <el-icon><Warning /></el-icon>
-          <span>
-            有 {{ scanTruncated }} 个文件夹超过 5000 项扫描上限，仅添加了前 5000 项，展平结果可能不完整；请分批处理后重试。
-          </span>
+          <span>{{ t("flatten.warn.truncated", { n: scanTruncated }) }}</span>
         </div>
 
         <div v-if="items.length > 0" class="live-bar" :class="{ 'is-loading': preview.loading }">
           <div class="preview-summary">
-            <span class="summary-pill is-info">共 {{ items.length }} 个文件</span>
+            <span class="summary-pill is-info">{{ t("tool.summary.totalFiles", { n: items.length }) }}</span>
             <template v-if="preview.result">
-              <span class="summary-pill is-ready">{{ preview.result.summary.ready }} 可展平</span>
-              <span class="summary-pill is-muted">{{ preview.result.summary.unchanged }} 未变化</span>
-              <span class="summary-pill is-muted">{{ preview.result.summary.skipped }} 跳过</span>
+              <span class="summary-pill is-ready">{{ t("flatten.summary.ready", { n: preview.result.summary.ready }) }}</span>
+              <span class="summary-pill is-muted">{{ t("tool.summary.unchanged", { n: preview.result.summary.unchanged }) }}</span>
+              <span class="summary-pill is-muted">{{ t("tool.summary.skipped", { n: preview.result.summary.skipped }) }}</span>
               <span
                 class="summary-pill"
                 :class="preview.result.summary.conflict > 0 ? 'is-conflict' : 'is-muted'"
               >
-                {{ preview.result.summary.conflict }} 冲突
+                {{ t("tool.summary.conflict", { n: preview.result.summary.conflict }) }}
               </span>
               <span
                 class="summary-pill"
                 :class="preview.result.summary.error > 0 ? 'is-error' : 'is-muted'"
               >
-                {{ preview.result.summary.error }} 错误
+                {{ t("tool.summary.error", { n: preview.result.summary.error }) }}
               </span>
             </template>
             <span v-if="preview.loading" class="live-loading">
-              <el-icon class="is-loading"><Loading /></el-icon>正在计算预览…
+              <el-icon class="is-loading"><Loading /></el-icon>{{ t("tool.live.calculating") }}
             </span>
             <button type="button" class="link-btn" :disabled="preview.loading" @click="refreshPreview">
-              刷新预览
+              {{ t("tool.action.refreshPreview") }}
             </button>
           </div>
           <div v-if="preview.result" class="live-hint">
-            空规则：保持原文件名，仅改变所在目录 · 方式：{{ saveMode === "copy" ? "复制" : "移动" }}到
-            {{ outputDir.trim() || "—" }} · 冲突策略：{{
-              conflictPolicy === "fail"
-                ? "默认失败（不覆盖）"
-                : conflictPolicy === "skip"
-                  ? "跳过已存在"
-                  : conflictPolicy === "suffix"
-                    ? "自动加序号"
-                    : "备份后替换"
-            }}
+            {{ t("flatten.hint.emptyRules") }} ·
+            {{ t("tool.hint.mode", { mode: saveMode === "copy" ? t("tool.mode.copyLower") : t("tool.mode.moveLower"), dir: outputDir.trim() || "—" }) }} ·
+            {{ t("tool.hint.conflict", { policy: conflictPolicyLabel() }) }}
           </div>
           <div v-if="preview.error" class="live-error">
             <el-icon><Warning /></el-icon>
@@ -784,16 +789,14 @@ onBeforeUnmount(() => {
             @drop="onDrop"
           >
             <span class="empty-art"><el-icon><Filter /></el-icon></span>
-            <strong>点击添加文件夹或文件</strong>
-            <p>
-              递归扫描文件夹中的全部文件（子文件夹上限 5000 项），把它们展平到同一个输出目录；支持移动或复制，执行前会实时预览新名称、目标路径与冲突。
-            </p>
+            <strong>{{ t("flatten.empty.title") }}</strong>
+            <p>{{ t("flatten.empty.body") }}</p>
             <div class="empty-actions">
               <el-button type="primary" plain :icon="FolderAdd" :loading="adding" @click="pickPaths('folder')">
-                添加文件夹
+                {{ t("wb.action.addFolder") }}
               </el-button>
               <el-button type="primary" plain :icon="Plus" :loading="adding" @click="pickPaths('file')">
-                添加文件
+                {{ t("wb.action.addFile") }}
               </el-button>
             </div>
           </div>
@@ -809,21 +812,21 @@ onBeforeUnmount(() => {
           >
             <div class="batch-row is-head flatten-row">
               <span class="col-index">#</span>
-              <span class="col-old">原名称 / 原路径</span>
-              <span class="col-new">新名称 / 目标路径</span>
-              <span class="col-status">状态 / 原因</span>
-              <span class="col-action">操作</span>
+              <span class="col-old">{{ t("tool.col.oldNamePath") }}</span>
+              <span class="col-new">{{ t("tool.col.newNamePath") }}</span>
+              <span class="col-status">{{ t("tool.col.statusReason") }}</span>
+              <span class="col-action">{{ t("tool.col.action") }}</span>
             </div>
             <div v-for="row in rows" :key="row.path" class="batch-row flatten-row" :class="rowClass(row)">
               <span class="col-index">{{ row.index + 1 }}</span>
-              <span class="col-old" data-label="原名称 / 原路径" :title="row.path">
+              <span class="col-old" :data-label="t('tool.col.oldNamePath')" :title="row.path">
                 <el-icon class="row-icon"><Document /></el-icon>
                 <span class="old-copy">
                   <span class="name-text" :title="row.name">{{ row.plan?.old_name || row.name }}</span>
                   <span class="name-sub" :title="row.path">{{ row.path }}</span>
                 </span>
               </span>
-              <span class="col-new" data-label="新名称 / 目标路径">
+              <span class="col-new" :data-label="t('tool.col.newNamePath')">
                 <template v-if="row.plan">
                   <span
                     class="new-text"
@@ -845,7 +848,7 @@ onBeforeUnmount(() => {
                   <span class="name-sub target-sub">{{ pendingStatusReason() }}</span>
                 </template>
               </span>
-              <span class="col-status" data-label="状态">
+              <span class="col-status" :data-label="t('tool.col.status')">
                 <template v-if="row.plan">
                   <span class="status-tag" :class="planStatusClass(row.plan)">{{ planStatusLabel(row.plan) }}</span>
                   <span class="status-reason" :title="planReason(row.plan)">{{ planReason(row.plan) }}</span>
@@ -858,11 +861,11 @@ onBeforeUnmount(() => {
                 </template>
               </span>
               <span class="col-action">
-                <el-tooltip content="从列表移除" placement="top">
+                <el-tooltip :content="t('tool.action.remove')" placement="top">
                   <button
                     type="button"
                     class="row-remove"
-                    aria-label="从列表移除"
+                    :aria-label="t('tool.action.remove')"
                     @click="removeItem(row.path)"
                   >
                     <el-icon><Delete /></el-icon>
@@ -878,10 +881,10 @@ onBeforeUnmount(() => {
         <div class="panel-head">
           <div class="panel-title">
             <el-icon><Filter /></el-icon>
-            <span>展平设置</span>
+            <span>{{ t("flatten.settings") }}</span>
           </div>
-          <el-tooltip content="重置展平设置" placement="bottom">
-            <button type="button" class="panel-reset" aria-label="重置展平设置" @click="resetSettings">
+          <el-tooltip :content="t('flatten.reset')" placement="bottom">
+            <button type="button" class="panel-reset" :aria-label="t('flatten.reset')" @click="resetSettings">
               <el-icon><Refresh /></el-icon>
             </button>
           </el-tooltip>
@@ -889,55 +892,49 @@ onBeforeUnmount(() => {
 
         <div class="panel-scroll">
           <div class="panel-section">
-            <p class="p-hint">
-              展平会递归展开所选文件夹中的全部文件（仅为文件，不含空文件夹本身），并保持原文件名直接放入输出目录；同一子文件夹内外的同名文件会落到同一目标名，由冲突策略处理。
-            </p>
+            <p class="p-hint">{{ t("flatten.hint.intro") }}</p>
             <div class="p-field">
-              <label class="p-label" for="flattenOutputDir">输出目录</label>
+              <label class="p-label" for="flattenOutputDir">{{ t("tool.field.outputDir") }}</label>
               <div class="save-dir-row">
                 <el-input
                   id="flattenOutputDir"
                   v-model="outputDir"
-                  placeholder="选择或填写已存在的目标目录"
+                  :placeholder="t('tool.placeholder.outputDir')"
                   clearable
                 />
                 <el-button :icon="FolderOpened" :loading="pickingDir" :disabled="applying" @click="pickOutputDir">
-                  选择
+                  {{ t("wb.save.select") }}
                 </el-button>
               </div>
-              <p class="p-hint">需填写已存在的绝对路径；所有文件都会直接放到这一层目录下。</p>
+              <p class="p-hint">{{ t("flatten.hint.outputDir") }}</p>
             </div>
             <div class="p-field">
-              <label class="p-label" for="flattenSaveMode">保存方式</label>
+              <label class="p-label" for="flattenSaveMode">{{ t("wb.save.mode") }}</label>
               <el-select id="flattenSaveMode" v-model="saveMode" class="full-select">
-                <el-option label="复制到输出目录（原文件保留）" value="copy" />
-                <el-option label="移动到输出目录（原位置移除）" value="move" />
+                <el-option :label="t('tool.opt.saveCopy')" value="copy" />
+                <el-option :label="t('tool.opt.saveMove')" value="move" />
               </el-select>
             </div>
             <div class="p-field">
-              <label class="p-label" for="flattenConflict">冲突策略</label>
+              <label class="p-label" for="flattenConflict">{{ t("tool.field.conflict") }}</label>
               <el-select id="flattenConflict" v-model="conflictPolicy" class="full-select">
-                <el-option label="默认失败（不覆盖）" value="fail" />
-                <el-option label="跳过已存在" value="skip" />
-                <el-option label="自动加序号" value="suffix" />
-                <el-option label="备份后替换" value="replace" />
+                <el-option :label="t('wb.save.conflictFail')" value="fail" />
+                <el-option :label="t('wb.save.conflictSkip')" value="skip" />
+                <el-option :label="t('wb.save.conflictSuffix')" value="suffix" />
+                <el-option :label="t('wb.save.conflictReplace')" value="replace" />
               </el-select>
               <p v-if="conflictPolicy === 'replace'" class="p-hint is-warning">
                 <el-icon><Warning /></el-icon>
-                目标已存在时会先把目标备份到数据目录 backups/&lt;任务号&gt;，撤销时可恢复。
+                {{ t("tool.warn.backup") }}
               </p>
-              <p v-else class="p-hint">
-                不同子文件夹中存在同名文件时会落到同一目标；默认“失败”不会覆盖任何文件，并会在预览中标注冲突。
-              </p>
+              <p v-else class="p-hint">{{ t("flatten.hint.conflict") }}</p>
             </div>
           </div>
         </div>
 
         <div class="panel-footer">
           <p class="p-hint">{{ footerHint }}</p>
-          <p class="p-hint">
-            提示：扫描上限为每个文件夹 5000 项；超出时列表上方会出现截断提示，请分批添加文件夹。
-          </p>
+          <p class="p-hint">{{ t("flatten.hint.scanLimit") }}</p>
         </div>
       </aside>
     </div>

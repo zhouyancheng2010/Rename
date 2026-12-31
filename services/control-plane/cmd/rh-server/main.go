@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -59,6 +61,24 @@ func openStoreWithRetry(ctx context.Context, logger *slog.Logger, databaseURL st
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// loadClientCAPool reads a PEM CA bundle used to verify agent client
+// certificates. An empty path returns (nil, nil).
+func loadClientCAPool(path string) (*x509.CertPool, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, nil
+	}
+	pemBytes, err := os.ReadFile(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("read client CA file %q: %w", trimmed, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("client CA file %q does not contain a valid PEM certificate", trimmed)
+	}
+	return pool, nil
 }
 
 func runResetPassword(ctx context.Context, database *store.Store, name, password string) int {
@@ -207,6 +227,45 @@ func run() int {
 		backupDir = absoluteBackupDir
 	}
 
+	// --- agent mTLS: CA bundle + optional TLS listener ----------------------
+	// RH_AGENT_MTLS_CA_FILE verifies certificates forwarded by a reverse proxy;
+	// RH_TLS_CLIENT_CA verifies certificates on the Go TLS listener and is also
+	// used as a fallback for the proxy header.
+	agentCAFile := cfg.AgentMTLSClientCAFile
+	if agentCAFile == "" {
+		agentCAFile = cfg.TLSClientCAFile
+	}
+	agentClientCAs, caErr := loadClientCAPool(agentCAFile)
+	if caErr != nil {
+		logger.Error("could not load agent mTLS client CA", "error", caErr)
+		return 1
+	}
+	var tlsConfig *tls.Config
+	if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+		certificate, certErr := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if certErr != nil {
+			logger.Error("could not load TLS certificate/key", "error", certErr)
+			return 1
+		}
+		tlsConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{certificate},
+		}
+		if cfg.TLSClientCAFile != "" {
+			listenerCAs, listenerErr := loadClientCAPool(cfg.TLSClientCAFile)
+			if listenerErr != nil {
+				logger.Error("could not load TLS client CA", "error", listenerErr)
+				return 1
+			}
+			// Verify any client certificate that is presented; whether an agent
+			// request must present one is enforced per request (agent binding /
+			// RH_AGENT_MTLS_REQUIRED), so user sessions can still use HTTPS
+			// without a client certificate.
+			tlsConfig.ClientCAs = listenerCAs
+			tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+	}
+
 	api := httpapi.New(database, httpapi.Config{
 		WebRoot:               webRoot,
 		Version:               version,
@@ -224,10 +283,22 @@ func run() int {
 		MFAEncryptionKey:      cfg.MFAEncryptionKey,
 		MFARequiredRoles:      cfg.MFARequiredRoles,
 		SSOExchangeTTL:        cfg.SSOExchangeTTL,
+		WebAuthnEnabled:       cfg.WebAuthnEnabled,
+		WebAuthnRPID:          cfg.WebAuthnRPID,
+		WebAuthnRPName:        cfg.WebAuthnRPName,
+		WebAuthnOrigins:       cfg.WebAuthnOrigins,
+		WebAuthnChallengeTTL:  cfg.WebAuthnChallengeTTL,
+		AgentMTLSRequired:     cfg.AgentMTLSRequired,
+		AgentMTLSClientCAs:    agentClientCAs,
+		AgentMTLSProxyHeader:  cfg.AgentMTLSProxyHeader,
+		AgentMTLSTrustedProxies: cfg.AgentMTLSTrustedProxies,
+		AgentClockSkew:        cfg.AgentClockSkew,
+		AgentHeartbeatInterval: cfg.AgentHeartbeatInterval,
 	})
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           api,
+		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -245,7 +316,18 @@ func run() int {
 			"license_verification_configured", cfg.LicenseHMACSecret != "" || cfg.LicenseEd25519PublicKey != "",
 			"mfa_secret_encryption_configured", cfg.MFAEncryptionKey != "",
 			"mfa_required_roles", strings.Join(cfg.MFARequiredRoles, ","),
-			"sso_exchange_ttl_seconds", int(cfg.SSOExchangeTTL.Seconds()))
+			"sso_exchange_ttl_seconds", int(cfg.SSOExchangeTTL.Seconds()),
+			"webauthn_enabled", cfg.WebAuthnEnabled,
+			"webauthn_rp_id", cfg.WebAuthnRPID,
+			"webauthn_rp_name", cfg.WebAuthnRPName,
+			"tls_enabled", tlsConfig != nil,
+			"agent_mtls_required", cfg.AgentMTLSRequired,
+			"agent_mtls_proxy_header", cfg.AgentMTLSProxyHeader,
+			"agent_clock_skew_seconds", int(cfg.AgentClockSkew.Seconds()))
+		if tlsConfig != nil {
+			errorChannel <- server.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+			return
+		}
 		errorChannel <- server.ListenAndServe()
 	}()
 

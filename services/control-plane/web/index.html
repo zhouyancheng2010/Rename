@@ -954,7 +954,7 @@
                     <li>WebAuthn / Passkey 在本版本仅提供数据模型与只读接口，尚未启用登录验证；请使用 TOTP 或恢复码。</li>
                     <li>文件重命名由 Windows 电脑上的 RenameHub 本机工作台执行，文件内容不出本机。</li>
                     <li>管理员的关键操作会追加写入带哈希链的审计日志，可在审计页校验完整性。</li>
-                    <li>Agent 使用一次性注册码换取令牌，管理员可随时吊销；当前版本未实现 mTLS。</li>
+                    <li>Agent 使用一次性注册码换取令牌，管理员可随时吊销；可选启用 mTLS 客户端证书校验（需在控制面配置 CA 与强制开关）。</li>
                   </ul>
                 </section>
                 <section class="card">
@@ -998,6 +998,7 @@
         </div>
       </div>
     </div>
+    <script src="/assets/i18n.js"></script>
     <script src="/assets/app.js"></script>
     <script src="/assets/enterprise.js"></script>
   </body>

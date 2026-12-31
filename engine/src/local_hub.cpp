@@ -125,6 +125,60 @@ bool SameCopyIdentity(const FileIdentity& original,
          original.last_write_filetime == current.last_write_filetime;
 }
 
+// Execution-time source identity check. Renaming entries inside a folder
+// updates the folder's last-write time, so nested folder + child batches
+// (OPS-002) would otherwise reject a folder whose children were just renamed.
+// For directories the volume serial + file index still prove it is the same
+// directory entry; files keep the strict size + timestamp check.
+bool SameExecutionIdentity(const FileIdentity& expected,
+                           const FileIdentity& current) {
+  if (!expected.valid || !current.valid) {
+    return false;
+  }
+  if (expected.volume_serial != current.volume_serial ||
+      expected.file_index != current.file_index) {
+    return false;
+  }
+  if ((current.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return true;
+  }
+  return expected.size == current.size &&
+         expected.last_write_filetime == current.last_write_filetime;
+}
+
+// Undo-time target identity check. A cross-volume move is a copy followed by
+// removing the source, so the moved entry has a new file index and volume;
+// those items are verified by the preserved size + last-write metadata (and
+// for folders by size only, because renaming children changes the folder
+// timestamp). Same-volume moves keep the strict entry identity check.
+bool SameUndoIdentity(const JobItemRecord& item, const FileIdentity& current,
+                      const std::string& undo_mode, bool cross_volume_move) {
+  const FileIdentity expected = IdentityFrom(item);
+  if (!expected.valid || !current.valid) {
+    return false;
+  }
+  const bool is_directory =
+      (current.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (undo_mode == "copy") {
+    return SameCopyIdentity(expected, current);
+  }
+  if (cross_volume_move) {
+    if (is_directory) {
+      return expected.size == current.size;
+    }
+    return SameCopyIdentity(expected, current);
+  }
+  if (expected.volume_serial != current.volume_serial ||
+      expected.file_index != current.file_index) {
+    return false;
+  }
+  if (is_directory) {
+    return true;
+  }
+  return expected.size == current.size &&
+         expected.last_write_filetime == current.last_write_filetime;
+}
+
 std::string TrimWhitespace(const std::string& value) {
   std::size_t begin = 0;
   std::size_t end = value.size();
@@ -801,7 +855,213 @@ std::int64_t NowEpochMs() {
       .count();
 }
 
+// Compact job view switch. The HTTP layer (main.cpp) sets this per request
+// before calling a job-returning LocalHub method: control endpoints
+// (pause/resume/cancel/retry/priority) and summary polling return the job
+// metadata + counts without the per-item array. The full job stays available
+// through GET /api/v1/jobs/{id} (and ?summary=0 for control endpoints).
+thread_local bool g_job_response_summary = false;
+
+// SEL-003: filtered directory walk used when /fs/scan receives exclude_dirs
+// or max_depth. It reuses ScanDirectoryTree(recursive=false) per directory so
+// hidden/system/reparse handling and entry ordering stay identical to the
+// unfiltered walk, while excluded directories are never returned or descended
+// into and depth is capped relative to the scan root (direct children = 0).
+bool ScanFilteredTree(const FsPath& root, bool recursive, bool include_files,
+                      bool include_directories, int max_entries,
+                      const std::vector<std::string>& exclude_dirs,
+                      int max_depth, std::vector<DirectoryEntry>& entries,
+                      bool& has_more, std::string& code,
+                      std::string& message) {
+  code.clear();
+  message.clear();
+  has_more = false;
+  if (max_entries <= 0) {
+    max_entries = 5000;
+  }
+  if (max_entries > 50000) {
+    max_entries = 50000;
+  }
+  if (!PathExists(root) || !IsDirectory(root)) {
+    code = "not_a_directory";
+    message = "path is not a directory";
+    return false;
+  }
+  const std::string root_text = PathToUtf8(root);
+  bool stopped = false;
+  bool root_failed = false;
+  const auto walk = [&](auto&& self, const FsPath& directory,
+                        int depth) -> void {
+    if (stopped) {
+      return;
+    }
+    bool child_more = false;
+    std::string child_code;
+    std::string child_message;
+    // Always ask for directories so the walk can descend into them; whether a
+    // directory is returned to the caller is decided below. Passing the full
+    // budget keeps directory entries from eating into the file limit.
+    const auto children = ScanDirectoryTree(
+        directory, false, include_files, true, max_entries, child_more,
+        child_code, child_message);
+    if (!children.has_value()) {
+      if (directory == root) {
+        root_failed = true;
+        code = child_code;
+        message = child_message;
+      }
+      return;
+    }
+    for (const DirectoryEntry& entry : *children) {
+      if (stopped) {
+        return;
+      }
+      const bool is_directory = entry.is_directory;
+      const std::string relative =
+          RelativeDirectoryPath(entry.path, root_text, is_directory);
+      if (ExcludedByDirPatterns(relative, exclude_dirs)) {
+        continue;
+      }
+      if (max_depth >= 0 && depth > max_depth) {
+        continue;
+      }
+      if (is_directory) {
+        if (include_directories) {
+          if (static_cast<int>(entries.size()) >= max_entries) {
+            has_more = true;
+            stopped = true;
+            return;
+          }
+          entries.push_back(entry);
+        }
+        if (recursive && (max_depth < 0 || depth < max_depth)) {
+          self(self, Utf8ToPath(entry.path), depth + 1);
+        }
+      } else {
+        if (static_cast<int>(entries.size()) >= max_entries) {
+          has_more = true;
+          stopped = true;
+          return;
+        }
+        entries.push_back(entry);
+      }
+    }
+    if (child_more && !stopped) {
+      has_more = true;
+      stopped = true;
+    }
+  };
+  walk(walk, root, 0);
+  if (root_failed) {
+    return false;
+  }
+  // Match the unfiltered recursive scan, which returns entries sorted by path.
+  std::sort(entries.begin(), entries.end(),
+            [](const DirectoryEntry& left, const DirectoryEntry& right) {
+              return LowerAscii(left.path) < LowerAscii(right.path);
+            });
+  return true;
+}
+
+// Test-only corruption hook for OPS-004: when RH_TEST_COPY_CORRUPT is set to a
+// non-empty value, a freshly copied file is corrupted before verify_hash reads
+// it so the mismatch path can be exercised deterministically. Default off.
+bool TestCopyCorruptEnabled() {
+  char* value = nullptr;
+  std::size_t length = 0;
+  const bool present =
+      _dupenv_s(&value, &length, "RH_TEST_COPY_CORRUPT") == 0 &&
+      value != nullptr;
+  const bool on = present && *value != '\0' && std::string(value) != "0";
+  std::free(value);
+  return on;
+}
+
+void CorruptFileForTest(const FsPath& path) {
+  const std::wstring extended = ToExtendedPath(path).native();
+  HANDLE handle =
+      CreateFileW(extended.c_str(), FILE_APPEND_DATA,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  const char marker[] = "RH_TEST_COPY_CORRUPT";
+  DWORD written = 0;
+  WriteFile(handle, marker, static_cast<DWORD>(sizeof(marker) - 1), &written,
+            nullptr);
+  CloseHandle(handle);
+}
+
+// Test-only hook for SAFE-003: occupy the target path right before a replace
+// backup is restored during undo so undo_backup_target_exists can be tested
+// without a concurrent race. Default off.
+bool TestUndoOccupyTargetEnabled() {
+  char* value = nullptr;
+  std::size_t length = 0;
+  const bool present =
+      _dupenv_s(&value, &length, "RH_TEST_UNDO_OCCUPY_TARGET") == 0 &&
+      value != nullptr;
+  const bool on = present && *value != '\0' && std::string(value) != "0";
+  std::free(value);
+  return on;
+}
+
+bool WriteTestPlaceholder(const FsPath& path) {
+  const std::wstring extended = ToExtendedPath(path).native();
+  HANDLE handle = CreateFileW(extended.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const char content[] = "OCCUPIER";
+  DWORD written = 0;
+  const bool ok =
+      WriteFile(handle, content, static_cast<DWORD>(sizeof(content) - 1),
+                &written, nullptr) != FALSE;
+  CloseHandle(handle);
+  return ok;
+}
+
+// Case-insensitive, separator-normalized path key used for nested item
+// ordering (OPS-002).
+std::string ComparablePathKey(const std::string& path) {
+  std::string key = PathToUtf8(Utf8ToPath(path).lexically_normal());
+  if (key.rfind("\\\\?\\UNC\\", 0) == 0) {
+    key = "\\\\" + key.substr(8);
+  } else if (key.rfind("\\\\?\\", 0) == 0) {
+    key = key.substr(4);
+  }
+  for (char& ch : key) {
+    if (ch == '/') {
+      ch = '\\';
+    }
+  }
+  key = FoldCaseKey(key);
+  while (key.size() > 3 && key.back() == '\\') {
+    key.pop_back();
+  }
+  return key;
+}
+
+bool IsDescendantPath(const std::string& candidate,
+                      const std::string& ancestor) {
+  const std::string child = ComparablePathKey(candidate);
+  const std::string parent = ComparablePathKey(ancestor);
+  if (parent.empty() || child.size() <= parent.size()) {
+    return false;
+  }
+  if (child.compare(0, parent.size(), parent) != 0) {
+    return false;
+  }
+  return child[parent.size()] == '\\';
+}
+
 }  // namespace
+
+void SetJobResponseSummary(bool summary) {
+  g_job_response_summary = summary;
+}
 
 LocalHub::LocalHub(std::string data_dir)
     : data_dir_(std::move(data_dir)),
@@ -1029,7 +1289,8 @@ nlohmann::json LocalHub::Stat(const std::string& path, int& http_status,
 nlohmann::json LocalHub::Scan(const std::string& path, bool recursive,
                               bool include_files, bool include_directories,
                               int limit, int& http_status, std::string& code,
-                              std::string& message) {
+                              std::string& message,
+                              const std::string& exclude_dirs, int max_depth) {
   if (path.empty()) {
     return MakeError(http_status, 422, "path_empty", "path is required");
   }
@@ -1037,10 +1298,37 @@ nlohmann::json LocalHub::Scan(const std::string& path, bool recursive,
     return MakeError(http_status, 422, "path_not_absolute",
                      "path must be absolute");
   }
+  if (max_depth < -1 || max_depth > 512) {
+    return MakeError(http_status, 422, "invalid_query",
+                     "max_depth must be between -1 and 512");
+  }
+  std::vector<std::string> excluded_patterns;
+  AppendPatterns(exclude_dirs, excluded_patterns);
+  if (excluded_patterns.size() > 64) {
+    return MakeError(http_status, 422, "invalid_query",
+                     "exclude_dirs has too many patterns");
+  }
+  for (const std::string& pattern : excluded_patterns) {
+    if (pattern.size() > 256) {
+      return MakeError(http_status, 422, "invalid_query",
+                       "exclude_dirs pattern is too long");
+    }
+  }
   bool hasMore = false;
-  const auto entries = ScanDirectoryTree(
-      Utf8ToPath(path), recursive, include_files, include_directories, limit,
-      hasMore, code, message);
+  std::optional<std::vector<DirectoryEntry>> entries;
+  if (excluded_patterns.empty() && max_depth < 0) {
+    entries = ScanDirectoryTree(Utf8ToPath(path), recursive, include_files,
+                                include_directories, limit, hasMore, code,
+                                message);
+  } else {
+    std::vector<DirectoryEntry> filtered;
+    const bool ok = ScanFilteredTree(
+        Utf8ToPath(path), recursive, include_files, include_directories, limit,
+        excluded_patterns, max_depth, filtered, hasMore, code, message);
+    if (ok) {
+      entries = std::move(filtered);
+    }
+  }
   if (!entries.has_value()) {
     const int status = code == "not_a_directory" ? 422 : 500;
     return MakeError(http_status, status, code, message);
@@ -1285,7 +1573,8 @@ bool LocalHub::ParseRequest(const nlohmann::json& request,
         !ReadPatternList(filtersJson, "extensions", filters.extensions,
                          filtersMessage) ||
         !ParseRegexFilters(filtersJson, filters.include_regex,
-                           filters.exclude_regex, filtersMessage)) {
+                           filters.exclude_regex, filtersMessage) ||
+        !ParseAdvancedFilters(filtersJson, filters, filtersMessage)) {
       code = "invalid_filters";
       message = filtersMessage;
       return false;
@@ -1500,10 +1789,28 @@ nlohmann::json LocalHub::PlanToJson(const Plan& plan) const {
           {"skipped", plan.summary.skipped},
       }},
   };
+  // SEL-007: non-blocking warnings (for example protected_path_warning) are
+  // only present when there is something to warn about, so the existing
+  // response shape for ordinary paths is unchanged.
+  if (!plan.warnings.empty()) {
+    nlohmann::json warnings = nlohmann::json::array();
+    for (const PlanWarning& warning : plan.warnings) {
+      warnings.push_back({
+          {"code", warning.code},
+          {"message", warning.message},
+          {"paths", warning.paths},
+      });
+    }
+    data["warnings"] = std::move(warnings);
+  }
   return data;
 }
 
 nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
+  // Control endpoints and summary polling set the thread-local switch in the
+  // HTTP layer; they receive the compact view below without the per-item
+  // array. Counts, progress and summary are still computed over every item.
+  const bool includeItems = !g_job_response_summary;
   nlohmann::json items = nlohmann::json::array();
   bool canUndo = false;
   int doneCount = 0;
@@ -1515,19 +1822,21 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   int skippedCount = 0;
   int cancelledCount = 0;
   for (const JobItemRecord& item : job.items) {
-    const FsPath sourcePath = Utf8ToPath(item.source);
-    const FsPath targetPath = Utf8ToPath(item.target);
-    items.push_back({
-        {"index", item.index},
-        {"source", item.source},
-        {"target", item.target},
-        {"old_name", PathToUtf8(sourcePath.filename())},
-        {"new_name", PathToUtf8(targetPath.filename())},
-        {"status", item.status},
-        {"code", item.code},
-        {"message", item.message},
-        {"backup", item.backup},
-    });
+    if (includeItems) {
+      const FsPath sourcePath = Utf8ToPath(item.source);
+      const FsPath targetPath = Utf8ToPath(item.target);
+      items.push_back({
+          {"index", item.index},
+          {"source", item.source},
+          {"target", item.target},
+          {"old_name", PathToUtf8(sourcePath.filename())},
+          {"new_name", PathToUtf8(targetPath.filename())},
+          {"status", item.status},
+          {"code", item.code},
+          {"message", item.message},
+          {"backup", item.backup},
+      });
+    }
     if (item.status == "done" || item.status == "undo_failed") {
       canUndo = true;
     }
@@ -1571,7 +1880,7 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
   if (processedCount > totalCount) {
     processedCount = totalCount;
   }
-  return nlohmann::json{
+  nlohmann::json data = nlohmann::json{
       {"id", job.id},
       {"created_at", job.created_at},
       {"state", job.state},
@@ -1612,6 +1921,12 @@ nlohmann::json LocalHub::JobToJson(const JobRecord& job) const {
           {"cancelled", cancelledCount},
       }},
   };
+  data["item_count"] = totalCount;
+  if (!includeItems) {
+    data["items"] = nlohmann::json::array();
+    data["items_omitted"] = true;
+  }
+  return data;
 }
 
 nlohmann::json LocalHub::Preview(const nlohmann::json& request,
@@ -1630,10 +1945,83 @@ nlohmann::json LocalHub::Preview(const nlohmann::json& request,
                     allowDirectories, allowFiles, output, conflict, overrides)) {
     return MakeError(http_status, 422, code, message);
   }
+  // Optional window over the request's path list for first-batch / paged
+  // previews. offset=0 and limit=0 (defaults) plan every path exactly like
+  // before; a window plans only paths[offset, offset+limit) and reports
+  // total/has_more/next_offset so a client can render the first page quickly
+  // and keep fetching. BuildPlan receives the window's global start index so
+  // numbering/random/UUID/name-list rules match a full-batch plan.
+  // Cross-window duplicate-target detection is NOT performed: callers that
+  // need exact duplicate_target conflicts must use the non-paged preview
+  // (offset=0, limit=0); execution always re-plans the full batch.
+  const int total = static_cast<int>(paths.size());
+  int offset = ReadIntField(request, "offset", 0, 0, 100000000);
+  int limit = ReadIntField(request, "limit", 0, 0, 100000000);
+  if (offset > total) {
+    offset = total;
+  }
+  const int remaining = total - offset;
+  const int planned = (limit > 0 && limit < remaining) ? limit : remaining;
+  std::vector<std::string> window;
+  window.reserve(static_cast<std::size_t>(planned));
+  for (int index = 0; index < planned; ++index) {
+    window.push_back(paths[static_cast<std::size_t>(offset + index)]);
+  }
   const Plan plan =
-      BuildPlan(paths, rules, filters, allowDirectories, output, allowFiles,
-                conflict, overrides);
-  return MakeOk(PlanToJson(plan));
+      BuildPlan(window, rules, filters, allowDirectories, output, allowFiles,
+                conflict, overrides, static_cast<std::size_t>(offset));
+  // summary=1 keeps the counts and drops the per-item rows (a large-batch
+  // summary probe; the CLI --summary flag and HTTP ?summary=1 use this). The
+  // item rows are not serialized at all in that mode, which keeps a
+  // million-path summary probe bounded in memory.
+  bool summaryOnly = false;
+  if (request.is_object() && request.contains("summary")) {
+    const auto& value = request["summary"];
+    if (value.is_boolean()) {
+      summaryOnly = value.get<bool>();
+    } else if (value.is_string()) {
+      const std::string text = value.get<std::string>();
+      summaryOnly = text == "1" || text == "true" || text == "yes";
+    } else if (value.is_number_integer()) {
+      summaryOnly = value.get<int>() != 0;
+    }
+  }
+  nlohmann::json data;
+  if (summaryOnly) {
+    data = nlohmann::json{
+        {"items", nlohmann::json::array()},
+        {"items_omitted", true},
+        {"summary", {
+            {"ready", plan.summary.ready},
+            {"conflict", plan.summary.conflict},
+            {"error", plan.summary.error},
+            {"unchanged", plan.summary.unchanged},
+            {"skipped", plan.summary.skipped},
+        }},
+    };
+    if (!plan.warnings.empty()) {
+      nlohmann::json warnings = nlohmann::json::array();
+      for (const PlanWarning& warning : plan.warnings) {
+        warnings.push_back({
+            {"code", warning.code},
+            {"message", warning.message},
+            {"paths", warning.paths},
+        });
+      }
+      data["warnings"] = std::move(warnings);
+    }
+  } else {
+    data = PlanToJson(plan);
+  }
+  const bool hasMore = (offset + planned) < total;
+  data["offset"] = offset;
+  data["limit"] = limit;
+  data["total"] = total;
+  data["planned"] = planned;
+  data["has_more"] = hasMore;
+  data["next_offset"] = offset + planned;
+  data["partial"] = (offset > 0) || hasMore;
+  return MakeOk(std::move(data));
 }
 
 bool LocalHub::PrepareJobRecord(const nlohmann::json& request, bool async,
@@ -1728,6 +2116,43 @@ bool LocalHub::PrepareJobRecord(const nlohmann::json& request, bool async,
       record.file_index = item.identity.file_index;
     }
     job.items.push_back(std::move(record));
+  }
+  // OPS-002: when a folder and entries inside it are both selected, the inner
+  // items must run before the folder itself. Renaming the folder first would
+  // make every child source path stale (source_not_found); executing children
+  // first keeps every source valid. Undo walks items in reverse order, so
+  // persisting children first also makes undo rename the ancestor folder back
+  // first, restoring the paths its children need.
+  //
+  // The reorder is stable: only an item that is a descendant of another
+  // selected item moves in front of that ancestor; all other items keep their
+  // relative order.
+  {
+    std::vector<JobItemRecord> ordered;
+    ordered.reserve(job.items.size());
+    bool reordered = false;
+    for (JobItemRecord& record : job.items) {
+      std::size_t insert_at = ordered.size();
+      for (std::size_t position = 0; position < ordered.size(); ++position) {
+        if (IsDescendantPath(record.source, ordered[position].source)) {
+          insert_at = position;
+          break;
+        }
+      }
+      if (insert_at != ordered.size()) {
+        reordered = true;
+      }
+      ordered.insert(ordered.begin() +
+                         static_cast<std::vector<JobItemRecord>::difference_type>(
+                             insert_at),
+                     std::move(record));
+    }
+    if (reordered) {
+      for (std::size_t position = 0; position < ordered.size(); ++position) {
+        ordered[position].index = static_cast<int>(position);
+      }
+    }
+    job.items = std::move(ordered);
   }
   return true;
 }
@@ -1947,7 +2372,7 @@ LocalHub::JobExecutionResult LocalHub::RunJobItems(
         failureCode = "source_not_found";
         failureMessage = "source no longer exists";
       } else if (!currentIdentity.has_value() ||
-                 !SameIdentity(expected, *currentIdentity)) {
+                 !SameExecutionIdentity(expected, *currentIdentity)) {
         failureCode = "source_changed";
         failureMessage = "source changed since preview";
       } else {
@@ -2014,6 +2439,11 @@ LocalHub::JobExecutionResult LocalHub::RunJobItems(
                                          operationCode, operationMessage);
             }
             if (operated && job.verify_hash && !IsDirectory(sourcePath)) {
+              // OPS-004 test-only injection: corrupt the copy before hashing.
+              // Default off; never affects normal runs.
+              if (mode == "copy" && TestCopyCorruptEnabled()) {
+                CorruptFileForTest(targetPath);
+              }
               const std::string sourceHash = FileSha256Hex(record.source);
               const std::string targetHash = FileSha256Hex(record.target);
               if (sourceHash.empty() || targetHash.empty() ||
@@ -2724,16 +3154,31 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
     std::string failureMessage;
     const FsPath sourcePath = Utf8ToPath(item.source);
     const FsPath targetPath = Utf8ToPath(item.target);
+    // SAFE-003: a replace item whose backup has disappeared must fail before
+    // the renamed file is moved back, so the item stays in its post-apply
+    // state (and can be retried once the backup is restored) instead of being
+    // left half-undone.
+    const bool backupMissing =
+        !item.backup.empty() && !PathExists(Utf8ToPath(item.backup));
     const auto currentIdentity = GetFileIdentity(targetPath);
-    if (!currentIdentity.has_value() && !PathExists(targetPath)) {
+    if (backupMissing) {
+      failureCode = "undo_backup_missing";
+      failureMessage = "backup file no longer exists";
+    } else if (!currentIdentity.has_value() && !PathExists(targetPath)) {
       failureCode = "undo_target_missing";
       failureMessage = "renamed file no longer exists";
     } else {
+      // A cross-volume move is a copy followed by removing the source, so the
+      // moved entry has a new file index (and volume). Verify such items with
+      // the preserved size + last-write metadata instead of the full identity;
+      // same-volume moves keep the strict identity check.
+      const bool crossVolumeMove =
+          undoMode == "move" && item.volume_serial != 0 &&
+          currentIdentity.has_value() &&
+          currentIdentity->volume_serial != item.volume_serial;
       const bool identityMatches =
           currentIdentity.has_value() &&
-          (undoMode == "copy"
-               ? SameCopyIdentity(IdentityFrom(item), *currentIdentity)
-               : SameIdentity(IdentityFrom(item), *currentIdentity));
+          SameUndoIdentity(item, *currentIdentity, undoMode, crossVolumeMove);
       if (!identityMatches) {
         failureCode = "undo_target_changed";
         failureMessage = "renamed file changed after execution";
@@ -2771,6 +3216,12 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
     }
     if (failureCode.empty() && !item.backup.empty()) {
       const FsPath backupPath = Utf8ToPath(item.backup);
+      // SAFE-003 test-only injection: occupy the target path right before the
+      // backup is restored (otherwise only reachable through a concurrent
+      // race). Default off.
+      if (TestUndoOccupyTargetEnabled() && !PathExists(targetPath)) {
+        WriteTestPlaceholder(targetPath);
+      }
       if (!PathExists(backupPath)) {
         failureCode = "undo_backup_missing";
         failureMessage = "backup file no longer exists";
@@ -2782,8 +3233,27 @@ nlohmann::json LocalHub::Undo(const std::string& job_id, int& http_status,
         std::string restoreMessage;
         if (!MovePathNoReplace(backupPath, targetPath, restoreCode,
                                restoreMessage)) {
-          failureCode = restoreCode;
-          failureMessage = restoreMessage;
+          failureCode =
+              restoreCode.empty() ? "undo_backup_restore_failed" : restoreCode;
+          failureMessage =
+              restoreMessage + "; backup kept at " + PathToUtf8(backupPath);
+          // Keep the item consistent: put the renamed entry back at the target
+          // path so the item is not left half-undone. The backup is kept.
+          if (undoMode != "copy") {
+            std::string rollbackCode;
+            std::string rollbackMessage;
+            const bool rolledBack =
+                undoMode == "move"
+                    ? MovePathNoReplace(sourcePath, targetPath, rollbackCode,
+                                        rollbackMessage)
+                    : RenameNoReplace(sourcePath, targetPath, rollbackCode,
+                                      rollbackMessage);
+            if (!rolledBack) {
+              failureMessage +=
+                  "; could not put the renamed file back at the target path: " +
+                  rollbackMessage;
+            }
+          }
         } else {
           item.backup.clear();
           store_.SetItemBackup(job.id, item.index, "", storeErrorCode,
@@ -3092,6 +3562,16 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
     return MakeError(http_status, 422, "invalid_request",
                      "format must be csv, txt or xlsx");
   }
+  // SEL-003: /extract accepts the same exclude_dirs/max_depth/base_dir filters
+  // as preview/execute, so the exported name list matches the previewed list.
+  Filters extractFilters;
+  if (request.contains("filters") && !request["filters"].is_null()) {
+    std::string filtersMessage;
+    if (!ParseAdvancedFilters(request["filters"], extractFilters,
+                              filtersMessage)) {
+      return MakeError(http_status, 422, "invalid_filters", filtersMessage);
+    }
+  }
   const bool includeExtension = request.value("include_extension", true);
   const bool includePath = request.value("include_path", false);
   const bool includeCreated = request.value("include_created", false);
@@ -3126,6 +3606,8 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
 
   std::vector<std::vector<std::string>> rows;
   rows.reserve(pathArray.size());
+  std::vector<std::string> candidatePaths;
+  candidatePaths.reserve(pathArray.size());
   for (const auto& entry : pathArray) {
     if (!entry.is_string()) {
       return MakeError(http_status, 422, "invalid_request",
@@ -3136,6 +3618,18 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
       return MakeError(http_status, 422, "path_not_absolute",
                        "paths must be absolute");
     }
+    candidatePaths.push_back(path);
+  }
+  const std::vector<bool> keepFlags =
+      ApplyAdvancedFilters(candidatePaths, extractFilters);
+  std::size_t filteredCount = 0;
+  for (std::size_t pathIndex = 0; pathIndex < candidatePaths.size();
+       ++pathIndex) {
+    if (!keepFlags[pathIndex]) {
+      ++filteredCount;
+      continue;
+    }
+    const std::string& path = candidatePaths[pathIndex];
     const FsPath fsPath = Utf8ToPath(path);
     const std::string fullName = PathToUtf8(fsPath.filename());
     if (fullName.empty()) {
@@ -3196,12 +3690,17 @@ nlohmann::json LocalHub::Extract(const nlohmann::json& request,
     return MakeError(http_status, 500, "write_failed",
                      "could not write the export file");
   }
-  return MakeOk(nlohmann::json{
+  nlohmann::json result = {
       {"file", PathToUtf8(outputFile)},
       {"count", rows.size()},
       {"columns", headers},
       {"format", format},
-  });
+  };
+  if (filteredCount > 0 || !extractFilters.exclude_dirs.empty() ||
+      extractFilters.max_depth >= 0) {
+    result["filtered"] = filteredCount;
+  }
+  return MakeOk(std::move(result));
 }
 
 nlohmann::json LocalHub::MakeFolders(const nlohmann::json& request,

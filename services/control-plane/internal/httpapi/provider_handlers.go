@@ -501,7 +501,7 @@ func (s *Server) handleSSOStatus(w http.ResponseWriter, r *http.Request) {
 		"login_enabled":        len(methods) > 0,
 		"methods":              methods,
 		"local_login_enabled":  true,
-		"webauthn_available":   false,
+		"webauthn_available":   s.webAuthnEnabled,
 		"mfa_policy":           s.mfaPolicyPayload(),
 		"note":                 "OIDC, SAML and LDAP login are enabled when a provider is configured and enabled; local administrator login always remains available.",
 	})

@@ -76,9 +76,23 @@ func (s *Server) mfaStatusPayload(ctx context.Context, user store.User, credenti
 		"secret_encrypted":        auth.IsEncryptedSecret(credential.Secret),
 		"encryption_configured":   s.mfaCipher.Configured(),
 		"policy":                  s.mfaPolicyPayload(),
-		"enrollment_required":     enrollmentRequired && !enabled,
-		"webauthn_available":      false,
+		// A registered passkey satisfies the enrollment policy just like TOTP,
+		// so the enrollment prompt is only shown when neither factor is set up.
+		"enrollment_required":     enrollmentRequired && !enabled && !s.hasWebAuthnCredential(ctx, user.ID),
+		"webauthn_available":      s.webAuthnEnabled,
+		"webauthn_credentials":    len(s.webAuthnCredentialsFor(ctx, user.ID)),
 	}
+}
+
+// webAuthnCredentialsFor returns the user's active WebAuthn credentials, or an
+// empty slice when they cannot be loaded (the count is informational only).
+func (s *Server) webAuthnCredentialsFor(ctx context.Context, userID string) []store.WebAuthnCredential {
+	credentials, err := s.store.ListWebAuthnCredentials(ctx, userID)
+	if err != nil {
+		slog.Warn("could not list webauthn credentials", "error", err)
+		return nil
+	}
+	return credentials
 }
 
 func (s *Server) handleMFAGet(w http.ResponseWriter, r *http.Request) {
@@ -563,6 +577,13 @@ func (s *Server) handleMFAReset(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteMFARecoveryCodes(r.Context(), target.ID); err != nil {
 		slog.Warn("could not clear mfa recovery codes", "error", err)
 	}
+	revokedCredentials, revokeErr := s.store.RevokeAllWebAuthnCredentials(r.Context(), target.ID, s.nowTime())
+	if revokeErr != nil {
+		slog.Warn("could not revoke webauthn credentials during MFA reset", "error", revokeErr)
+	}
 	s.recordAudit(r.Context(), actor.Name, "mfa_reset", "mfa:"+target.ID, clientIP(r))
-	writeOK(w, map[string]any{"reset": true, "user": target.Name})
+	if revokedCredentials > 0 {
+		s.recordAudit(r.Context(), actor.Name, "webauthn_credentials_revoked", "user:"+target.ID, clientIP(r))
+	}
+	writeOK(w, map[string]any{"reset": true, "user": target.Name, "webauthn_credentials_revoked": revokedCredentials})
 }

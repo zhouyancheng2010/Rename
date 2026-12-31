@@ -70,6 +70,7 @@ func (s *Server) registerEnterpriseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/agent/tasks/claim", s.handleAgentTasksClaim)
 	mux.HandleFunc("POST /api/v1/agent/tasks/{id}/result", s.handleAgentTaskResult)
 	mux.HandleFunc("POST /api/v1/agent/fs/check", s.handleAgentFSCheck)
+	mux.HandleFunc("POST /api/v1/agents/{id}/mtls", s.handleAgentMTLS)
 	mux.HandleFunc("POST /api/v1/paths/check", s.handlePathsCheck)
 
 	// MFA (ENT-004, TOTP).
@@ -81,9 +82,16 @@ func (s *Server) registerEnterpriseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-codes", s.handleMFARecoveryCodes)
 	mux.HandleFunc("POST /api/v1/users/{id}/mfa/reset", s.handleMFAReset)
 
-	// WebAuthn / passkey interface (model + read-only API in this release).
+	// WebAuthn / passkey registration, login assertions and credential
+	// management (ENT-004). Disabled by default (RH_WEBAUTHN_ENABLED=1).
 	mux.HandleFunc("GET /api/v1/auth/webauthn", s.handleWebAuthn)
 	mux.HandleFunc("POST /api/v1/auth/webauthn/register", s.handleWebAuthnRegister)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/register/options", s.handleWebAuthnRegisterOptions)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/register/verify", s.handleWebAuthnRegisterVerify)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/revoke", s.handleWebAuthnRevoke)
+	mux.HandleFunc("DELETE /api/v1/auth/webauthn/credentials/{id}", s.handleWebAuthnRevoke)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/login/options", s.handleWebAuthnLoginOptions)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/login/verify", s.handleWebAuthnLoginVerify)
 
 	// Identity provider configuration and SSO login flows (ENT-004).
 	mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)

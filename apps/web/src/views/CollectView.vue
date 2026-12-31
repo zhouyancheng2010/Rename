@@ -31,6 +31,7 @@ import {
   type Job,
 } from "../api";
 import { describeCode, errorText, stateLabel } from "../utils";
+import { locale, t, type MessageKey } from "../i18n";
 
 const router = useRouter();
 
@@ -101,23 +102,25 @@ const rows = computed<CollectRow[]>(() =>
   })),
 );
 
-const timeColumnLabel = computed(() => (timeBasis.value === "created" ? "创建时间" : "修改时间"));
+const timeColumnLabel = computed(() =>
+  timeBasis.value === "created" ? t("wb.time.created") : t("wb.time.modified"),
+);
 
 const primaryLabel = computed(() => {
   const summary = preview.result?.summary;
   if (summary && summary.ready > 0 && summary.conflict === 0 && summary.error === 0) {
-    return `收集 ${summary.ready} 个最新文件`;
+    return t("collect.primaryReady", { n: summary.ready });
   }
-  return "执行收集";
+  return t("collect.primary");
 });
 
 const primaryDisabled = computed(() => items.value.length === 0 || applying.value || adding.value);
 
 function pendingStatusLabel(): string {
-  if (!outputDir.value.trim()) return "待预览";
-  if (preview.error) return "预览失败";
-  if (preview.loading) return "计算中";
-  return "待预览";
+  if (!outputDir.value.trim()) return t("tool.pending.preview");
+  if (preview.error) return t("tool.pending.previewFailed");
+  if (preview.loading) return t("tool.pending.calculating");
+  return t("tool.pending.preview");
 }
 
 function pendingStatusClass(): string {
@@ -125,15 +128,13 @@ function pendingStatusClass(): string {
 }
 
 function pendingStatusReason(): string {
-  if (!outputDir.value.trim()) return "请先填写输出目录";
-  if (preview.error) return "请查看上方提示后重试";
-  return "等待预览结果…";
+  if (!outputDir.value.trim()) return t("tool.pending.noDir");
+  if (preview.error) return t("tool.pending.checkAbove");
+  return t("tool.pending.waiting");
 }
 
 const footerHint = computed(() =>
-  saveMode.value === "move"
-    ? "仅把每组选中的最新文件移动到输出目录，旧版本与未入选文件保留在原位置；移动后可在任务记录中撤销。"
-    : "原文件与旧版本保持不变，仅把每组选中的最新文件复制一份到输出目录；撤销本次会删除副本。",
+  saveMode.value === "move" ? t("collect.footer.move") : t("collect.footer.copy"),
 );
 
 /* ------------------------------ helpers ------------------------------- */
@@ -193,56 +194,58 @@ function formatTime(iso: string): string {
 }
 
 function timeTitle(item: CollectItem): string {
-  const basisLabel = timeBasis.value === "created" ? "创建时间" : "修改时间";
-  if (!item.time_iso) return `${basisLabel}不可用`;
+  const basisLabel = timeBasis.value === "created" ? t("wb.time.created") : t("wb.time.modified");
+  if (!item.time_iso) return t("collect.timeUnavailable", { basis: basisLabel });
   const date = new Date(item.time_iso);
-  const full = Number.isNaN(date.getTime()) ? item.time_iso : date.toLocaleString("zh-CN", { hour12: false });
-  const notes = [`${basisLabel}：${full}`];
-  if (item.time_fallback) notes.push("所选时间依据不可用，已回退使用另一时间");
-  if (item.tie_break) notes.push("与同组文件时间并列，按路径排序选中");
-  return notes.join("；");
+  const full = Number.isNaN(date.getTime())
+    ? item.time_iso
+    : date.toLocaleString(locale.value === "en" ? "en-US" : "zh-CN", { hour12: false });
+  const notes = [t("collect.timeTitle.basis", { basis: basisLabel, time: full })];
+  if (item.time_fallback) notes.push(t("collect.timeTitle.fallback"));
+  if (item.tie_break) notes.push(t("collect.timeTitle.tieBreak"));
+  return notes.join(t("collect.timeTitle.sep"));
 }
 
-const COLLECT_CODE_TEXT: Record<string, string> = {
-  ready: "目标路径可用",
-  target_unchanged: "源文件已在目标位置，无需处理",
-  target_exists_skipped: "目标已存在，按冲突策略跳过",
-  target_exists_replace: "目标已存在，执行前备份并替换",
-  target_suffixed: "目标已存在，已自动加序号",
-  duplicate_target: "多个文件将得到同一个目标名",
-  time_unavailable: "无法读取文件时间，无法参与最新版本比较",
-  unsupported_directory: "收集最新版本仅支持文件；文件夹请使用“展平整理”",
-  unsupported_source: "源文件不是普通文件",
-  invalid_group_regex: "分组正则无效",
+const COLLECT_CODE_TEXT: Record<string, MessageKey> = {
+  ready: "collect.code.ready",
+  target_unchanged: "collect.code.target_unchanged",
+  target_exists_skipped: "collect.code.target_exists_skipped",
+  target_exists_replace: "collect.code.target_exists_replace",
+  target_suffixed: "collect.code.target_suffixed",
+  duplicate_target: "collect.code.duplicate_target",
+  time_unavailable: "collect.code.time_unavailable",
+  unsupported_directory: "collect.code.unsupported_directory",
+  unsupported_source: "collect.code.unsupported_source",
+  invalid_group_regex: "collect.code.invalid_group_regex",
 };
 
 function collectReason(item: CollectItem): string {
   if (item.code === "not_latest") {
     return item.reason.startsWith("same timestamp")
-      ? "与同组选中文件时间相同，按路径排序保留后者"
-      : "同组存在更新的文件";
+      ? t("collect.reason.sameTime")
+      : t("collect.reason.older");
   }
   const mapped = COLLECT_CODE_TEXT[item.code];
-  if (mapped) return mapped;
+  if (mapped) return t(mapped);
   if (!item.code) return item.reason || "—";
   return describeCode(item.code, item.reason) || item.reason || "—";
 }
 
 function collectStatusLabel(item: CollectItem): string {
-  if (item.code === "not_latest") return "非最新";
-  if (item.code === "target_unchanged") return "无需处理";
-  if (item.code === "target_exists_skipped") return "已跳过";
+  if (item.code === "not_latest") return t("collect.status.notLatest");
+  if (item.code === "target_unchanged") return t("tool.status.noAction");
+  if (item.code === "target_exists_skipped") return t("tool.status.skipped");
   switch (item.status) {
     case "ready":
-      return item.replace_existing ? "将替换" : "可收集";
+      return item.replace_existing ? t("tool.status.replace") : t("collect.status.ready");
     case "conflict":
-      return "冲突";
+      return t("tool.status.conflict");
     case "error":
-      return "错误";
+      return t("tool.status.error");
     case "skipped":
-      return "已跳过";
+      return t("tool.status.skipped");
     default:
-      return "待预览";
+      return t("tool.pending.preview");
   }
 }
 
@@ -260,22 +263,23 @@ function rowClass(row: CollectRow): string {
 
 function collectError(error: unknown): string {
   if (error instanceof ApiError) {
-    const mapping: Record<string, string> = {
-      collect_blocked: "预览存在冲突或错误，已阻止执行；请调整冲突策略或移除问题文件",
-      no_items: "没有可收集的最新文件，请检查分组、时间依据与冲突策略",
-      invalid_group_regex: "分组正则无效，请检查正则表达式语法（需为合法的 ECMAScript 正则）",
-      invalid_conflict_policy: "冲突策略无效",
-      invalid_output_mode: "保存方式无效",
-      too_many_sources: "文件数量超过上限（100000 项），请分批处理",
-      output_dir_missing: "输出目录不存在，请先创建或重新选择",
-      output_dir_invalid: "输出目录无效，请填写已存在的绝对路径",
-      invalid_output: "保存设置无效：复制/移动时需填写已存在的输出目录",
-      invalid_conflict: "冲突处理设置无效",
-      invalid_request: "请求参数无效",
-      plan_blocked: "预览结果存在冲突或错误，无法执行；请检查列表后重试",
-      busy: "另一项文件操作正在进行，请稍后重试",
+    const mapping: Record<string, MessageKey> = {
+      collect_blocked: "collect.err.collect_blocked",
+      no_items: "collect.err.no_items",
+      invalid_group_regex: "collect.err.invalid_group_regex",
+      invalid_conflict_policy: "collect.err.invalid_conflict_policy",
+      invalid_output_mode: "collect.err.invalid_output_mode",
+      too_many_sources: "collect.err.too_many_sources",
+      output_dir_missing: "collect.err.output_dir_missing",
+      output_dir_invalid: "collect.err.output_dir_invalid",
+      invalid_output: "collect.err.invalid_output",
+      invalid_conflict: "collect.err.invalid_conflict",
+      invalid_request: "collect.err.invalid_request",
+      plan_blocked: "collect.err.plan_blocked",
+      busy: "collect.err.busy",
     };
-    if (mapping[error.code]) return mapping[error.code];
+    const key = mapping[error.code];
+    if (key) return t(key);
   }
   return errorText(error);
 }
@@ -288,7 +292,7 @@ async function expandFolder(folder: string): Promise<SourceFile[]> {
   const result = await scanDirectory(folder, true, true, false, 5000);
   if (result.has_more) {
     scanTruncated.value += 1;
-    ElMessage.warning(`文件夹「${baseName(folder)}」内容超过 5000 项，仅添加了前 5000 项`);
+    ElMessage.warning(t("tool.msg.folderTruncated", { name: baseName(folder) }));
   }
   return result.entries
     .filter((entry) => !entry.is_directory)
@@ -308,11 +312,11 @@ async function addPaths(rawPaths: string[], hint: AddHint): Promise<{ added: num
       try {
         const files = await expandFolder(path);
         if (files.length === 0) {
-          ElMessage.info(`文件夹「${baseName(path)}」中没有可收集的文件`);
+          ElMessage.info(t("collect.msg.folderEmpty", { name: baseName(path) }));
         }
         additions.push(...files);
       } catch (error) {
-        ElMessage.warning(`无法扫描文件夹「${baseName(path)}」：${errorText(error)}`);
+        ElMessage.warning(t("tool.msg.folderScanFailed", { name: baseName(path), detail: errorText(error) }));
       }
       continue;
     }
@@ -320,25 +324,25 @@ async function addPaths(rawPaths: string[], hint: AddHint): Promise<{ added: num
     try {
       const stat = await statPath(path);
       if (!stat.exists) {
-        ElMessage.warning(`路径不存在：${path}`);
+        ElMessage.warning(t("tool.msg.pathMissing", { path }));
         continue;
       }
       if (stat.is_directory) {
         const files = await expandFolder(path);
         if (files.length === 0) {
-          ElMessage.info(`文件夹「${baseName(path)}」中没有可收集的文件`);
+          ElMessage.info(t("collect.msg.folderEmpty", { name: baseName(path) }));
         }
         additions.push(...files);
       } else {
         additions.push({ path, name: stat.name || baseName(path) });
       }
     } catch (error) {
-      ElMessage.warning(`无法读取路径「${path}」：${errorText(error)}`);
+      ElMessage.warning(t("tool.msg.pathReadFailed", { path, detail: errorText(error) }));
     }
   }
   const added = addItems(additions);
   if (additions.length > 0 && added === 0) {
-    ElMessage.info("所选文件已在列表中");
+    ElMessage.info(t("collect.msg.alreadyListed"));
   }
   return { added, accepted: additions.length };
 }
@@ -357,7 +361,7 @@ async function pickPaths(mode: "file" | "folder") {
       picked = await pickNativePaths(mode, true);
     }
     if (picked === null) {
-      ElMessage.warning("系统选择框不可用，请在路径输入框中填写完整路径后点击“添加路径”");
+      ElMessage.warning(t("tool.msg.pickerUnavailable"));
       return;
     }
     if (picked.length === 0) return;
@@ -376,7 +380,7 @@ async function addPathInput() {
     .map((line) => line.trim())
     .filter(Boolean);
   if (raw.length === 0) {
-    ElMessage.warning("请输入文件或文件夹的完整路径");
+    ElMessage.warning(t("tool.msg.enterPath"));
     return;
   }
   adding.value = true;
@@ -408,7 +412,7 @@ async function pickOutputDir() {
       picked = await pickNativePaths("folder", false);
     }
     if (picked === null) {
-      ElMessage.warning("系统选择框不可用，请直接填写已存在的输出目录完整路径");
+      ElMessage.warning(t("tool.msg.outputPickerUnavailable"));
       return;
     }
     const dir = picked[0];
@@ -441,7 +445,7 @@ async function onDrop(event: DragEvent) {
   if (files.length === 0) return;
   const paths = files.map((file) => getDesktopPath(file)).filter(Boolean);
   if (paths.length === 0) {
-    ElMessage.warning("浏览器无法读取拖入文件的完整路径，请使用桌面端或点击“添加”按钮选择");
+    ElMessage.warning(t("tool.msg.dragUnavailable"));
     return;
   }
   adding.value = true;
@@ -488,7 +492,7 @@ async function runPreview(): Promise<CollectResult | null> {
   }
   if (!outputDir.value.trim()) {
     preview.loading = false;
-    preview.error = "请先填写输出目录（复制/移动都需要已存在的目标目录）";
+    preview.error = t("collect.err.needOutput");
     preview.result = null;
     return null;
   }
@@ -524,15 +528,15 @@ function handleApplyError(error: unknown) {
         preview.result = data;
         preview.error = "";
       }
-      ElMessage.warning("存在冲突或错误，已阻止执行；请调整冲突策略或移除问题文件");
+      ElMessage.warning(t("collect.msg.blockedConflict"));
       return;
     }
     if (error.code === "no_items") {
-      ElMessage.warning("没有可收集的最新文件，请检查分组、时间依据与冲突策略");
+      ElMessage.warning(t("collect.msg.noLatest"));
       return;
     }
     if (error.code === "plan_blocked") {
-      ElMessage.warning("预览结果已变化（出现冲突或错误），已阻止执行；请检查列表后重试");
+      ElMessage.warning(t("tool.msg.previewChanged"));
       schedulePreview(0);
       return;
     }
@@ -543,11 +547,11 @@ function handleApplyError(error: unknown) {
 async function executeCollect() {
   if (applying.value || adding.value) return;
   if (items.value.length === 0) {
-    ElMessage.warning("请先添加要收集的文件");
+    ElMessage.warning(t("collect.msg.addFirst"));
     return;
   }
   if (!outputDir.value.trim()) {
-    ElMessage.warning("请先填写输出目录（需为已存在的绝对路径）");
+    ElMessage.warning(t("tool.msg.outputRequired"));
     return;
   }
   window.clearTimeout(previewTimer);
@@ -556,29 +560,32 @@ async function executeCollect() {
     if (preview.error) {
       ElMessage.warning(preview.error);
     } else if (preview.loading) {
-      ElMessage.info("预览正在更新，请稍候再试");
+      ElMessage.info(t("tool.msg.previewUpdating"));
     }
     return;
   }
   const summary = result.summary;
   if (summary.conflict > 0 || summary.error > 0) {
-    ElMessage.warning(`存在 ${summary.conflict} 项冲突、${summary.error} 项错误，请先调整冲突策略或移除问题文件`);
+    ElMessage.warning(t("collect.msg.summaryConflict", { conflict: summary.conflict, error: summary.error }));
     return;
   }
   if (summary.ready === 0) {
-    ElMessage.info("当前没有可收集的最新文件（可能都被跳过或已在目标位置）");
+    ElMessage.info(t("collect.msg.nothingReady"));
     return;
   }
-  const modeLabel = saveMode.value === "move" ? "移动" : "复制";
+  const modeLower = saveMode.value === "move" ? t("tool.mode.moveLower") : t("tool.mode.copyLower");
   const dir = outputDir.value.trim();
-  const message =
-    `将从 ${summary.groups} 个分组中选出 ${summary.ready} 个最新文件，${modeLabel}到：${dir}。` +
-    `${saveMode.value === "move" ? "旧版本与未入选文件保留在原位置；" : "原文件与旧版本保持不变；"}` +
-    "执行后可撤销，是否继续？";
+  const message = t("collect.confirm.message", {
+    groups: summary.groups,
+    ready: summary.ready,
+    mode: modeLower,
+    dir,
+    keep: saveMode.value === "move" ? t("collect.confirm.keepMove") : t("collect.confirm.keepCopy"),
+  });
   try {
-    await ElMessageBox.confirm(message, "确认收集最新版本", {
-      confirmButtonText: `确认${modeLabel}`,
-      cancelButtonText: "再检查一下",
+    await ElMessageBox.confirm(message, t("collect.confirm.title"), {
+      confirmButtonText: t("collect.confirm.ok", { mode: modeLower }),
+      cancelButtonText: t("tool.confirm.cancel"),
       type: "warning",
       distinguishCancelAndClose: true,
     });
@@ -592,12 +599,18 @@ async function executeCollect() {
     preview.result = applied;
     preview.error = "";
     if (!job) {
-      ElMessage.warning("任务已提交，但未返回任务记录，请到任务记录查看");
+      ElMessage.warning(t("collect.msg.jobSubmittedNoRecord"));
       return;
     }
     lastJob.value = job;
     if (job.state === "succeeded") {
-      resultText.value = `已${modeLabel} ${job.summary.done ?? 0} 个最新文件${job.summary.unchanged ? `，${job.summary.unchanged} 项无需处理` : ""}`;
+      const unchanged = job.summary.unchanged
+        ? t("tool.result.unchanged", { n: job.summary.unchanged })
+        : "";
+      resultText.value =
+        saveMode.value === "move"
+          ? t("collect.result.successMove", { done: job.summary.done ?? 0, unchanged })
+          : t("collect.result.successCopy", { done: job.summary.done ?? 0, unchanged });
       ElMessage.success(resultText.value);
       items.value = [];
       pathInput.value = "";
@@ -608,11 +621,15 @@ async function executeCollect() {
       preview.result = null;
       preview.error = "";
     } else if (job.state === "partial") {
-      resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("tool.result.partial", { done: job.summary.done ?? 0, failed: job.summary.failed ?? 0 });
       ElMessage.warning(resultText.value);
       schedulePreview(0);
     } else {
-      resultText.value = `任务${stateLabel(job.state)}：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("tool.result.state", {
+        state: stateLabel(job.state),
+        done: job.summary.done ?? 0,
+        failed: job.summary.failed ?? 0,
+      });
       ElMessage.error(resultText.value);
       schedulePreview(0);
     }
@@ -626,14 +643,11 @@ async function executeCollect() {
 async function undoLast() {
   if (!lastJob.value || undoing.value) return;
   const undoMode = lastJob.value.output_mode || "copy";
-  const undoMessage =
-    undoMode === "copy"
-      ? "撤销会删除本次收集到目标目录的文件，原文件保持不变。是否继续？"
-      : "撤销会把本次移动的文件移回原位置并恢复原名；若原位置已被占用则无法恢复。是否继续？";
+  const undoMessage = undoMode === "copy" ? t("collect.undo.confirmCopy") : t("collect.undo.confirmMove");
   try {
-    await ElMessageBox.confirm(undoMessage, "确认撤销", {
-      confirmButtonText: "撤销本次",
-      cancelButtonText: "取消",
+    await ElMessageBox.confirm(undoMessage, t("tool.undo.title"), {
+      confirmButtonText: t("wb.action.undo"),
+      cancelButtonText: t("tool.undo.cancel"),
       type: "warning",
     });
   } catch {
@@ -644,11 +658,10 @@ async function undoLast() {
     const job = await undoJob(lastJob.value.id);
     lastJob.value = job;
     if (job.state === "undo_partial") {
-      resultText.value = "部分项目未能撤销，请到任务记录查看详情";
+      resultText.value = t("tool.undo.partial");
       ElMessage.warning(resultText.value);
     } else {
-      resultText.value =
-        undoMode === "copy" ? "已删除本次收集到目标目录的文件" : "已撤销本次移动，文件已回到原位置";
+      resultText.value = undoMode === "copy" ? t("collect.undo.copyDone") : t("collect.undo.moveDone");
       ElMessage.success(resultText.value);
     }
   } catch (error) {
@@ -672,7 +685,7 @@ function resetSettings() {
   saveMode.value = "copy";
   outputDir.value = "";
   conflictPolicy.value = "fail";
-  ElMessage.success("已重置收集设置");
+  ElMessage.success(t("collect.msg.reset"));
 }
 
 /* ------------------------------- watchers ----------------------------- */
@@ -705,26 +718,26 @@ onBeforeUnmount(() => {
       <section class="tool-center">
         <div class="center-head">
           <div class="center-title">
-            <h1>收集最新版本 <span class="count">{{ items.length }}</span></h1>
-            <span class="center-sub">按分组保留最新文件，实时预览，确认后执行</span>
+            <h1>{{ t("collect.title") }} <span class="count">{{ items.length }}</span></h1>
+            <span class="center-sub">{{ t("collect.subtitle") }}</span>
           </div>
           <div class="center-actions">
-            <el-tooltip content="清空列表" placement="bottom">
+            <el-tooltip :content="t('wb.action.clear')" placement="bottom">
               <el-button
                 :icon="Delete"
                 :disabled="items.length === 0 || applying"
-                aria-label="清空列表"
+                :aria-label="t('wb.action.clear')"
                 @click="clearItems"
               />
             </el-tooltip>
-            <el-tooltip content="通过系统选择框选择文件" placement="bottom">
+            <el-tooltip :content="t('collect.tip.pickFile')" placement="bottom">
               <el-button :icon="Plus" :loading="adding" :disabled="applying" @click="pickPaths('file')">
-                添加文件
+                {{ t("wb.action.addFile") }}
               </el-button>
             </el-tooltip>
-            <el-tooltip content="选择文件夹，递归添加其中全部文件（上限 5000 项）" placement="bottom">
+            <el-tooltip :content="t('collect.tip.addFolder')" placement="bottom">
               <el-button :icon="FolderAdd" :loading="adding" :disabled="applying" @click="pickPaths('folder')">
-                添加文件夹
+                {{ t("wb.action.addFolder") }}
               </el-button>
             </el-tooltip>
             <el-button
@@ -746,7 +759,7 @@ onBeforeUnmount(() => {
               type="textarea"
               :autosize="{ minRows: 1, maxRows: 3 }"
               resize="none"
-              placeholder="输入完整路径，按 Enter 添加；每行一个"
+              :placeholder="t('tool.placeholder.path')"
               :disabled="adding || applying"
             />
           </div>
@@ -756,7 +769,7 @@ onBeforeUnmount(() => {
             :disabled="applying || !pathInput.trim()"
             @click="addPathInput"
           >
-            添加路径
+            {{ t("tool.action.addPath") }}
           </el-button>
         </div>
 
@@ -770,60 +783,56 @@ onBeforeUnmount(() => {
             :loading="undoing"
             @click="undoLast"
           >
-            撤销本次
+            {{ t("wb.action.undo") }}
           </el-button>
-          <el-button v-if="lastJob" size="small" text @click="goJob">任务详情</el-button>
-          <button type="button" class="banner-close" aria-label="关闭提示" @click="resultText = ''">×</button>
+          <el-button v-if="lastJob" size="small" text @click="goJob">{{ t("wb.action.jobDetail") }}</el-button>
+          <button type="button" class="banner-close" :aria-label="t('wb.action.closeBanner')" @click="resultText = ''">×</button>
         </div>
 
         <div v-if="scanTruncated > 0" class="warn-banner">
           <el-icon><Warning /></el-icon>
-          <span>
-            有 {{ scanTruncated }} 个文件夹超过 5000 项扫描上限，仅添加了前 5000 项，结果可能不完整；请分批处理后重试。
-          </span>
+          <span>{{ t("collect.warn.truncated", { n: scanTruncated }) }}</span>
         </div>
 
         <div v-if="items.length > 0" class="live-bar" :class="{ 'is-loading': preview.loading }">
           <div class="preview-summary">
-            <span class="summary-pill is-info">共 {{ items.length }} 个文件</span>
+            <span class="summary-pill is-info">{{ t("tool.summary.totalFiles", { n: items.length }) }}</span>
             <template v-if="preview.result">
-              <span class="summary-pill is-muted">{{ preview.result.summary.groups }} 组</span>
-              <span class="summary-pill is-info">{{ preview.result.summary.selected }} 入选</span>
-              <span class="summary-pill is-ready">{{ preview.result.summary.ready }} 可收集</span>
-              <span class="summary-pill is-muted">{{ preview.result.summary.skipped }} 跳过</span>
+              <span class="summary-pill is-muted">{{ t("collect.summary.groups", { n: preview.result.summary.groups }) }}</span>
+              <span class="summary-pill is-info">{{ t("collect.summary.selected", { n: preview.result.summary.selected }) }}</span>
+              <span class="summary-pill is-ready">{{ t("collect.summary.ready", { n: preview.result.summary.ready }) }}</span>
+              <span class="summary-pill is-muted">{{ t("tool.summary.skipped", { n: preview.result.summary.skipped }) }}</span>
               <span
                 class="summary-pill"
                 :class="preview.result.summary.conflict > 0 ? 'is-conflict' : 'is-muted'"
               >
-                {{ preview.result.summary.conflict }} 冲突
+                {{ t("tool.summary.conflict", { n: preview.result.summary.conflict }) }}
               </span>
               <span
                 class="summary-pill"
                 :class="preview.result.summary.error > 0 ? 'is-error' : 'is-muted'"
               >
-                {{ preview.result.summary.error }} 错误
+                {{ t("tool.summary.error", { n: preview.result.summary.error }) }}
               </span>
               <span v-if="preview.result.summary.tied_groups > 0" class="summary-pill is-conflict">
-                {{ preview.result.summary.tied_groups }} 组并列
+                {{ t("collect.summary.tied", { n: preview.result.summary.tied_groups }) }}
               </span>
               <span v-if="preview.result.summary.replace > 0" class="summary-pill is-conflict">
-                {{ preview.result.summary.replace }} 项将替换
+                {{ t("collect.summary.replace", { n: preview.result.summary.replace }) }}
               </span>
             </template>
             <span v-if="preview.loading" class="live-loading">
-              <el-icon class="is-loading"><Loading /></el-icon>正在计算预览…
+              <el-icon class="is-loading"><Loading /></el-icon>{{ t("tool.live.calculating") }}
             </span>
             <button type="button" class="link-btn" :disabled="preview.loading" @click="refreshPreview">
-              刷新预览
+              {{ t("tool.action.refreshPreview") }}
             </button>
           </div>
           <div v-if="preview.result" class="live-hint">
-            分组正则：{{ groupRegex.trim() || "（未设置，使用分组回退）" }} · 分组来源：{{
-              groupFromPath ? "完整路径" : "文件名"
-            }}
-            · 时间依据：{{ timeBasis === "created" ? "创建时间" : "修改时间" }} · 方式：{{
-              saveMode === "copy" ? "复制" : "移动"
-            }}到 {{ outputDir.trim() || "—" }}
+            {{ t("collect.hint.groupRegex", { value: groupRegex.trim() || t("collect.hint.regexEmpty") }) }} ·
+            {{ t("collect.hint.groupFrom", { value: groupFromPath ? t("collect.hint.groupFromPath") : t("collect.hint.groupFromName") }) }} ·
+            {{ t("collect.hint.timeBasis", { value: timeBasis === "created" ? t("wb.time.created") : t("wb.time.modified") }) }} ·
+            {{ t("tool.hint.mode", { mode: saveMode === "copy" ? t("tool.mode.copyLower") : t("tool.mode.moveLower"), dir: outputDir.trim() || "—" }) }}
           </div>
           <div v-if="preview.error" class="live-error">
             <el-icon><Warning /></el-icon>
@@ -840,16 +849,14 @@ onBeforeUnmount(() => {
             @drop="onDrop"
           >
             <span class="empty-art"><el-icon><Collection /></el-icon></span>
-            <strong>点击添加文件，或在上方输入完整路径</strong>
-            <p>
-              按分组正则或父文件夹把文件分组，保留每组最新的一个文件，再复制或移动到输出目录；也可以添加整个文件夹，递归收集其中的文件（上限 5000 项）。
-            </p>
+            <strong>{{ t("collect.empty.title") }}</strong>
+            <p>{{ t("collect.empty.body") }}</p>
             <div class="empty-actions">
               <el-button type="primary" plain :icon="Plus" :loading="adding" @click="pickPaths('file')">
-                添加文件
+                {{ t("wb.action.addFile") }}
               </el-button>
               <el-button type="primary" plain :icon="FolderAdd" :loading="adding" @click="pickPaths('folder')">
-                添加文件夹
+                {{ t("wb.action.addFolder") }}
               </el-button>
             </div>
           </div>
@@ -864,31 +871,31 @@ onBeforeUnmount(() => {
             @drop="onDrop"
           >
             <div class="batch-row is-head collect-row">
-              <span class="col-group">分组 / 最新</span>
-              <span class="col-old">原文件</span>
+              <span class="col-group">{{ t("collect.col.groupLatest") }}</span>
+              <span class="col-old">{{ t("collect.col.old") }}</span>
               <span class="col-time">{{ timeColumnLabel }}</span>
-              <span class="col-status">状态 / 原因</span>
-              <span class="col-target">目标路径</span>
-              <span class="col-action">操作</span>
+              <span class="col-status">{{ t("tool.col.statusReason") }}</span>
+              <span class="col-target">{{ t("tool.col.target") }}</span>
+              <span class="col-action">{{ t("tool.col.action") }}</span>
             </div>
             <div v-for="row in rows" :key="row.path" class="batch-row collect-row" :class="rowClass(row)">
-              <span class="col-group" data-label="分组">
+              <span class="col-group" :data-label="t('collect.col.group')">
                 <template v-if="row.result">
                   <span class="group-name" :title="row.result.group || ''">{{ row.result.group || "—" }}</span>
                   <span
                     class="latest-tag"
                     :class="row.result.is_latest ? 'is-latest' : 'is-old'"
-                    :title="row.result.tie_break ? '同组时间并列，按路径排序保留名称较大者' : ''"
+                    :title="row.result.tie_break ? t('collect.tag.tieTitle') : ''"
                   >
-                    {{ row.result.is_latest ? (row.result.tie_break ? "最新·并列" : "最新") : "非最新" }}
+                    {{ row.result.is_latest ? (row.result.tie_break ? t("collect.tag.latestTie") : t("collect.tag.latest")) : t("collect.status.notLatest") }}
                   </span>
                 </template>
                 <template v-else>
                   <span class="group-name">—</span>
-                  <span class="latest-tag is-pending">待预览</span>
+                  <span class="latest-tag is-pending">{{ t("tool.pending.preview") }}</span>
                 </template>
               </span>
-              <span class="col-old" data-label="原文件" :title="row.path">
+              <span class="col-old" :data-label="t('collect.col.old')" :title="row.path">
                 <el-icon class="row-icon"><Document /></el-icon>
                 <span class="old-copy">
                   <span class="name-text" :title="row.name">{{ row.name }}</span>
@@ -903,11 +910,11 @@ onBeforeUnmount(() => {
               >
                 <template v-if="row.result">
                   <span class="time-text">{{ formatTime(row.result.time_iso) }}</span>
-                  <span v-if="row.result.time_fallback" class="time-note">回退</span>
+                  <span v-if="row.result.time_fallback" class="time-note">{{ t("tool.tag.fallback") }}</span>
                 </template>
                 <span v-else>—</span>
               </span>
-              <span class="col-status" data-label="状态">
+              <span class="col-status" :data-label="t('tool.col.status')">
                 <template v-if="row.result">
                   <span class="status-tag" :class="collectStatusClass(row.result)">
                     {{ collectStatusLabel(row.result) }}
@@ -923,7 +930,7 @@ onBeforeUnmount(() => {
               </span>
               <span
                 class="col-target"
-                data-label="目标路径"
+                :data-label="t('tool.col.target')"
                 :class="{ 'is-empty': !row.result?.target }"
                 :title="row.result?.target || ''"
               >
@@ -936,11 +943,11 @@ onBeforeUnmount(() => {
                 <template v-else>—</template>
               </span>
               <span class="col-action">
-                <el-tooltip content="从列表移除" placement="top">
+                <el-tooltip :content="t('tool.action.remove')" placement="top">
                   <button
                     type="button"
                     class="row-remove"
-                    aria-label="从列表移除"
+                    :aria-label="t('tool.action.remove')"
                     @click="removeItem(row.path)"
                   >
                     <el-icon><Delete /></el-icon>
@@ -956,10 +963,10 @@ onBeforeUnmount(() => {
         <div class="panel-head">
           <div class="panel-title">
             <el-icon><Collection /></el-icon>
-            <span>收集设置</span>
+            <span>{{ t("collect.settings") }}</span>
           </div>
-          <el-tooltip content="重置收集设置" placement="bottom">
-            <button type="button" class="panel-reset" aria-label="重置收集设置" @click="resetSettings">
+          <el-tooltip :content="t('collect.reset')" placement="bottom">
+            <button type="button" class="panel-reset" :aria-label="t('collect.reset')" @click="resetSettings">
               <el-icon><Refresh /></el-icon>
             </button>
           </el-tooltip>
@@ -968,91 +975,89 @@ onBeforeUnmount(() => {
         <div class="panel-scroll">
           <div class="panel-section">
             <div class="p-field">
-              <label class="p-label" for="collectRegex">分组正则</label>
+              <label class="p-label" for="collectRegex">{{ t("collect.field.groupRegex") }}</label>
               <el-input
                 id="collectRegex"
                 v-model="groupRegex"
                 class="mono-input"
-                placeholder="例如 (.*?)(?:[-_ ]?v\d+)?$"
+                :placeholder="t('collect.placeholder.groupRegex')"
                 clearable
               />
               <p class="p-hint">
-                使用第一个捕获组作为分组名；没有捕获组时使用整个匹配；留空则使用“分组回退”。例如
-                <code>(.*?)[-_ ]?v\d+</code> 会把“报告-v1.pdf”“报告-v2.pdf”归为一组。
+                {{ t("collect.hint.groupRegexLead") }}
+                <code>(.*?)[-_ ]?v\d+</code> {{ t("collect.hint.groupRegexTail") }}
               </p>
             </div>
 
             <div class="p-grid-2">
               <div class="p-field">
-                <label class="p-label" for="collectGroupFrom">分组来源</label>
+                <label class="p-label" for="collectGroupFrom">{{ t("collect.field.groupFrom") }}</label>
                 <el-select id="collectGroupFrom" v-model="groupFromPath" class="full-select">
-                  <el-option label="文件名" :value="false" />
-                  <el-option label="完整路径" :value="true" />
+                  <el-option :label="t('collect.opt.fileName')" :value="false" />
+                  <el-option :label="t('collect.opt.fullPath')" :value="true" />
                 </el-select>
               </div>
               <div class="p-field">
-                <label class="p-label" for="collectFallback">分组回退</label>
+                <label class="p-label" for="collectFallback">{{ t("collect.field.groupFallback") }}</label>
                 <el-select id="collectFallback" v-model="groupFallback" class="full-select">
-                  <el-option label="父文件夹名" value="parent" />
-                  <el-option label="文件名" value="file" />
+                  <el-option :label="t('collect.opt.parentFolder')" value="parent" />
+                  <el-option :label="t('collect.opt.fileName')" value="file" />
                 </el-select>
               </div>
             </div>
 
             <div class="p-field">
-              <label class="p-label" for="collectTimeBasis">时间依据</label>
+              <label class="p-label" for="collectTimeBasis">{{ t("collect.field.timeBasis") }}</label>
               <el-select id="collectTimeBasis" v-model="timeBasis" class="full-select">
-                <el-option label="修改时间（modified）" value="modified" />
-                <el-option label="创建时间（created）" value="created" />
+                <el-option :label="t('collect.opt.modified')" value="modified" />
+                <el-option :label="t('collect.opt.created')" value="created" />
               </el-select>
-              <p class="p-hint">同组内按所选时间保留最新的文件；所选时间不可用时会回退使用另一时间，并在列表中标注“回退”。</p>
+              <p class="p-hint">{{ t("collect.hint.timeBasisHelp") }}</p>
             </div>
 
             <label class="p-check">
               <el-checkbox v-model="groupCaseInsensitive" />
-              <span>分组时忽略大小写</span>
+              <span>{{ t("collect.check.caseInsensitive") }}</span>
             </label>
 
-            <p class="p-hint">
-              正则与“分组来源”只影响分组名；同组内时间相同的文件会按路径排序保留名称较大者。完整路径模式下正则匹配整个绝对路径（Windows 反斜杠）。
-            </p>
+            <p class="p-hint">{{ t("collect.hint.regexAndSource") }}</p>
           </div>
         </div>
 
         <div class="panel-footer">
           <div class="save-mode-row">
-            <label class="p-label" for="collectSaveMode">保存方式</label>
+            <label class="p-label" for="collectSaveMode">{{ t("wb.save.mode") }}</label>
             <el-select id="collectSaveMode" v-model="saveMode" class="save-mode-select">
-              <el-option label="复制到输出目录" value="copy" />
-              <el-option label="移动到输出目录" value="move" />
+              <el-option :label="t('collect.opt.copyToOutput')" value="copy" />
+              <el-option :label="t('collect.opt.moveToOutput')" value="move" />
             </el-select>
           </div>
           <div class="p-field">
-            <label class="p-label" for="collectOutputDir">输出目录</label>
+            <label class="p-label" for="collectOutputDir">{{ t("tool.field.outputDir") }}</label>
             <div class="save-dir-row">
               <el-input
                 id="collectOutputDir"
                 v-model="outputDir"
-                placeholder="选择或填写已存在的目标目录"
+                :placeholder="t('tool.placeholder.outputDir')"
                 clearable
               />
               <el-button :icon="FolderOpened" :loading="pickingDir" :disabled="applying" @click="pickOutputDir">
-                选择
+                {{ t("wb.save.select") }}
               </el-button>
             </div>
           </div>
           <div class="save-mode-row">
-            <label class="p-label" for="collectConflict">冲突策略</label>
+            <label class="p-label" for="collectConflict">{{ t("tool.field.conflict") }}</label>
             <el-select id="collectConflict" v-model="conflictPolicy" class="save-mode-select">
-              <el-option label="默认失败（不覆盖）" value="fail" />
-              <el-option label="跳过已存在" value="skip" />
-              <el-option label="自动加序号" value="suffix" />
-              <el-option label="备份后替换" value="replace" />
+              <el-option :label="t('wb.save.conflictFail')" value="fail" />
+              <el-option :label="t('wb.save.conflictSkip')" value="skip" />
+              <el-option :label="t('wb.save.conflictSuffix')" value="suffix" />
+              <el-option :label="t('wb.save.conflictReplace')" value="replace" />
             </el-select>
           </div>
           <p v-if="conflictPolicy === 'replace'" class="p-hint is-warning">
             <el-icon><Warning /></el-icon>
-            目标已存在时会先把目标备份到数据目录 backups/&lt;任务号&gt;，撤销时可恢复。
+            {{ t("tool.warn.backup") }}
           </p>
           <p class="p-hint">{{ footerHint }}</p>
         </div>

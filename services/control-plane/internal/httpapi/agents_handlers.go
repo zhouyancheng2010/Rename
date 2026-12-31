@@ -59,6 +59,11 @@ func agentPayload(agent store.Agent) map[string]any {
 		"last_seen_at":                 optionalRFC3339(agent.LastSeenAt),
 		"revoked_at":                   optionalRFC3339(agent.RevokedAt),
 		"revoked_by":                   agent.RevokedBy,
+		"mtls_bound":                   agent.MTLSFingerprint != "",
+		"mtls_fingerprint":             agent.MTLSFingerprint,
+		"mtls_subject":                 agent.MTLSSubject,
+		"mtls_san":                     nonNilStrings(agent.MTLSSAN),
+		"mtls_bound_at":                optionalRFC3339(agent.MTLSBoundAt),
 	}
 }
 
@@ -89,10 +94,11 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 type createAgentRequest struct {
-	Name        string             `json:"name"`
-	Description string             `json:"description"`
-	OwnerUserID string             `json:"owner_user_id"`
-	PathScopes  *[]json.RawMessage `json:"path_scopes"`
+	Name            string             `json:"name"`
+	Description     string             `json:"description"`
+	OwnerUserID     string             `json:"owner_user_id"`
+	PathScopes      *[]json.RawMessage `json:"path_scopes"`
+	MTLSFingerprint string             `json:"mtls_fingerprint"`
 }
 
 // handleCreateAgent issues a one-time registration code for a new agent. The
@@ -119,6 +125,12 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(request.Description)) > 200 {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_description",
 			"description must be at most 200 characters")
+		return
+	}
+	mtlsFingerprint, fingerprintErr := normalizeFingerprint(request.MTLSFingerprint)
+	if fingerprintErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_mtls_fingerprint",
+			"mtls_fingerprint must be a SHA-256 certificate fingerprint (64 hex characters, colons optional)")
 		return
 	}
 	ownerID := strings.TrimSpace(request.OwnerUserID)
@@ -204,11 +216,17 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		RegistrationCodeHash:   codeHash,
 		RegistrationCodePrefix: codePrefix,
 		RegistrationExpiresAt:  expiresAt,
+		MTLSFingerprint:        mtlsFingerprint,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrAgentNameExists) {
 			writeError(w, http.StatusConflict, "agent_exists",
 				"an agent with this name already exists")
+			return
+		}
+		if errors.Is(err, store.ErrAgentMTLSFingerprintInUse) {
+			writeError(w, http.StatusConflict, "agent_mtls_fingerprint_in_use",
+				"this client certificate fingerprint is already bound to another active agent")
 			return
 		}
 		slog.Error("agent creation failed", "error", err)
@@ -223,14 +241,23 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		"registration_code":            rawCode,
 		"registration_code_prefix":     codePrefix,
 		"registration_code_expires_at": expiresAt.Format(time.RFC3339),
+		"mtls": map[string]any{
+			"required":    s.agentMTLSRequired,
+			"fingerprint": mtlsFingerprint,
+			"bound":       mtlsFingerprint != "",
+			"note":        "the agent may present a client certificate at registration to bind it; if mtls_fingerprint was supplied the presented certificate must match",
+		},
 		"notice":                       "registration code is shown once; exchange it via POST /api/v1/agents/register",
 	})
 }
 
 type registerAgentRequest struct {
-	Code      string   `json:"code"`
-	Roots     []string `json:"roots"`
-	PathRoots []string `json:"path_roots"`
+	Code        string   `json:"code"`
+	Roots       []string `json:"roots"`
+	PathRoots   []string `json:"path_roots"`
+	Timestamp   string   `json:"timestamp"`
+	ClientTime  string   `json:"client_time"`
+	AgentTime   string   `json:"agent_time"`
 }
 
 // handleRegisterAgent exchanges a one-time registration code for an agent
@@ -274,6 +301,35 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		pending.RevokedAt != nil || !pending.RegistrationCodeExpiresAt.After(now) {
 		writeError(w, http.StatusUnauthorized, "invalid_registration_code",
 			"registration code is invalid, expired, or already used")
+		return
+	}
+	// --- client certificate binding (ENT-008) ---------------------------------
+	// The certificate is verified before the one-time registration code is
+	// consumed, so a rejected certificate never burns the code.
+	presentedCert, certErr := s.presentedAgentCert(r)
+	if certErr != nil {
+		s.recordAudit(r.Context(), "agent:"+pending.Name, "agent_mtls_denied", "agent:"+pending.ID, clientIP(r))
+		writeAgentMTLSError(w, certErr)
+		return
+	}
+	preboundFingerprint := strings.ToLower(strings.TrimSpace(pending.MTLSFingerprint))
+	if preboundFingerprint != "" {
+		if presentedCert == nil {
+			s.recordAudit(r.Context(), "agent:"+pending.Name, "agent_mtls_denied", "agent:"+pending.ID, clientIP(r))
+			writeError(w, http.StatusForbidden, agentMTLSCodeRequired,
+				"this agent is pre-bound to a client certificate; present the matching certificate at registration")
+			return
+		}
+		if presentedCert.Fingerprint != preboundFingerprint {
+			s.recordAudit(r.Context(), "agent:"+pending.Name, "agent_mtls_denied", "agent:"+pending.ID, clientIP(r))
+			writeError(w, http.StatusForbidden, agentMTLSCodeMismatch,
+				"the presented client certificate does not match the fingerprint pre-bound to this agent")
+			return
+		}
+	} else if s.agentMTLSRequired && presentedCert == nil {
+		s.recordAudit(r.Context(), "agent:"+pending.Name, "agent_mtls_denied", "agent:"+pending.ID, clientIP(r))
+		writeError(w, http.StatusForbidden, agentMTLSCodeRequired,
+			"client certificates are required for agents (RH_AGENT_MTLS_REQUIRED=1); present a client certificate at registration")
 		return
 	}
 	// Enforce path scopes at registration: declared roots must fall inside the
@@ -330,14 +386,49 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			"could not register agent")
 		return
 	}
+	// Bind the presented certificate to the agent. If binding fails (for
+	// example the fingerprint is already bound to another active agent), the
+	// freshly issued token is revoked so no unbound agent is left active.
+	if presentedCert != nil {
+		bound, bindErr := s.store.BindAgentMTLS(r.Context(), agent.ID,
+			presentedCert.Fingerprint, presentedCert.Subject, presentedCert.SANs, now)
+		if bindErr != nil {
+			if _, _, revokeErr := s.store.RevokeAgent(r.Context(), agent.ID, "system:mtls_bind_failed", now); revokeErr != nil {
+				slog.Error("could not revoke agent after mtls bind failure", "error", revokeErr, "agent_id", agent.ID)
+			}
+			if errors.Is(bindErr, store.ErrAgentMTLSFingerprintInUse) {
+				writeError(w, http.StatusConflict, "agent_mtls_fingerprint_in_use",
+					"this client certificate is already bound to another active agent")
+				return
+			}
+			slog.Error("binding agent mtls certificate failed", "error", bindErr, "agent_id", agent.ID)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not bind the client certificate")
+			return
+		}
+		agent = bound
+		s.recordAudit(r.Context(), "agent:"+agent.Name, "agent_mtls_bound", "agent:"+agent.ID, clientIP(r))
+	}
 	s.recordAudit(r.Context(), "agent:"+agent.Name, "agent_registered", agent.ID, clientIP(r))
 	writeOK(w, map[string]any{
 		"agent":        agentPayload(agent),
 		"token":        rawToken,
 		"token_prefix": tokenPrefix,
 		"token_type":   "Bearer",
+		"mtls": map[string]any{
+			"required":    s.agentMTLSRequired,
+			"bound":       agent.MTLSFingerprint != "",
+			"fingerprint": agent.MTLSFingerprint,
+			"source":      presentedCertSource(presentedCert),
+		},
 		"notice":       "agent token is shown once; store it securely on the agent host",
 	})
+}
+
+func presentedCertSource(cert *presentedAgentCert) string {
+	if cert == nil {
+		return ""
+	}
+	return cert.Source
 }
 
 // authenticateAgent resolves an agent bearer token. Revoked or unknown tokens
@@ -372,6 +463,12 @@ func (s *Server) authenticateAgent(w http.ResponseWriter, r *http.Request) (stor
 			"missing or invalid agent token")
 		return store.Agent{}, false
 	}
+	// Enforce the client-certificate binding before any agent operation runs.
+	if _, mtlsErr := s.verifyAgentRequestMTLS(r, agent); mtlsErr != nil {
+		s.recordAudit(r.Context(), "agent:"+agent.Name, "agent_mtls_denied", "agent:"+agent.ID, clientIP(r))
+		writeAgentMTLSError(w, mtlsErr)
+		return store.Agent{}, false
+	}
 	return agent, true
 }
 
@@ -380,6 +477,27 @@ func (s *Server) authenticateAgent(w http.ResponseWriter, r *http.Request) (stor
 func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	agent, ok := s.authenticateAgent(w, r)
 	if !ok {
+		return
+	}
+	var request struct {
+		Timestamp  string `json:"timestamp"`
+		ClientTime string `json:"client_time"`
+		AgentTime  string `json:"agent_time"`
+		Status     string `json:"status"`
+		Version    string `json:"version"`
+	}
+	if !readOptionalJSONBody(w, r, 16*1024, &request) {
+		return
+	}
+	timestamp := request.Timestamp
+	if timestamp == "" {
+		timestamp = request.ClientTime
+	}
+	if timestamp == "" {
+		timestamp = request.AgentTime
+	}
+	if clockErr := s.checkAgentClock(r, agent, timestamp); clockErr != nil {
+		s.writeAgentClockError(w, clockErr)
 		return
 	}
 	now := s.nowTime()
@@ -395,11 +513,98 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{
-		"agent_id":    agent.ID,
-		"name":        agent.Name,
-		"status":      store.AgentStatusActive,
-		"server_time": now.Format(time.RFC3339),
+		"agent_id":                    agent.ID,
+		"name":                        agent.Name,
+		"status":                      store.AgentStatusActive,
+		"server_time":                 now.Format(time.RFC3339),
+		"clock_skew_tolerance_seconds": int64(s.agentClockSkew.Seconds()),
+		"next_heartbeat_seconds":      int64(s.agentHeartbeat.Seconds()),
+		"mtls_bound":                  agent.MTLSFingerprint != "",
+		"mtls_required":               s.agentMTLSRequired,
 	})
+}
+
+type agentMTLSUpdateRequest struct {
+	Fingerprint string   `json:"fingerprint"`
+	Subject     string   `json:"subject"`
+	SANs        []string `json:"sans"`
+	Clear       bool     `json:"clear"`
+}
+
+// handleAgentMTLS lets an administrator bind, rebind or clear the client
+// certificate fingerprint of an agent. Binding a certificate here pre-binds it
+// for the next registration or rotates the certificate of an active agent
+// (the agent must then present the new certificate on its next request).
+func (s *Server) handleAgentMTLS(w http.ResponseWriter, r *http.Request) {
+	actor, _, ok := s.requireRole(w, r, RoleAdmin)
+	if !ok {
+		return
+	}
+	agentID := pathID(r, "id")
+	if agentID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "agent id is required")
+		return
+	}
+	if _, err := s.store.FindAgentByID(r.Context(), agentID); err != nil {
+		if errors.Is(err, store.ErrAgentNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "agent not found")
+			return
+		}
+		slog.Error("agent lookup failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "could not update agent mTLS binding")
+		return
+	}
+	var request agentMTLSUpdateRequest
+	if !readJSONBody(w, r, 32*1024, &request) {
+		return
+	}
+	if request.Clear {
+		updated, err := s.store.ClearAgentMTLS(r.Context(), agentID)
+		if err != nil {
+			if errors.Is(err, store.ErrAgentNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "agent not found")
+				return
+			}
+			slog.Error("clearing agent mtls binding failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not update agent mTLS binding")
+			return
+		}
+		s.recordAudit(r.Context(), actor.Name, "agent_mtls_cleared", "agent:"+updated.ID, clientIP(r))
+		writeOK(w, map[string]any{"agent": agentPayload(updated), "cleared": true})
+		return
+	}
+	fingerprint, fingerprintErr := normalizeFingerprint(request.Fingerprint)
+	if fingerprintErr != nil || fingerprint == "" {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_mtls_fingerprint",
+			"fingerprint must be a SHA-256 certificate fingerprint (64 hex characters, colons optional)")
+		return
+	}
+	sans := make([]string, 0, len(request.SANs))
+	for _, item := range request.SANs {
+		if trimmed := strings.TrimSpace(item); trimmed != "" && len(sans) < 32 {
+			sans = append(sans, trimmed)
+		}
+	}
+	subject := strings.TrimSpace(request.Subject)
+	if len(subject) > 256 {
+		subject = subject[:256]
+	}
+	updated, err := s.store.BindAgentMTLS(r.Context(), agentID, fingerprint, subject, sans, s.nowTime())
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrAgentNotFound):
+			writeError(w, http.StatusNotFound, "not_found", "agent not found")
+		case errors.Is(err, store.ErrAgentMTLSFingerprintInUse):
+			writeError(w, http.StatusConflict, "agent_mtls_fingerprint_in_use",
+				"this client certificate fingerprint is already bound to another active agent")
+		default:
+			slog.Error("binding agent mtls fingerprint failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not update agent mTLS binding")
+		}
+		return
+	}
+	s.recordAudit(r.Context(), actor.Name, "agent_mtls_bound", "agent:"+updated.ID, clientIP(r))
+	writeOK(w, map[string]any{"agent": agentPayload(updated), "bound": true})
 }
 
 // handleRevokeAgent revokes an agent and invalidates its token and unused

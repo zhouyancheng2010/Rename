@@ -17,7 +17,14 @@ var (
 	ErrUserNotFound = errors.New("user not found")
 	// ErrSessionNotFound is returned when a session token is unknown or expired.
 	ErrSessionNotFound = errors.New("session not found")
+	// ErrSeatLimitExceeded is returned by CreateUserLimited when the account
+	// count has already reached the license seat limit.
+	ErrSeatLimitExceeded = errors.New("license seat limit reached")
 )
+
+// seatLimitLockKey serialises seat-limited account creation so concurrent
+// provisioning requests cannot overshoot the license seat limit.
+const seatLimitLockKey int64 = migrationLockKey + 2
 
 // User is the persisted account model.
 type User struct {
@@ -270,12 +277,41 @@ func (s *Store) CountAdmins(ctx context.Context) (int, error) {
 
 // CreateUser inserts an account with a bcrypt password hash.
 func (s *Store) CreateUser(ctx context.Context, name, displayName, role, passwordHash string) (User, error) {
+	return s.CreateUserLimited(ctx, name, displayName, role, passwordHash, 0)
+}
+
+// CreateUserLimited inserts an account with a bcrypt password hash only when
+// the current account count is below seatLimit. seatLimit <= 0 means the seat
+// limit is not enforced (unlicensed mode, expired/invalid license, or a limit
+// of zero meaning unlimited). The count check and the insert run in a single
+// transaction serialised by an advisory lock, so every account-creation path
+// (admin POST /users, self-registration, OIDC/SAML/LDAP auto-provisioning)
+// shares the same atomic enforcement and cannot overshoot the limit under
+// concurrent requests.
+func (s *Store) CreateUserLimited(ctx context.Context, name, displayName, role, passwordHash string, seatLimit int) (User, error) {
 	id, err := auth.NewID()
 	if err != nil {
 		return User{}, err
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return User{}, fmt.Errorf("begin create user: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if seatLimit > 0 {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, seatLimitLockKey); err != nil {
+			return User{}, fmt.Errorf("lock seat limit: %w", err)
+		}
+		var existing int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&existing); err != nil {
+			return User{}, fmt.Errorf("count users for seat limit: %w", err)
+		}
+		if existing >= seatLimit {
+			return User{}, ErrSeatLimitExceeded
+		}
+	}
 	var createdAt time.Time
-	err = s.pool.QueryRow(
+	err = tx.QueryRow(
 		ctx,
 		`INSERT INTO users(id, name, display_name, role, password_hash)
 		 VALUES($1, $2, $3, $4, $5)
@@ -284,6 +320,9 @@ func (s *Store) CreateUser(ctx context.Context, name, displayName, role, passwor
 	).Scan(&createdAt)
 	if err != nil {
 		return User{}, fmt.Errorf("create user: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, fmt.Errorf("commit create user: %w", err)
 	}
 	return User{
 		ID:           id,

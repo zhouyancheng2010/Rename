@@ -330,6 +330,125 @@ try {
   await page.getByText("No automation events yet").waitFor({ timeout: 15000 });
   await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-automation.png") });
 
+  // First-batch tool pages in English: Collect / Flatten / Move-Copy.
+  await page.goto(`${baseUrl}/#/collect`, { waitUntil: "load", timeout: 60000 });
+  await page.locator(".collect-page").waitFor({ state: "visible", timeout: 20000 });
+  const collectTitle = await text(".collect-page .center-title h1");
+  const collectSub = await text(".collect-page .center-sub");
+  const collectEmpty = normalizeText(await page.locator(".collect-page .empty-zone").innerText());
+  const collectButtons = (await page.locator(".collect-page .empty-actions button").allInnerTexts()).map(normalizeText);
+  const collectSettings = await text(".collect-page .panel-title");
+  const collectLabels = (await page.locator(".collect-page .p-label").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_COLLECT_TITLE=${collectTitle}`);
+  console.log(`I18N_COLLECT_SUB=${collectSub}`);
+  console.log(`I18N_COLLECT_EMPTY=${collectEmpty}`);
+  console.log(`I18N_COLLECT_BUTTONS=${collectButtons.join(" | ")}`);
+  console.log(`I18N_COLLECT_SETTINGS=${collectSettings}`);
+  console.log(`I18N_COLLECT_LABELS=${collectLabels.join(" | ")}`);
+  if (!collectTitle.startsWith("Collect Latest")) throw new Error(`collect title: ${collectTitle}`);
+  if (!collectSub.includes("Keep the latest file per group")) throw new Error(`collect subtitle: ${collectSub}`);
+  if (!collectEmpty.includes("Click to add files, or enter full paths above")) {
+    throw new Error(`collect empty: ${collectEmpty}`);
+  }
+  if (!collectButtons.includes("Add files") || !collectButtons.includes("Add folders")) {
+    throw new Error(`collect buttons: ${collectButtons.join(" | ")}`);
+  }
+  if (collectSettings !== "Collect settings") throw new Error(`collect settings title: ${collectSettings}`);
+  for (const label of [
+    "Group regex",
+    "Group source",
+    "Group fallback",
+    "Time basis",
+    "Save mode",
+    "Output folder",
+    "Conflict policy",
+  ]) {
+    if (!collectLabels.includes(label)) throw new Error(`collect label missing ${label}: ${collectLabels.join(" | ")}`);
+  }
+  await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-collect.png") });
+
+  await page.goto(`${baseUrl}/#/flatten`, { waitUntil: "load", timeout: 60000 });
+  await page.locator(".flatten-page").waitFor({ state: "visible", timeout: 20000 });
+  const flattenTitle = await text(".flatten-page .center-title h1");
+  const flattenSub = await text(".flatten-page .center-sub");
+  const flattenEmpty = normalizeText(await page.locator(".flatten-page .empty-zone").innerText());
+  const flattenButtons = (await page.locator(".flatten-page .empty-actions button").allInnerTexts()).map(normalizeText);
+  const flattenSettings = await text(".flatten-page .panel-title");
+  const flattenLabels = (await page.locator(".flatten-page .p-label").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_FLATTEN_TITLE=${flattenTitle}`);
+  console.log(`I18N_FLATTEN_SETTINGS=${flattenSettings}`);
+  console.log(`I18N_FLATTEN_LABELS=${flattenLabels.join(" | ")}`);
+  if (!flattenTitle.startsWith("Flatten")) throw new Error(`flatten title: ${flattenTitle}`);
+  if (!flattenSub.includes("Scan folders recursively")) throw new Error(`flatten subtitle: ${flattenSub}`);
+  if (!flattenEmpty.includes("Click to add folders or files")) throw new Error(`flatten empty: ${flattenEmpty}`);
+  if (!flattenButtons.includes("Add folders") || !flattenButtons.includes("Add files")) {
+    throw new Error(`flatten buttons: ${flattenButtons.join(" | ")}`);
+  }
+  if (flattenSettings !== "Flatten settings") throw new Error(`flatten settings title: ${flattenSettings}`);
+  for (const label of ["Output folder", "Save mode", "Conflict policy"]) {
+    if (!flattenLabels.includes(label)) throw new Error(`flatten label missing ${label}: ${flattenLabels.join(" | ")}`);
+  }
+  await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-flatten.png") });
+
+  await page.goto(`${baseUrl}/#/move-copy`, { waitUntil: "load", timeout: 60000 });
+  await page.locator(".move-page").waitFor({ state: "visible", timeout: 20000 });
+  const moveTitle = await text(".move-page .center-title h1");
+  const moveSub = await text(".move-page .center-sub");
+  const moveEmpty = normalizeText(await page.locator(".move-page .empty-zone").innerText());
+  const moveButtons = (await page.locator(".move-page .empty-actions button").allInnerTexts()).map(normalizeText);
+  const moveSettings = await text(".move-page .panel-title");
+  const moveLabels = (await page.locator(".move-page .p-label").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_MOVE_TITLE=${moveTitle}`);
+  console.log(`I18N_MOVE_SETTINGS=${moveSettings}`);
+  console.log(`I18N_MOVE_LABELS=${moveLabels.join(" | ")}`);
+  if (!moveTitle.startsWith("Bulk Move / Copy")) throw new Error(`move-copy title: ${moveTitle}`);
+  if (!moveSub.includes("Move or copy files and folders")) throw new Error(`move-copy subtitle: ${moveSub}`);
+  if (!moveEmpty.includes("Click to add files or folders")) throw new Error(`move-copy empty: ${moveEmpty}`);
+  if (!moveButtons.includes("Add files") || !moveButtons.includes("Add folders")) {
+    throw new Error(`move-copy buttons: ${moveButtons.join(" | ")}`);
+  }
+  if (moveSettings !== "Move / copy settings") throw new Error(`move-copy settings title: ${moveSettings}`);
+  for (const label of ["Output folder", "Save mode", "Conflict policy"]) {
+    if (!moveLabels.includes(label)) throw new Error(`move-copy label missing ${label}: ${moveLabels.join(" | ")}`);
+  }
+  await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-move-copy.png") });
+
+  // Scenario templates (presets.ts) in English.
+  await page.goto(`${baseUrl}/#/files?templates=1`, { waitUntil: "load", timeout: 60000 });
+  await page.locator(".template-list").waitFor({ state: "visible", timeout: 20000 });
+  const templateNames = (await page.locator(".template-item-name").allInnerTexts()).map(normalizeText);
+  const templateScenarios = (await page.locator(".template-item-scenario").allInnerTexts()).map(normalizeText);
+  const templateTaglines = (await page.locator(".template-item-tagline").allInnerTexts()).map(normalizeText);
+  console.log(`I18N_TEMPLATES=${templateNames.join(" | ")}`);
+  console.log(`I18N_TEMPLATE_SCENARIOS=${templateScenarios.join(" | ")}`);
+  for (const label of [
+    "Controlled Drawing Number Cleanup",
+    "Name by Parent Folder",
+    "Batch Numbering for Scans",
+    "Template Combined Naming",
+  ]) {
+    if (!templateNames.includes(label)) throw new Error(`template name missing ${label}: ${templateNames.join(" | ")}`);
+  }
+  if (!templateScenarios.includes("Controlled drawings / Quality-system documents")) {
+    throw new Error(`template scenario not English: ${templateScenarios.join(" | ")}`);
+  }
+  if (!templateTaglines.some((line) => line.includes("Remove the leading serial prefix"))) {
+    throw new Error(`template tagline not English: ${templateTaglines.join(" | ")}`);
+  }
+  await page.screenshot({ path: path.resolve(outputDir, "jz-i18n-en-templates.png") });
+
+  // Remaining ToolWorkbench internal defaults in English.
+  await page.goto(`${baseUrl}/#/extract/files`, { waitUntil: "load", timeout: 60000 });
+  await page.locator("#extractName").waitFor({ state: "visible", timeout: 20000 });
+  const extractDefault = await page.locator("#extractName").inputValue();
+  console.log(`I18N_EXTRACT_DEFAULT=${extractDefault}`);
+  if (extractDefault !== "File name extraction") throw new Error(`extract default file name: ${extractDefault}`);
+  await page.goto(`${baseUrl}/#/mkdir`, { waitUntil: "load", timeout: 60000 });
+  await page.locator("#mkdirName").waitFor({ state: "visible", timeout: 20000 });
+  const mkdirDefault = await page.locator("#mkdirName").inputValue();
+  console.log(`I18N_MKDIR_DEFAULT=${mkdirDefault}`);
+  if (mkdirDefault !== "New folder") throw new Error(`mkdir default name: ${mkdirDefault}`);
+
   console.log(`PAGE_ERRORS=${errors.length}`);
   for (const error of errors) console.log(error);
   if (errors.length > 0) throw new Error("Renderer reported errors.");

@@ -29,6 +29,25 @@
 #     -BenchRoot <read-only-root> -SkipReadOnly -SyntheticCounts '1000,10000' `
 #     -ScalePreviewCounts '100000' -CancelTestCount 10000 -SyntheticRoot <short-temp-dir>
 #
+#   # round 3: paged/first-batch preview, cancel summary, CLI preview, 1M path stress
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bench-large-dir.ps1 `
+#     -BenchRoot <read-only-root> -SkipReadOnly -SkipSynthetic -SyntheticCounts '' `
+#     -ScalePreviewCounts '10000,100000' -ScaleLayout single `
+#     -ScaleFirstBatchSize 300 -ScalePreviewPageSize 5000 `
+#     -ScaleCliPreview -CancelTestCounts '10000,100000' -CancelFullCompare `
+#     -ScalePathStress -PathStressCount 1000000 -SyntheticRoot C:\rhb-r3 `
+#     -OutDir artifacts\bench\<timestamp>-scale-r3 -NoLatest
+#
+#   -ScaleLayout single|multi selects a flat directory or -ScaleMultiDirs
+#   subdirectories (the file count must be divisible by the directory count).
+#   -ScalePreviewCounts uses the paged preview protocol: the first request asks
+#   for offset=0&limit=<ScaleFirstBatchSize>, later requests continue with
+#   offset/limit pages of <ScalePreviewPageSize>; path lists larger than
+#   -ScaleBatchSize paths are sent as separate batches because the Hub rejects
+#   request bodies above 8 MiB. -ScalePathStress builds a synthetic list of
+#   non-existent paths (no files created) to measure 1M-path parse/plan memory
+#   and the batching needed to stay under the 8 MiB body limit.
+#
 # Outputs:
 #   artifacts/bench/<yyyyMMdd-HHmmss>/benchmark.json
 #   artifacts/bench/<yyyyMMdd-HHmmss>/benchmark.md
@@ -64,7 +83,19 @@ param(
   [switch]$SkipCopy,
   [switch]$Quick,
   [switch]$KeepSynthetic,
-  [switch]$NoLatest
+  [switch]$NoLatest,
+  [string]$ScaleLayout = "single",
+  [int]$ScaleMultiDirs = 50,
+  [int]$ScaleBatchSize = 100000,
+  [int]$ScaleFirstBatchSize = 300,
+  [int]$ScalePreviewPageSize = 5000,
+  [int]$ScaleScanLimit = 20000,
+  [switch]$ScaleCliPreview,
+  [string]$CancelTestCounts = "",
+  [switch]$CancelFullCompare,
+  [switch]$ScalePathStress,
+  [int]$PathStressCount = 1000000,
+  [string]$PathStressRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -823,6 +854,460 @@ function Get-SummaryIntField {
   $match = [regex]::Match($Text, '"summary"\s*:\s*\{[^}]*"' + [regex]::Escape($Name) + '"\s*:\s*(\d+)')
   if ($match.Success) { return [int]$match.Groups[1].Value }
   return $null
+}
+
+# ---------------------------------------------------------------------------
+# Round 3 helpers: fast dataset generation/cleanup (Add-Type C# helper) and
+# paged preview / cancel / CLI preview phases.
+# ---------------------------------------------------------------------------
+
+function Initialize-RhBenchFs {
+  if ("RhBenchFs" -as [type]) { return }
+  $source = @'
+using System;
+using System.IO;
+using System.Threading.Tasks;
+public static class RhBenchFs {
+  public static long MakeFlat(string dir, int count, string prefix) {
+    Directory.CreateDirectory(dir);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = 8 }, i => {
+      var name = prefix + (i + 1).ToString("D6") + "-item-" + (i + 1).ToString("D6") + ".txt";
+      using (var fs = new FileStream(Path.Combine(dir, name), FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.None)) { }
+    });
+    sw.Stop();
+    return sw.ElapsedMilliseconds;
+  }
+  public static long MakeTree(string root, int dirs, int perDir, string prefix) {
+    Directory.CreateDirectory(root);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    Parallel.For(0, dirs, new ParallelOptions { MaxDegreeOfParallelism = 8 }, d => {
+      var dir = Path.Combine(root, "d" + d.ToString("D3"));
+      Directory.CreateDirectory(dir);
+      for (int i = 0; i < perDir; i++) {
+        int n = d * perDir + i + 1;
+        var name = prefix + n.ToString("D6") + "-item-" + n.ToString("D6") + ".txt";
+        using (var fs = new FileStream(Path.Combine(dir, name), FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.None)) { }
+      }
+    });
+    sw.Stop();
+    return sw.ElapsedMilliseconds;
+  }
+  public static string[] Paths(string root) {
+    var files = Directory.GetFiles(root);
+    Array.Sort(files, StringComparer.Ordinal);
+    return files;
+  }
+  public static string[] PathsTree(string root) {
+    var list = new System.Collections.Generic.List<string>();
+    var dirs = Directory.GetDirectories(root);
+    Array.Sort(dirs, StringComparer.Ordinal);
+    foreach (var d in dirs) {
+      var files = Directory.GetFiles(d);
+      Array.Sort(files, StringComparer.Ordinal);
+      list.AddRange(files);
+    }
+    return list.ToArray();
+  }
+  public static long DelTree(string root) {
+    if (!Directory.Exists(root)) { return 0; }
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var dirs = Directory.GetDirectories(root);
+    Parallel.ForEach(dirs, new ParallelOptions { MaxDegreeOfParallelism = 8 }, d => {
+      foreach (var f in Directory.GetFiles(d)) { try { File.Delete(f); } catch {} }
+      try { Directory.Delete(d); } catch {}
+    });
+    foreach (var f in Directory.GetFiles(root)) { try { File.Delete(f); } catch {} }
+    try { Directory.Delete(root); } catch {}
+    sw.Stop();
+    return sw.ElapsedMilliseconds;
+  }
+  public static long WriteLines(string path, string[] lines) {
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    File.WriteAllLines(path, lines);
+    sw.Stop();
+    return sw.ElapsedMilliseconds;
+  }
+}
+'@
+  Add-Type -TypeDefinition $source -Language CSharp
+}
+
+function Get-FreeBytesForPath {
+  param([string]$Path)
+  try {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $letter = $root.Substring(0, 1)
+    return [long](Get-PSDrive -Name $letter -ErrorAction Stop).Free
+  } catch { return $null }
+}
+
+function New-ScaleDataset {
+  param([string]$Root, [int]$Count, [string]$Layout, [int]$MultiDirs)
+  Initialize-RhBenchFs
+  $freeBefore = Get-FreeBytesForPath $Root
+  if ($Layout -eq "multi") {
+    $dirs = $MultiDirs
+    if ($dirs -lt 1) { $dirs = 50 }
+    if ($dirs -gt $Count) { $dirs = $Count }
+    if (($Count % $dirs) -ne 0) {
+      $warnings.Add("multi layout requires count divisible by -ScaleMultiDirs; using one flat directory for " + $Count)
+      $dirs = 1
+    }
+    if ($dirs -le 1) {
+      $genMs = [RhBenchFs]::MakeFlat($Root, $Count, "")
+      return [pscustomobject]@{ layout = "single"; dir = $Root; dirs = 1; per_dir = $Count; files = $Count; generate_ms = $genMs; free_before = $freeBefore; free_after = (Get-FreeBytesForPath $Root) }
+    }
+    $perDir = [int]($Count / $dirs)
+    $genMs = [RhBenchFs]::MakeTree($Root, $dirs, $perDir, "")
+    return [pscustomobject]@{ layout = "multi"; dir = $Root; dirs = $dirs; per_dir = $perDir; files = ($dirs * $perDir); generate_ms = $genMs; free_before = $freeBefore; free_after = (Get-FreeBytesForPath $Root) }
+  }
+  $genMs = [RhBenchFs]::MakeFlat($Root, $Count, "")
+  return [pscustomobject]@{ layout = "single"; dir = $Root; dirs = 1; per_dir = $Count; files = $Count; generate_ms = $genMs; free_before = $freeBefore; free_after = (Get-FreeBytesForPath $Root) }
+}
+
+function Get-ScalePaths {
+  param([string]$Root, [string]$Layout)
+  Initialize-RhBenchFs
+  if ($Layout -eq "multi") { return @([RhBenchFs]::PathsTree($Root)) }
+  return @([RhBenchFs]::Paths($Root))
+}
+
+function Remove-ScaleDataset {
+  param([string]$Root)
+  Initialize-RhBenchFs
+  if (-not (Test-Path -LiteralPath $Root)) { return 0 }
+  return [RhBenchFs]::DelTree($Root)
+}
+
+function Format-Ms([object]$Value) {
+  if ($null -eq $Value) { return "n/a" }
+  return ([string]$Value) + " ms"
+}
+
+function Format-Summary($Summary) {
+  if ($null -eq $Summary) { return "n/a" }
+  $parts = @()
+  foreach ($p in $Summary.Keys) { $parts += ([string]$p + "=" + [string]$Summary[$p]) }
+  return ($parts -join ", ")
+}
+
+function Invoke-PagedPreview {
+  # Round 3 preview protocol: batches of paths (to stay under the 8 MiB body
+  # limit), each planned through offset/limit windows. The first request of the
+  # whole run is the "first batch" (limit=ScaleFirstBatchSize); later requests
+  # ask for pages of ScalePreviewPageSize. Responses are read raw so large
+  # bodies are not parsed by PowerShell.
+  param(
+    [string]$Name, [string]$DatasetLabel, [string[]]$Paths, [string]$Pattern,
+    [string]$Layout, [int]$BatchSize, [int]$FirstBatchSize, [int]$PageSize,
+    [int]$TimeoutSec, [long]$GenerateMs = 0, [long]$DiskFreeBefore = 0,
+    [long]$DiskFreeAfterGenerate = 0, [int]$DatasetDirs = 1
+  )
+  Initialize-RhBenchFs
+  $totalPaths = $Paths.Count
+  if ($BatchSize -lt 1) { $BatchSize = 100000 }
+  $batchCount = [int][math]::Ceiling($totalPaths / $BatchSize)
+  if ($batchCount -lt 1) { $batchCount = 1 }
+  $firstBatchWall = $null; $firstBatchBytes = $null; $firstBatchBodyBytes = $null
+  $firstBatchTotal = $null; $firstBatchHasMore = $null
+  $totalResponseBytes = [long]0; $maxResponseBytes = [long]0; $requestCount = 0
+  $sumReady = 0; $sumConflict = 0; $sumError = 0; $sumUnchanged = 0; $sumSkipped = 0
+  $plannedTotal = 0
+  $ok = $true; $errorText = $null
+  $batches = @()
+  $bodyFile = Join-Path $script:RunRoot ("preview-" + $Name.Replace(":", "_").Replace("/", "_") + ".body.json")
+  $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
+  for ($b = 0; $b -lt $batchCount -and $ok; $b++) {
+    $batchStart = $b * $BatchSize
+    $batchLen = [math]::Min($BatchSize, $totalPaths - $batchStart)
+    $batchPaths = New-Object string[] $batchLen
+    [Array]::Copy($Paths, $batchStart, $batchPaths, 0, $batchLen)
+    $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $body = New-PlanBody -Paths $batchPaths -Pattern $Pattern
+    [System.IO.File]::WriteAllText($bodyFile, $body, (New-Object System.Text.UTF8Encoding($false)))
+    $buildSw.Stop()
+    $bodyBytes = (Get-Item -LiteralPath $bodyFile).Length
+    if ($bodyBytes -gt (8 * 1024 * 1024)) {
+      $warnings.Add("preview batch " + $b + " for " + $Name + " is " + $bodyBytes + " bytes (> 8 MiB Hub payload limit)")
+    }
+    $batchRequests = 0; $batchResponseBytes = [long]0; $batchWallMs = 0
+    $offset = 0
+    $limit = $FirstBatchSize
+    while ($offset -lt $batchLen) {
+      $q = "/api/v1/preview?offset=" + $offset + "&limit=" + $limit
+      $raw = Invoke-HubRawRequest -Method "POST" -PathAndQuery $q -BodyFile $bodyFile -TimeoutSec $TimeoutSec
+      $requestCount++
+      $batchRequests++
+      if (-not $raw.ok) {
+        $ok = $false
+        $errorText = "batch " + $b + " offset " + $offset + ": " + $raw.error + " http=" + [string]$raw.http_status
+        break
+      }
+      $batchWallMs += $raw.wall_ms
+      $batchResponseBytes += $raw.response_bytes
+      $totalResponseBytes += $raw.response_bytes
+      if ($raw.response_bytes -gt $maxResponseBytes) { $maxResponseBytes = $raw.response_bytes }
+      $planned = Get-JsonIntField -Text $raw.text -Name "planned"
+      if ($null -eq $planned) { $planned = 0 }
+      if ($requestCount -eq 1) {
+        $firstBatchWall = $raw.wall_ms
+        $firstBatchBytes = $raw.response_bytes
+        $firstBatchBodyBytes = $bodyBytes
+        $firstBatchTotal = Get-JsonIntField -Text $raw.text -Name "total"
+        $firstBatchHasMore = if ($raw.text -match '"has_more"\s*:\s*true') { $true } else { $false }
+      }
+      $plannedTotal += $planned
+      $sumReady += [int](Get-SummaryIntField -Text $raw.text -Name "ready")
+      $sumConflict += [int](Get-SummaryIntField -Text $raw.text -Name "conflict")
+      $sumError += [int](Get-SummaryIntField -Text $raw.text -Name "error")
+      $sumUnchanged += [int](Get-SummaryIntField -Text $raw.text -Name "unchanged")
+      $sumSkipped += [int](Get-SummaryIntField -Text $raw.text -Name "skipped")
+      if ($planned -le 0) { break }
+      $offset += $planned
+      if ($offset -lt $batchLen) { $limit = $PageSize }
+    }
+    $batches += [ordered]@{
+      index = $b
+      paths = $batchLen
+      request_bytes = $bodyBytes
+      requests = $batchRequests
+      wall_ms = $batchWallMs
+      response_bytes = $batchResponseBytes
+    }
+  }
+  $totalSw.Stop()
+  $endMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $phase = [ordered]@{
+    name = ("scale.preview:" + $Name)
+    kind = "preview_paged"
+    target = $DatasetLabel
+    layout = $Layout
+    dataset_dirs = $DatasetDirs
+    item_count = $totalPaths
+    rule = 'strip_prefix: ' + $Pattern
+    generate_ms = $GenerateMs
+    disk_free_before_bytes = $DiskFreeBefore
+    disk_free_after_generate_bytes = $DiskFreeAfterGenerate
+    batch_size = $BatchSize
+    batches = $batchCount
+    first_batch_size = $FirstBatchSize
+    page_size = $PageSize
+    first_batch_wall_ms = $firstBatchWall
+    first_batch_response_bytes = $firstBatchBytes
+    first_batch_body_bytes = $firstBatchBodyBytes
+    first_batch_total = $firstBatchTotal
+    first_batch_has_more = $firstBatchHasMore
+    total_wall_ms = [long]$totalSw.ElapsedMilliseconds
+    request_count = $requestCount
+    planned_total = $plannedTotal
+    response_bytes_total = $totalResponseBytes
+    max_response_bytes = $maxResponseBytes
+    summary = [ordered]@{ ready = $sumReady; conflict = $sumConflict; error = $sumError; unchanged = $sumUnchanged; skipped = $sumSkipped }
+    ok = $ok
+    error = $errorText
+    started_utc_ms = $startMs
+    ended_utc_ms = $endMs
+    batch_details = $batches
+    hub_memory_after = if ($script:HubAlive) { Get-ProcessMetrics $script:HubProcessId } else { $null }
+  }
+  $script:PhaseRecords.Add($phase)
+  return $phase
+}
+
+function Invoke-CliPreview {
+  param([string]$Name, [string]$TargetLabel, [string[]]$Paths, [string]$Pattern, [string]$Layout, [long]$GenerateMs = 0, [int]$TimeoutSec = 1200)
+  Initialize-RhBenchFs
+  $safe = $Name.Replace(":", "_").Replace("/", "_")
+  $pathsFile = Join-Path $script:RunRoot ("cli-paths-" + $safe + ".txt")
+  $writeSw = [System.Diagnostics.Stopwatch]::StartNew()
+  [RhBenchFs]::WriteLines($pathsFile, $Paths) | Out-Null
+  $writeSw.Stop()
+  $rulesFile = Join-Path $script:RunRoot ("cli-rules-" + $safe + ".json")
+  [System.IO.File]::WriteAllText($rulesFile, (New-RuleSetJson $Pattern), (New-Object System.Text.UTF8Encoding($false)))
+  $dataDir = Join-Path $script:RunRoot ("cli-data-" + $safe)
+  $stdoutFile = Join-Path $script:RunRoot ("cli-" + $safe + ".stdout.json")
+  $stderrFile = Join-Path $script:RunRoot ("cli-" + $safe + ".stderr.log")
+  $argList = @("--cli", "preview", "--paths-file", $pathsFile, "--rules-file", $rulesFile, "--summary", "--data-dir", $dataDir)
+  $quoted = @()
+  foreach ($a in $argList) {
+    if ($a -match '[\s"]') { $quoted += ('"' + ($a -replace '"', '\"') + '"') } else { $quoted += $a }
+  }
+  $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $proc = Start-Process -FilePath $script:HubExe -ArgumentList ($quoted -join " ") -PassThru -WindowStyle Hidden `
+    -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+  $peakWs = [long]0
+  $timedOut = $false
+  while (-not $proc.HasExited) {
+    try { $proc.Refresh(); if ($proc.WorkingSet64 -gt $peakWs) { $peakWs = [long]$proc.WorkingSet64 } } catch {}
+    if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
+      $timedOut = $true
+      try { $proc.Kill() } catch {}
+      break
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  try { $proc.WaitForExit(5000) | Out-Null } catch {}
+  $sw.Stop()
+  $endMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $exitCode = $null
+  $peakOs = [long]0
+  try { $exitCode = $proc.ExitCode } catch {}
+  try { $peakOs = [long]$proc.PeakWorkingSet64 } catch {}
+  if ($peakOs -gt $peakWs) { $peakWs = $peakOs }
+  $stdoutBytes = if (Test-Path -LiteralPath $stdoutFile) { (Get-Item -LiteralPath $stdoutFile).Length } else { 0 }
+  $stdoutText = if (Test-Path -LiteralPath $stdoutFile) { [System.IO.File]::ReadAllText($stdoutFile) } else { "" }
+  $summary = $null
+  if ($stdoutText) {
+    $summary = [ordered]@{
+      ready = (Get-SummaryIntField -Text $stdoutText -Name "ready")
+      conflict = (Get-SummaryIntField -Text $stdoutText -Name "conflict")
+      error = (Get-SummaryIntField -Text $stdoutText -Name "error")
+      unchanged = (Get-SummaryIntField -Text $stdoutText -Name "unchanged")
+      skipped = (Get-SummaryIntField -Text $stdoutText -Name "skipped")
+    }
+  }
+  $ok = (-not $timedOut) -and ($exitCode -eq 0) -and ($stdoutText -match '"ok"\s*:\s*true')
+  $phase = [ordered]@{
+    name = ("scale.cli_preview:" + $Name)
+    kind = "cli_preview_summary"
+    target = $TargetLabel
+    layout = $Layout
+    item_count = $Paths.Count
+    rule = 'strip_prefix: ' + $Pattern
+    generate_ms = $GenerateMs
+    paths_file_write_ms = [long]$writeSw.ElapsedMilliseconds
+    paths_file_bytes = if (Test-Path -LiteralPath $pathsFile) { (Get-Item -LiteralPath $pathsFile).Length } else { 0 }
+    wall_ms = [long]$sw.ElapsedMilliseconds
+    exit_code = $exitCode
+    timed_out = $timedOut
+    stdout_bytes = $stdoutBytes
+    items_omitted = if ($stdoutText -match '"items_omitted"\s*:\s*true') { $true } else { $false }
+    summary = $summary
+    peak_working_set_bytes = $peakWs
+    ok = $ok
+    error = if ($ok) { $null } else { "exit=" + [string]$exitCode + ", timed_out=" + [string]$timedOut }
+    started_utc_ms = $startMs
+    ended_utc_ms = $endMs
+  }
+  $script:PhaseRecords.Add($phase)
+  return $phase
+}
+
+function Invoke-CancelCase {
+  param([int]$Count, [string]$DatasetDir, [string]$Layout, [long]$GenerateMs, [string]$Pattern)
+  Initialize-RhBenchFs
+  $paths = Get-ScalePaths -Root $DatasetDir -Layout $Layout
+  $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
+  $body = New-PlanBody -Paths $paths -Pattern $Pattern -Async
+  $bodyFile = Join-Path $script:RunRoot ("cancel-" + $Count + ".body.json")
+  [System.IO.File]::WriteAllText($bodyFile, $body, (New-Object System.Text.UTF8Encoding($false)))
+  $buildSw.Stop()
+  $emptyBodyFile = Join-Path $script:RunRoot "empty-body.json"
+  [System.IO.File]::WriteAllText($emptyBodyFile, "{}", (New-Object System.Text.UTF8Encoding($false)))
+  $submit = Invoke-HubRawRequest -Method "POST" -PathAndQuery "/api/v1/jobs?summary=1" -BodyFile $bodyFile -TimeoutSec $SyntheticPhaseTimeoutSec
+  $jobId = $null
+  if ($submit.ok) {
+    $idMatch = [regex]::Match($submit.text, '"id"\s*:\s*"([0-9a-f]+)"')
+    if ($idMatch.Success) { $jobId = $idMatch.Groups[1].Value }
+  }
+  if (-not $jobId) {
+    $phase = [ordered]@{
+      name = ("cancel:" + $Count); kind = "cancel"; item_count = $Count; layout = $Layout
+      generate_ms = $GenerateMs; ok = $false; passed = $false
+      error = ("async submit failed: " + [string]$submit.error + " http=" + [string]$submit.http_status)
+    }
+    $script:PhaseRecords.Add($phase)
+    return $phase
+  }
+  Start-Sleep -Milliseconds $CancelDelayMs
+  $cancelStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $cancel = Invoke-HubRawRequest -Method "POST" -PathAndQuery ("/api/v1/jobs/" + $jobId + "/cancel") -BodyFile $emptyBodyFile -TimeoutSec $CancelTimeoutSec
+  $cancelEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $cancelState = $null
+  if ($cancel.ok) {
+    $stateMatch = [regex]::Match($cancel.text, '"state"\s*:\s*"([a-z_]+)"')
+    if ($stateMatch.Success) { $cancelState = $stateMatch.Groups[1].Value }
+  }
+  $terminalStates = @("succeeded", "partial", "failed", "cancelled", "undone", "undo_partial")
+  $finalText = $cancel.text
+  $finalState = $cancelState
+  $pollDeadline = [DateTime]::UtcNow.AddSeconds($CancelTimeoutSec)
+  while ($cancel.ok -and ($finalState -notin $terminalStates) -and ([DateTime]::UtcNow -lt $pollDeadline)) {
+    Start-Sleep -Milliseconds 200
+    $poll = Invoke-HubRawRequest -Method "GET" -PathAndQuery ("/api/v1/jobs/" + $jobId + "?summary=1") -TimeoutSec 60
+    if ($poll.ok) {
+      $finalText = $poll.text
+      $pollMatch = [regex]::Match($poll.text, '"state"\s*:\s*"([a-z_]+)"')
+      if ($pollMatch.Success) { $finalState = $pollMatch.Groups[1].Value }
+    }
+  }
+  $summary = [ordered]@{
+    done = (Get-SummaryIntField -Text $finalText -Name "done")
+    failed = (Get-SummaryIntField -Text $finalText -Name "failed")
+    cancelled = (Get-SummaryIntField -Text $finalText -Name "cancelled")
+    pending = (Get-SummaryIntField -Text $finalText -Name "pending")
+    unchanged = (Get-SummaryIntField -Text $finalText -Name "unchanged")
+    skipped = (Get-SummaryIntField -Text $finalText -Name "skipped")
+  }
+  $cancelWithin2s = ($cancel.ok -and ($cancel.wall_ms -le 2000))
+  $cancelUnder1mb = ($cancel.ok -and ($cancel.response_bytes -lt (1024 * 1024)))
+  $cancelItemsOmitted = if ($cancel.text -match '"items_omitted"\s*:\s*true') { $true } else { $false }
+  $finalCancelled = ($finalState -eq "cancelled")
+  $passed = ($cancelWithin2s -and $cancelUnder1mb -and $finalCancelled)
+  $fullCompare = $null
+  if ($CancelFullCompare) {
+    $fullStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $full = Invoke-HubRawRequest -Method "GET" -PathAndQuery ("/api/v1/jobs/" + $jobId + "?summary=0") -TimeoutSec $CancelTimeoutSec
+    $fullEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $fullCompare = [ordered]@{
+      wall_ms = $full.wall_ms
+      response_bytes = $full.response_bytes
+      http_status = $full.http_status
+      ok = $full.ok
+      error = $full.error
+      elapsed_ms = ($fullEnd - $fullStart)
+      note = "GET /jobs/{id}?summary=0 returns the legacy full job payload (all items); it is the size/time the cancel response used to carry."
+    }
+  }
+  $phase = [ordered]@{
+    name = ("cancel:" + $Count)
+    kind = "cancel"
+    target = ("synthetic:cancel-" + $Count)
+    layout = $Layout
+    item_count = $Count
+    rule = 'strip_prefix: ' + $Pattern
+    job_id = $jobId
+    generate_ms = $GenerateMs
+    request_build_ms = [long]$buildSw.ElapsedMilliseconds
+    request_bytes = (Get-Item -LiteralPath $bodyFile).Length
+    submit_wall_ms = $submit.wall_ms
+    submit_response_bytes = $submit.response_bytes
+    submit_items_omitted = if ($submit.text -match '"items_omitted"\s*:\s*true') { $true } else { $false }
+    cancel_delay_ms = $CancelDelayMs
+    cancel_wall_ms = $cancel.wall_ms
+    cancel_response_bytes = $cancel.response_bytes
+    cancel_http_status = $cancel.http_status
+    cancel_state = $cancelState
+    cancel_items_omitted = $cancelItemsOmitted
+    cancel_item_count = (Get-JsonIntField -Text $cancel.text -Name "item_count")
+    final_state = $finalState
+    summary = $summary
+    cancel_within_2s = $cancelWithin2s
+    cancel_response_under_1mb = $cancelUnder1mb
+    final_cancelled = $finalCancelled
+    passed = $passed
+    full_response_compare = $fullCompare
+    started_utc_ms = $cancelStart
+    ended_utc_ms = $cancelEnd
+    error = $cancel.error
+    hub_memory_after = if ($script:HubAlive) { Get-ProcessMetrics $script:HubProcessId } else { $null }
+  }
+  $script:PhaseRecords.Add($phase)
+  return $phase
 }
 
 function New-SyntheticFiles {
@@ -1643,188 +2128,226 @@ if ($SkipSynthetic) {
 }
 
 # ---------------------------------------------------------------------------
-# 4b. Large-list preview scale benchmark (preview only) and async cancel
+# 4b. Round 3: paged/first-batch preview scale, CLI preview, Hub scan, cancel
+#     summary and 1M synthetic path-list stress
 # ---------------------------------------------------------------------------
 
 $scalePreviews = @()
+$cliPreviews = @()
+$scaleScans = @()
 $cancelTests = @()
+$pathStress = @()
 $scalePattern = '^[0-9]{5,6}-'
-
-if ($script:HubAlive -and -not [string]::IsNullOrWhiteSpace($ScalePreviewCounts)) {
-  Write-Step "Large-list preview scale benchmark (preview only)"
-  $scaleCounts = @($ScalePreviewCounts -split '[,\s;]+' | Where-Object { $_ -match '^\d+$' } |
+$scaleCounts = @($ScalePreviewCounts -split '[,\s;]+' | Where-Object { $_ -match '^\d+$' } |
+                  ForEach-Object { [int]$_ } | Sort-Object -Unique)
+$cancelCounts = @()
+if (-not [string]::IsNullOrWhiteSpace($CancelTestCounts)) {
+  $cancelCounts = @($CancelTestCounts -split '[,\s;]+' | Where-Object { $_ -match '^\d+$' } |
                     ForEach-Object { [int]$_ } | Sort-Object -Unique)
-  foreach ($count in $scaleCounts) {
+} elseif ($CancelTestCount -gt 0) {
+  $cancelCounts = @([int]$CancelTestCount)
+}
+$scaleLayout = if ($ScaleLayout -eq "multi") { "multi" } else { "single" }
+
+if ($script:HubAlive -and (($scaleCounts.Count + $cancelCounts.Count) -gt 0)) {
+  Initialize-RhBenchFs
+  Write-Step "Large-list paged preview / CLI preview / cancel summary benchmark"
+  $allCounts = @(@($scaleCounts) + @($cancelCounts) | Sort-Object -Unique)
+  foreach ($count in $allCounts) {
     if (-not $script:HubAlive) { break }
+    $wantPreview = $scaleCounts -contains $count
+    $wantCancel = $cancelCounts -contains $count
     $datasetDir = Join-Path $script:SynthRoot ("scale-" + $count)
-    Write-Host ("Generating " + $count + " files for preview scale in " + $datasetDir + " ...")
-    $genMs = New-SyntheticFiles -Directory $datasetDir -Count $count
-    $paths = @([System.IO.Directory]::GetFiles($datasetDir) | Sort-Object)
-    $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $body = New-PlanBody -Paths $paths -Pattern $scalePattern
-    $bodyFile = Join-Path $script:RunRoot ("scale-" + $count + ".body.json")
-    [System.IO.File]::WriteAllText($bodyFile, $body, (New-Object System.Text.UTF8Encoding($false)))
-    $buildSw.Stop()
-    $bodyBytes = (Get-Item -LiteralPath $bodyFile).Length
-    if ($bodyBytes -gt (8 * 1024 * 1024)) {
-      $warnings.Add("scale preview body for " + $count + " items is " + $bodyBytes + " bytes, above the Hub 8 MiB payload limit; use a short -SyntheticRoot so paths stay short")
-    }
-    $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $raw = Invoke-HubRawRequest -Method "POST" -PathAndQuery "/api/v1/preview" -BodyFile $bodyFile -TimeoutSec $SyntheticPhaseTimeoutSec
-    $endMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $summary = $null
-    if ($raw.ok) {
-      $summary = [ordered]@{
-        ready = (Get-JsonIntField -Text $raw.text -Name "ready")
-        conflict = (Get-JsonIntField -Text $raw.text -Name "conflict")
-        error = (Get-JsonIntField -Text $raw.text -Name "error")
-        unchanged = (Get-JsonIntField -Text $raw.text -Name "unchanged")
-        skipped = (Get-JsonIntField -Text $raw.text -Name "skipped")
+    Write-Host ("Generating " + $count + " files (layout=" + $scaleLayout + ") in " + $datasetDir + " ...")
+    $ds = New-ScaleDataset -Root $datasetDir -Count $count -Layout $scaleLayout -MultiDirs $ScaleMultiDirs
+    Write-Host ("Generated " + $ds.files + " files in " + $ds.generate_ms + " ms (dirs=" + $ds.dirs +
+                ", free " + (Fmt-Bytes ([double]$ds.free_before)) + " -> " + (Fmt-Bytes ([double]$ds.free_after)) + ")")
+    $paths = @(Get-ScalePaths -Root $datasetDir -Layout $ds.layout)
+    $genMs = [long]$ds.generate_ms
+    $diskUsed = if ($null -ne $ds.free_before -and $null -ne $ds.free_after) { [long]($ds.free_before - $ds.free_after) } else { $null }
+
+    if ($wantPreview) {
+      # 8 MiB payload probe: send the whole path list as one body when it is
+      # larger than the Hub limit; records the rejection that forces batching.
+      $probe = $null
+      if ($count -ge 200000) {
+        $probeBody = New-PlanBody -Paths $paths -Pattern $scalePattern
+        $probeFile = Join-Path $script:RunRoot ("payload-probe-" + $count + ".body.json")
+        [System.IO.File]::WriteAllText($probeFile, $probeBody, (New-Object System.Text.UTF8Encoding($false)))
+        $probeBytes = (Get-Item -LiteralPath $probeFile).Length
+        $probeRaw = Invoke-HubRawRequest -Method "POST" -PathAndQuery "/api/v1/preview" -BodyFile $probeFile -TimeoutSec 120
+        $probe = [ordered]@{
+          request_bytes = $probeBytes
+          ok = $probeRaw.ok
+          http_status = $probeRaw.http_status
+          wall_ms = $probeRaw.wall_ms
+          error = $probeRaw.error
+          note = "single preview request carrying the full path list; the Hub payload limit is 8 MiB (and ParseRequest caps paths at 100000), so this is rejected and the client must batch/paginate."
+        }
+        try { Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue } catch {}
+        Write-Host ("payload probe " + $count + ": body=" + (Fmt-Bytes ([double]$probeBytes)) + ", ok=" + [string]$probe.ok +
+                    ", http=" + [string]$probe.http_status + ", error=" + [string]$probe.error)
+      }
+      $paged = Invoke-PagedPreview -Name ([string]$count) -DatasetLabel ("synthetic:scale-" + $count) -Paths $paths -Pattern $scalePattern -Layout $ds.layout -BatchSize $ScaleBatchSize -FirstBatchSize $ScaleFirstBatchSize -PageSize $ScalePreviewPageSize -TimeoutSec $SyntheticPhaseTimeoutSec -GenerateMs $genMs -DiskFreeBefore ([long]$ds.free_before) -DiskFreeAfterGenerate ([long]$ds.free_after) -DatasetDirs $ds.dirs
+      $paged["disk_used_bytes"] = $diskUsed
+      $paged["payload_limit_probe"] = $probe
+      $scalePreviews += $paged
+      if ($paged.ok) {
+        Write-Host ("paged preview " + $count + ": first_batch=" + [string]$paged.first_batch_wall_ms + " ms, total=" + [string]$paged.total_wall_ms +
+                    " ms, requests=" + [string]$paged.request_count + ", response_total=" + (Fmt-Bytes ([double]$paged.response_bytes_total)) +
+                    ", summary=" + (Format-Summary $paged.summary))
+      } else {
+        $errors.Add("paged preview failed for " + $count + ": " + [string]$paged.error)
+        Write-Host ("paged preview failed for " + $count + ": " + [string]$paged.error)
+      }
+      # Hub recursive scan over the same dataset (bounded by -ScaleScanLimit).
+      $scanQuery = "/api/v1/fs/scan?path=" + [uri]::EscapeDataString($datasetDir) + "&recursive=1&include_files=1&include_dirs=1&limit=" + $ScaleScanLimit
+      $scanRes = Invoke-HubGetPhase -Name ("scale.scan:" + $count) -Kind "fs_scan" -QueryPath $scanQuery -TargetPath ("synthetic:scale-" + $count) -TimeoutSec 300
+      $scanRes.phase["dataset_dirs"] = $ds.dirs
+      $scanRes.phase["layout"] = $ds.layout
+      $scanRes.phase["generate_ms"] = $genMs
+      $scanRes.phase["disk_used_bytes"] = $diskUsed
+      $scaleScans += $scanRes.phase
+      if ($scanRes.ok) {
+        Write-Host ("Hub scan " + $count + " (limit " + $ScaleScanLimit + "): entries=" + [string]$scanRes.phase.entry_count +
+                    " has_more=" + [string]$scanRes.phase.has_more + " elapsed=" + [string]$scanRes.phase.elapsed_ms + " ms")
+      } else {
+        $errors.Add("Hub scale scan failed for " + $count + ": " + $scanRes.error)
+      }
+      if ($ScaleCliPreview) {
+        $cli = Invoke-CliPreview -Name ([string]$count) -TargetLabel ("synthetic:scale-" + $count) -Paths $paths -Pattern $scalePattern -Layout $ds.layout -GenerateMs $genMs -TimeoutSec 1800
+        $cli["disk_used_bytes"] = $diskUsed
+        $cliPreviews += $cli
+        if ($cli.ok) {
+          Write-Host ("CLI preview " + $count + ": wall=" + [string]$cli.wall_ms + " ms, peak_ws=" + (Fmt-Bytes ([double]$cli.peak_working_set_bytes)) +
+                      ", stdout=" + (Fmt-Bytes ([double]$cli.stdout_bytes)) + ", summary=" + (Format-Summary $cli.summary))
+        } else {
+          $errors.Add("CLI preview failed for " + $count + ": " + [string]$cli.error)
+        }
       }
     }
-    $phase = [ordered]@{
-      name = ("scale.preview:" + $count)
-      kind = "preview_plan"
-      target = ("synthetic:scale-" + $count)
-      item_count = $count
-      rule = 'strip_prefix: ' + $scalePattern
-      generate_ms = $genMs
-      request_build_ms = [long]$buildSw.ElapsedMilliseconds
-      request_bytes = $bodyBytes
-      started_utc_ms = $startMs
-      ended_utc_ms = $endMs
-      elapsed_ms = ($endMs - $startMs)
-      http_ms = $raw.wall_ms
-      response_bytes = $raw.response_bytes
-      ok = $raw.ok
-      http_status = $raw.http_status
-      error = $raw.error
-      timed_out = [bool]$raw.timed_out
-      summary = $summary
-      hub_memory_after = if ($script:HubAlive) { Get-ProcessMetrics $script:HubProcessId } else { $null }
-    }
-    $script:PhaseRecords.Add($phase)
-    $scalePreviews += $phase
-    if ($raw.ok -and $summary -and ($summary.error -eq 0) -and (($summary.ready + $summary.unchanged) -eq $count)) {
-      Write-Host ("scale preview " + $count + ": wall=" + $raw.wall_ms + " ms, response=" +
-                  (Fmt-Bytes ([double]$raw.response_bytes)) + ", ready=" + $summary.ready)
-    } else {
-      $detail = "http=" + [string]$raw.http_status + ", bytes=" + [string]$raw.response_bytes +
-                ", error=" + [string]$raw.error + ", summary=" +
-                $(if ($summary) { (@($summary.Keys | ForEach-Object { [string]$_ + "=" + [string]$summary[$_] }) -join ",") } else { "n/a" })
-      $errors.Add("scale preview failed for " + $count + ": " + $detail)
-      Write-Host ("scale preview failed for " + $count + ": " + $detail)
+    if ($wantCancel) {
+      $cancel = Invoke-CancelCase -Count $count -DatasetDir $datasetDir -Layout $ds.layout -GenerateMs $genMs -Pattern $scalePattern
+      $cancelTests += $cancel
+      if ($cancel.Contains("cancel_wall_ms")) {
+        Write-Host ("cancel " + $count + ": response=" + [string]$cancel.cancel_wall_ms + " ms, bytes=" + [string]$cancel.cancel_response_bytes +
+                    ", state=" + [string]$cancel.cancel_state + ", final=" + [string]$cancel.final_state +
+                    ", summary=" + (Format-Summary $cancel.summary) + ", passed=" + [string]$cancel.passed)
+        if ($cancel.full_response_compare) {
+          Write-Host ("  legacy full job response: " + [string]$cancel.full_response_compare.wall_ms + " ms, " +
+                      (Fmt-Bytes ([double]$cancel.full_response_compare.response_bytes)))
+        }
+      }
+      if (-not $cancel.passed) {
+        $errors.Add("cancel test for " + $count + " failed: cancel_within_2s=" + [string]$cancel.cancel_within_2s +
+                    ", under_1mb=" + [string]$cancel.cancel_response_under_1mb + ", final_state=" + [string]$cancel.final_state)
+      }
     }
     if (-not $KeepSynthetic) {
-      try { Remove-Item -LiteralPath $datasetDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+      $delSw = [System.Diagnostics.Stopwatch]::StartNew()
+      $delMs = Remove-ScaleDataset -Root $datasetDir
+      $delSw.Stop()
+      Write-Host ("Removed " + $count + " synthetic files in " + [string]$delMs + " ms")
     }
   }
-} elseif (-not [string]::IsNullOrWhiteSpace($ScalePreviewCounts)) {
-  $warnings.Add("scale preview counts were requested but the dedicated Hub is not alive")
+} elseif (($scaleCounts.Count + $cancelCounts.Count) -gt 0) {
+  $warnings.Add("scale/cancel counts were requested but the dedicated Hub is not alive")
 }
 
-if ($script:HubAlive -and $CancelTestCount -gt 0) {
-  Write-Step "Async cancel responsiveness benchmark"
-  $count = $CancelTestCount
-  $datasetDir = Join-Path $script:SynthRoot ("cancel-" + $count)
-  Write-Host ("Generating " + $count + " files for cancel test in " + $datasetDir + " ...")
-  $genMs = New-SyntheticFiles -Directory $datasetDir -Count $count
-  $paths = @([System.IO.Directory]::GetFiles($datasetDir) | Sort-Object)
-  $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
-  $body = New-PlanBody -Paths $paths -Pattern $scalePattern -Async
-  $bodyFile = Join-Path $script:RunRoot ("cancel-" + $count + ".body.json")
-  [System.IO.File]::WriteAllText($bodyFile, $body, (New-Object System.Text.UTF8Encoding($false)))
-  $buildSw.Stop()
-  $emptyBodyFile = Join-Path $script:RunRoot "empty-body.json"
-  [System.IO.File]::WriteAllText($emptyBodyFile, "{}", (New-Object System.Text.UTF8Encoding($false)))
+# ---------------------------------------------------------------------------
+# 4c. Synthetic path-list stress (non-existent paths, no files created).
+#     The Hub caps one request at 100000 paths and 8 MiB, so a 1M path list is
+#     measured as batches (100k for CLI/HTTP); this isolates parse + plan +
+#     memory scaling without creating 1M files.
+# ---------------------------------------------------------------------------
 
-  $submit = Invoke-HubRawRequest -Method "POST" -PathAndQuery "/api/v1/jobs" -BodyFile $bodyFile -TimeoutSec $SyntheticPhaseTimeoutSec
-  $jobId = $null
-  if ($submit.ok) {
-    $idMatch = [regex]::Match($submit.text, '"id"\s*:\s*"([0-9a-f]+)"')
-    if ($idMatch.Success) { $jobId = $idMatch.Groups[1].Value }
+if ($script:HubAlive -and $ScalePathStress) {
+  Write-Step "Synthetic path-list stress (non-existent paths)"
+  $stressBase = if ($PathStressRoot) { $PathStressRoot } else { Join-Path $script:SynthRoot "missing" }
+  $stressBase = [System.IO.Path]::GetFullPath($stressBase).TrimEnd('\')
+  if (Test-PathUnderRoot $stressBase $script:BenchRoot) {
+    $warnings.Add("PathStressRoot overlapped the read-only bench root; using the synthetic root instead")
+    $stressBase = [System.IO.Path]::GetFullPath((Join-Path $script:SynthRoot "missing")).TrimEnd('\')
   }
-  if (-not $jobId) {
-    $errors.Add("cancel test could not submit an async job: " + $submit.error)
-    $cancelTests += [ordered]@{
-      name = ("cancel:" + $count); item_count = $count; ok = $false
-      error = ("async submit failed: " + $submit.error); passed = $false
+  $stressCount = $PathStressCount
+  Write-Host ("Building " + $stressCount + " non-existent paths under " + $stressBase + " ...")
+  $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
+  $stressPaths = New-Object string[] $stressCount
+  for ($i = 1; $i -le $stressCount; $i++) {
+    $stressPaths[$i - 1] = $stressBase + "\" + ("{0:D6}-item-{0:D6}.txt" -f $i)
+  }
+  $buildSw.Stop()
+  $buildMs = [long]$buildSw.ElapsedMilliseconds
+  Write-Host ("Path list built in " + $buildMs + " ms")
+  $stressLabel = "synthetic-missing:" + $stressCount
+  $stressBatch = 100000
+  $stressBatchCount = [int][math]::Ceiling($stressCount / $stressBatch)
+
+  # CLI: one invocation per batch (the 100000-path cap forbids a single 1M call).
+  $cliTotalWall = [long]0; $cliPeakWs = [long]0; $cliStdoutBytes = [long]0
+  $cliReady = 0; $cliConflict = 0; $cliError = 0; $cliUnchanged = 0; $cliSkipped = 0
+  $cliOk = $true; $cliErrorText = $null; $cliBatches = @()
+  for ($b = 0; $b -lt $stressBatchCount; $b++) {
+    $batchStart = $b * $stressBatch
+    $batchLen = [math]::Min($stressBatch, $stressCount - $batchStart)
+    $batchPaths = New-Object string[] $batchLen
+    [Array]::Copy($stressPaths, $batchStart, $batchPaths, 0, $batchLen)
+    $one = Invoke-CliPreview -Name ("stress-" + $stressCount + "-b" + $b) -TargetLabel $stressLabel -Paths $batchPaths -Pattern $scalePattern -Layout "missing" -GenerateMs $buildMs -TimeoutSec 1800
+    $cliBatches += $one
+    $cliTotalWall += [long]$one.wall_ms
+    if ($one.peak_working_set_bytes -gt $cliPeakWs) { $cliPeakWs = [long]$one.peak_working_set_bytes }
+    $cliStdoutBytes += [long]$one.stdout_bytes
+    if ($one.summary) {
+      $cliReady += [int]$one.summary.ready
+      $cliConflict += [int]$one.summary.conflict
+      $cliError += [int]$one.summary.error
+      $cliUnchanged += [int]$one.summary.unchanged
+      $cliSkipped += [int]$one.summary.skipped
     }
+    if (-not $one.ok) { $cliOk = $false; $cliErrorText = "batch " + $b + ": " + [string]$one.error }
+    if ($b -eq 0) {
+      Write-Host ("stress CLI batch 0 (" + $batchLen + " paths): wall=" + [string]$one.wall_ms + " ms, peak_ws=" +
+                  (Fmt-Bytes ([double]$one.peak_working_set_bytes)) + ", summary=" + (Format-Summary $one.summary))
+    }
+  }
+  $cliPhase = [ordered]@{
+    name = ("stress.cli:" + $stressCount)
+    kind = "path_stress_cli"
+    target = $stressLabel
+    layout = "missing"
+    item_count = $stressCount
+    batches = $stressBatchCount
+    batch_size = $stressBatch
+    path_build_ms = $buildMs
+    wall_ms = $cliTotalWall
+    peak_working_set_bytes = $cliPeakWs
+    stdout_bytes = $cliStdoutBytes
+    summary = [ordered]@{ ready = $cliReady; conflict = $cliConflict; error = $cliError; unchanged = $cliUnchanged; skipped = $cliSkipped }
+    ok = $cliOk
+    error = $cliErrorText
+    note = "non-existent paths: measures JSON request build/parse + per-item failed identity checks + plan memory; no directory scan. 1M paths need 10 x 100k invocations because ParseRequest caps one request at 100000 paths."
+    batches_detail = $cliBatches
+  }
+  $pathStress += $cliPhase
+  if ($cliOk) {
+    Write-Host ("stress CLI " + $stressCount + ": total_wall=" + $cliTotalWall + " ms (" + $stressBatchCount + " batches), peak_ws=" +
+                (Fmt-Bytes ([double]$cliPeakWs)) + ", summary=" + (Format-Summary $cliPhase.summary))
   } else {
-    Start-Sleep -Milliseconds $CancelDelayMs
-    $cancelStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $cancel = Invoke-HubRawRequest -Method "POST" -PathAndQuery ("/api/v1/jobs/" + $jobId + "/cancel") -BodyFile $emptyBodyFile -TimeoutSec $CancelTimeoutSec
-    $cancelEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $cancelState = $null
-    if ($cancel.ok) {
-      $stateMatch = [regex]::Match($cancel.text, '"state"\s*:\s*"([a-z_]+)"')
-      if ($stateMatch.Success) { $cancelState = $stateMatch.Groups[1].Value }
-    }
-    $terminalStates = @("succeeded", "partial", "failed", "cancelled", "undone", "undo_partial")
-    $finalText = $cancel.text
-    $finalState = $cancelState
-    $pollDeadline = [DateTime]::UtcNow.AddSeconds($CancelTimeoutSec)
-    while ($cancel.ok -and ($finalState -notin $terminalStates) -and ([DateTime]::UtcNow -lt $pollDeadline)) {
-      Start-Sleep -Milliseconds 200
-      $poll = Invoke-HubRawRequest -Method "GET" -PathAndQuery ("/api/v1/jobs/" + $jobId) -TimeoutSec 60
-      if ($poll.ok) {
-        $finalText = $poll.text
-        $pollMatch = [regex]::Match($poll.text, '"state"\s*:\s*"([a-z_]+)"')
-        if ($pollMatch.Success) { $finalState = $pollMatch.Groups[1].Value }
-      }
-    }
-    $summary = [ordered]@{
-      done = (Get-SummaryIntField -Text $finalText -Name "done")
-      failed = (Get-SummaryIntField -Text $finalText -Name "failed")
-      cancelled = (Get-SummaryIntField -Text $finalText -Name "cancelled")
-      pending = (Get-SummaryIntField -Text $finalText -Name "pending")
-      unchanged = (Get-SummaryIntField -Text $finalText -Name "unchanged")
-      skipped = (Get-SummaryIntField -Text $finalText -Name "skipped")
-    }
-    $cancelWithin2s = ($cancel.ok -and ($cancel.wall_ms -le 2000))
-    $finalCancelled = ($finalState -eq "cancelled")
-    $passed = ($cancelWithin2s -and $finalCancelled)
-    $phase = [ordered]@{
-      name = ("cancel:" + $count)
-      kind = "cancel"
-      target = ("synthetic:cancel-" + $count)
-      item_count = $count
-      rule = 'strip_prefix: ' + $scalePattern
-      job_id = $jobId
-      generate_ms = $genMs
-      request_build_ms = [long]$buildSw.ElapsedMilliseconds
-      submit_wall_ms = $submit.wall_ms
-      submit_response_bytes = $submit.response_bytes
-      cancel_delay_ms = $CancelDelayMs
-      cancel_wall_ms = $cancel.wall_ms
-      cancel_response_bytes = $cancel.response_bytes
-      cancel_http_status = $cancel.http_status
-      cancel_state = $cancelState
-      final_state = $finalState
-      summary = $summary
-      cancel_within_2s = $cancelWithin2s
-      final_cancelled = $finalCancelled
-      passed = $passed
-      started_utc_ms = $cancelStart
-      ended_utc_ms = $cancelEnd
-      error = $cancel.error
-      hub_memory_after = if ($script:HubAlive) { Get-ProcessMetrics $script:HubProcessId } else { $null }
-    }
-    $script:PhaseRecords.Add($phase)
-    $cancelTests += $phase
-    $summaryText = (@($summary.Keys | ForEach-Object { [string]$_ + "=" + [string]$summary[$_] }) -join ", ")
-    Write-Host ("cancel " + $count + ": response=" + $cancel.wall_ms + " ms, response_bytes=" +
-                $cancel.response_bytes + ", cancel_state=" + $cancelState + ", final_state=" + $finalState +
-                ", summary=" + $summaryText)
-    if (-not $passed) {
-      $errors.Add("cancel test for " + $count + " failed: cancel_within_2s=" + $cancelWithin2s + ", final_state=" + $finalState)
-    }
+    $errors.Add("path stress CLI failed: " + [string]$cliErrorText)
   }
-  if (-not $KeepSynthetic) {
-    try { Remove-Item -LiteralPath $datasetDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+
+  # HTTP: paged preview over 100k-path batches (each body under the 8 MiB limit).
+  $paged = Invoke-PagedPreview -Name ("stress-" + $stressCount) -DatasetLabel $stressLabel -Paths $stressPaths -Pattern $scalePattern -Layout "missing" -BatchSize $stressBatch -FirstBatchSize $ScaleFirstBatchSize -PageSize 25000 -TimeoutSec 900 -GenerateMs $buildMs -DatasetDirs 0
+  $paged["kind"] = "path_stress_http_paged"
+  $paged["note"] = "1M non-existent paths via HTTP: 10 batches x 100k paths (under 100000-path cap and 8 MiB body limit), each planned through offset/limit pages (first batch 300 rows, then 25000-row pages)."
+  $pathStress += $paged
+  if ($paged.ok) {
+    Write-Host ("stress HTTP paged " + $stressCount + ": first_batch=" + [string]$paged.first_batch_wall_ms + " ms, total=" + [string]$paged.total_wall_ms +
+                " ms, requests=" + [string]$paged.request_count + ", response_total=" + (Fmt-Bytes ([double]$paged.response_bytes_total)) +
+                ", summary=" + (Format-Summary $paged.summary))
+  } else {
+    $errors.Add("path stress HTTP failed: " + [string]$paged.error)
   }
-} elseif ($CancelTestCount -gt 0) {
-  $warnings.Add("cancel test was requested but the dedicated Hub is not alive")
 }
 
 $hubMetricsEnd = $null
@@ -1911,8 +2434,20 @@ $parameters = [ordered]@{
   synthetic_phase_timeout_s = $SyntheticPhaseTimeoutSec
   scale_preview_counts = @($ScalePreviewCounts -split '[,\s;]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } | Sort-Object -Unique)
   cancel_test_count = $CancelTestCount
+  cancel_test_counts = @($cancelCounts)
   cancel_delay_ms = $CancelDelayMs
   cancel_timeout_s = $CancelTimeoutSec
+  cancel_full_compare = [bool]$CancelFullCompare
+  scale_layout = $scaleLayout
+  scale_multi_dirs = $ScaleMultiDirs
+  scale_batch_size = $ScaleBatchSize
+  scale_first_batch_size = $ScaleFirstBatchSize
+  scale_preview_page_size = $ScalePreviewPageSize
+  scale_scan_limit = $ScaleScanLimit
+  scale_cli_preview = [bool]$ScaleCliPreview
+  scale_path_stress = [bool]$ScalePathStress
+  path_stress_count = $PathStressCount
+  path_stress_root = $PathStressRoot
   skip_hub = [bool]$SkipHub
   skip_read_only = [bool]$SkipReadOnly
   skip_synthetic = [bool]$SkipSynthetic
@@ -1962,9 +2497,12 @@ $commands = [ordered]@{
     'POST /api/v1/jobs/{id}/undo (synthetic jobs only)'
   )
   scale_and_cancel_endpoints = @(
-    'POST /api/v1/preview (large synthetic path list; response read raw)',
-    'POST /api/v1/jobs with async:true (cancel test)',
-    'POST /api/v1/jobs/{id}/cancel (cancel test)'
+    'POST /api/v1/preview?offset=<n>&limit=<n> (paged/first-batch preview; response read raw)',
+    'GET /api/v1/fs/scan?path=<synthetic-dataset>&recursive=1&include_files=1&include_dirs=1&limit=<n>',
+    'rh-hub.exe --cli preview --paths-file <file> --rules-file <file> --summary --data-dir <temp>',
+    'POST /api/v1/jobs?summary=1 with async:true (cancel test; compact submit response)',
+    'POST /api/v1/jobs/{id}/cancel (compact summary response by default; ?summary=0 = legacy full job)',
+    'GET /api/v1/jobs/{id}?summary=1 (compact polling) and ?summary=0 (legacy full job)'
   )
   auth_note = "Requests carry X-RH-Token read from the served page meta tag; the token is never written to artifacts."
 }
@@ -1980,7 +2518,10 @@ $report = [ordered]@{
   read_only_benchmark = $readOnly
   execution_benchmark = $execution
   scale_previews = @($scalePreviews)
+  cli_previews = @($cliPreviews)
+  scale_scans = @($scaleScans)
   cancel_tests = @($cancelTests)
+  path_stress = @($pathStress)
   phases = $script:PhaseRecords.ToArray()
   commands = $commands
   errors = $errors.ToArray()
@@ -2018,18 +2559,6 @@ function New-MdTable {
     $lines.Add("| " + ($cells -join " | ") + " |")
   }
   return ($lines -join "`n")
-}
-
-function Format-Ms([object]$Value) {
-  if ($null -eq $Value) { return "n/a" }
-  return ([string]$Value) + " ms"
-}
-
-function Format-Summary($Summary) {
-  if ($null -eq $Summary) { return "n/a" }
-  $parts = @()
-  foreach ($p in $Summary.Keys) { $parts += ([string]$p + "=" + [string]$Summary[$p]) }
-  return ($parts -join ", ")
 }
 
 $md = New-Object System.Collections.Generic.List[string]
@@ -2271,52 +2800,129 @@ if (-not $execution.performed) {
   }
 }
 
-$md.Add("## 4. Large-list preview scale and async cancel")
+$md.Add("## 4. Large-list paged preview, CLI preview, cancel summary and path stress (round 3)")
 $md.Add("")
 if (@($scalePreviews).Count -eq 0) {
   $md.Add("No large-list preview scale phases were executed.")
 } else {
-  $md.Add("Preview-only runs on synthetic flat directories. The request body is built client-side and sent as one ``POST /api/v1/preview``; the response is read raw (no full PowerShell JSON parse) so timings reflect HTTP + Hub planning/serialization rather than client parsing.")
+  $md.Add("Preview-only runs on synthetic directories. Round 3 uses the paged preview protocol: each batch of paths (``-ScaleBatchSize``, default 100000, kept under the Hub's 100000-path cap and 8 MiB body limit) is planned through ``POST /api/v1/preview?offset=<n>&limit=<n>``. The first request asks for ``limit=<ScaleFirstBatchSize>`` rows (first batch); later requests fetch ``<ScalePreviewPageSize>``-row pages. Responses are read raw (no full PowerShell JSON parse). ``First batch`` is the wall time of the first request; ``Total`` sums all requests for the dataset.")
   $md.Add("")
   $spRows = @()
   foreach ($p in @($scalePreviews)) {
     $spRows += ,@(
       [string]$p.item_count,
+      [string]$p.layout,
       (Format-Ms $p.generate_ms),
-      (Format-Ms $p.request_build_ms),
-      (Fmt-Bytes ([double]$p.request_bytes)),
-      (Format-Ms $p.elapsed_ms),
-      (Format-Ms $p.http_ms),
-      (Fmt-Bytes ([double]$p.response_bytes)),
+      (Fmt-Bytes ([double]$p.disk_used_bytes)),
+      (Format-Ms $p.first_batch_wall_ms),
+      (Fmt-Bytes ([double]$p.first_batch_response_bytes)),
+      (Format-Ms $p.total_wall_ms),
+      [string]$p.request_count,
+      (Fmt-Bytes ([double]$p.response_bytes_total)),
+      (Fmt-Bytes ([double]$p.max_response_bytes)),
       (Format-Summary $p.summary),
       $(if ($p.Contains("hub_ws_sampled_peak_bytes") -and $p.hub_ws_sampled_peak_bytes) { Fmt-Bytes $p.hub_ws_sampled_peak_bytes } else { "n/a" }),
       [string]$p.ok
     )
   }
-  $md.Add((New-MdTable -Headers @("Items", "Generate", "Body build", "Request", "Elapsed", "HTTP", "Response", "Summary", "Hub WS peak (sampled)", "OK") -Rows $spRows))
+  $md.Add((New-MdTable -Headers @("Paths", "Layout", "Generate", "Disk used", "First batch", "First batch resp", "Total wall", "Requests", "Resp total", "Max resp", "Summary", "Hub WS peak (sampled)", "OK") -Rows $spRows))
+  $md.Add("")
+  foreach ($p in @($scalePreviews)) {
+    if ($p.Contains("payload_limit_probe") -and $p.payload_limit_probe) {
+      $pr = $p.payload_limit_probe
+      $md.Add("- 8 MiB payload probe for " + [string]$p.item_count + " paths: single request body " + (Fmt-Bytes ([double]$pr.request_bytes)) + " -> ok=" + [string]$pr.ok + ", HTTP " + [string]$pr.http_status + " (" + [string]$pr.error + "). Batching/paging is required above the 8 MiB / 100000-path limits.")
+    }
+  }
+  $md.Add("")
+}
+if (@($scaleScans).Count -gt 0) {
+  $scRows = @()
+  foreach ($s in @($scaleScans)) {
+    $scRows += ,@(
+      [string]$s.target,
+      [string]$s.entry_count,
+      [string]$s.files,
+      [string]$s.directories,
+      [string]$s.has_more,
+      (Format-Ms $s.elapsed_ms),
+      (Fmt-Bytes ([double]$s.response_bytes)),
+      $(if ($s.Contains("hub_ws_sampled_peak_bytes") -and $s.hub_ws_sampled_peak_bytes) { Fmt-Bytes $s.hub_ws_sampled_peak_bytes } else { "n/a" }),
+      [string]$s.ok
+    )
+  }
+  $md.Add("Hub recursive scan over the synthetic datasets (``GET /api/v1/fs/scan``, bounded by ``-ScaleScanLimit``):")
+  $md.Add("")
+  $md.Add((New-MdTable -Headers @("Target", "Entries", "Files", "Dirs", "has_more", "Elapsed", "Response", "Hub WS peak (sampled)", "OK") -Rows $scRows))
+  $md.Add("")
+}
+if (@($cliPreviews).Count -gt 0) {
+  $clRows = @()
+  foreach ($c in @($cliPreviews)) {
+    $clRows += ,@(
+      [string]$c.item_count,
+      [string]$c.layout,
+      (Format-Ms $c.generate_ms),
+      (Format-Ms $c.wall_ms),
+      (Fmt-Bytes ([double]$c.peak_working_set_bytes)),
+      (Fmt-Bytes ([double]$c.stdout_bytes)),
+      (Format-Summary $c.summary),
+      [string]$c.items_omitted,
+      [string]$c.ok
+    )
+  }
+  $md.Add("CLI preview (in-process ``rh-hub.exe --cli preview --paths-file ... --summary``; bypasses the HTTP 8 MiB body limit but still caps one invocation at 100000 paths):")
+  $md.Add("")
+  $md.Add((New-MdTable -Headers @("Paths", "Layout", "Generate", "Wall", "Peak WS", "Stdout", "Summary", "items_omitted", "OK") -Rows $clRows))
   $md.Add("")
 }
 if (@($cancelTests).Count -eq 0) {
   $md.Add("No async cancel test was executed.")
 } else {
-  $md.Add("Async cancel test: submit ``POST /api/v1/jobs`` with ``async:true``, wait the configured delay, then ``POST /api/v1/jobs/{id}/cancel``. The cancel response embeds the whole job (all items), so its size and serialization time are part of the measured feedback time.")
+  $md.Add("Async cancel test: submit ``POST /api/v1/jobs?summary=1`` with ``async:true``, wait the configured delay, then ``POST /api/v1/jobs/{id}/cancel``. Control endpoints return the compact job view by default (metadata, progress and counts; ``items: []`` with ``items_omitted: true``), so the cancel response no longer embeds every item. ``Legacy full job`` (when ``-CancelFullCompare``) is ``GET /jobs/{id}?summary=0`` measured right after, i.e. the payload the cancel response used to carry.")
   $md.Add("")
   $ctRows = @()
   foreach ($c in @($cancelTests)) {
+    if (-not $c.Contains("cancel_wall_ms")) {
+      $ctRows += ,@([string]$c.item_count, "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", [string]$c.error, "False", "False")
+      continue
+    }
+    $legacy = if ($c.full_response_compare) { (Format-Ms $c.full_response_compare.wall_ms) + " / " + (Fmt-Bytes ([double]$c.full_response_compare.response_bytes)) } else { "n/a" }
     $ctRows += ,@(
       [string]$c.item_count,
-      (Format-Ms $c.submit_wall_ms),
-      (Format-Ms $c.cancel_delay_ms),
+      [string]$c.layout,
+      (Format-Ms $c.submit_wall_ms) + " / " + (Fmt-Bytes ([double]$c.submit_response_bytes)),
       (Format-Ms $c.cancel_wall_ms),
       (Fmt-Bytes ([double]$c.cancel_response_bytes)),
-      [string]$c.cancel_state,
-      [string]$c.final_state,
+      [string]$c.cancel_items_omitted,
+      [string]$c.cancel_state + " -> " + [string]$c.final_state,
       (Format-Summary $c.summary),
-      ([string]$c.cancel_within_2s),
+      $legacy,
+      ([string]$c.cancel_within_2s) + " / " + ([string]$c.cancel_response_under_1mb),
       ([string]$c.passed)
     )
   }
-  $md.Add((New-MdTable -Headers @("Items", "Submit", "Delay before cancel", "Cancel response", "Cancel response size", "State in cancel response", "Final state", "Summary", "<= 2 s", "Passed") -Rows $ctRows))
+  $md.Add((New-MdTable -Headers @("Items", "Layout", "Submit (wall / resp)", "Cancel response", "Cancel resp size", "items_omitted", "State", "Summary", "Legacy full job (wall / size)", "<= 2 s / < 1 MB", "Passed") -Rows $ctRows))
+  $md.Add("")
+}
+if (@($pathStress).Count -gt 0) {
+  $md.Add("Synthetic path-list stress (non-existent paths, no files created; isolates request parse, per-item failed identity checks and plan memory). 1M paths cannot be sent in one request: ``ParseRequest`` caps one request at 100000 paths and the HTTP body limit is 8 MiB, so 1M is measured as 10 batches of 100k.")
+  $md.Add("")
+  $psRows = @()
+  foreach ($p in @($pathStress)) {
+    $psRows += ,@(
+      [string]$p.item_count,
+      [string]$p.kind,
+      [string]$p.batches,
+      (Format-Ms $p.first_batch_wall_ms),
+      (Format-Ms $p.total_wall_ms),
+      [string]$p.request_count,
+      (Fmt-Bytes ([double]$p.response_bytes_total)),
+      $(if ($p.Contains("peak_working_set_bytes")) { Fmt-Bytes ([double]$p.peak_working_set_bytes) } elseif ($p.Contains("hub_ws_sampled_peak_bytes") -and $p.hub_ws_sampled_peak_bytes) { Fmt-Bytes ([double]$p.hub_ws_sampled_peak_bytes) } else { "n/a" }),
+      (Format-Summary $p.summary),
+      [string]$p.ok
+    )
+  }
+  $md.Add((New-MdTable -Headers @("Paths", "Mode", "Batches", "First batch", "Total wall", "Requests", "Resp total", "Peak WS", "Summary", "OK") -Rows $psRows))
   $md.Add("")
 }
 
@@ -2330,6 +2936,7 @@ $md.Add("- Timings are single-run measurements on a shared workstation with anti
 $md.Add("- The synthetic execution dataset contains only small ASCII-named files in one flat directory. It does not cover large files, long paths, Unicode names, read-only/locked files, deep trees or cross-volume moves.")
 $md.Add("- The cancel test covers the Hub HTTP/worker path (cancel response time and final cancelled state), not UI rendering feedback (PERF-003 UI side). UI progress within 2 s (PERF-002) is not covered here.")
 $md.Add("- 1M-entry memory behaviour was not measured; 100k preview is the largest tested here. A single 1M-path HTTP preview would also exceed the Hub's 8 MiB request payload limit, and generating 1M files takes too long on the shared C: system volume. A real 500GB+ execution/undo run requires an isolated test volume.")
+$md.Add("- Round 3 paged preview plans each window/batch independently: duplicate targets that span pages or batches are not merged into ``duplicate_target`` conflicts in preview (numbering/random/UUID/name-list indexes stay global within one request via ``start_index``). Execution re-plans the full batch and blocks conflicts. A single request is capped at 100000 paths and 8 MiB, so 1M entries require client-side batching; 1M real files were not generated in this run (see the round-3 report for generation/deletion timings and the reason).")
 $md.Add("- Full 100k apply/undo was not run in the standard pass; execution/undo is measured at 10k (and preview/cancel at 100k). 100k execution/undo numbers would be dominated by per-item filesystem metadata/AV filtering and are not extrapolated.")
 $md.Add("- The dedicated Hub binary used by this run may be built from a different commit than the repository HEAD (see environment table: Hub health git_commit vs Git HEAD).")
 $md.Add("- Directory relative paths below the benchmark root are recorded for reproducibility; file names are not. Review/sanitize directory names before uploading this report to an external platform.")

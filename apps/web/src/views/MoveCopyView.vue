@@ -32,6 +32,7 @@ import {
   type PlanResult,
 } from "../api";
 import { describeCode, errorText, stateLabel } from "../utils";
+import { t, type MessageKey } from "../i18n";
 
 const router = useRouter();
 
@@ -101,22 +102,27 @@ const rows = computed<MoveRow[]>(() =>
   })),
 );
 
-const modeLabel = computed(() => (saveMode.value === "move" ? "移动" : "复制"));
+const modeLabel = computed(() => (saveMode.value === "move" ? t("tool.mode.move") : t("tool.mode.copy")));
 
 const primaryLabel = computed(() => {
   const summary = preview.result?.summary;
   if (summary && summary.ready > 0 && summary.conflict === 0 && summary.error === 0) {
-    return `${modeLabel.value} ${summary.ready} 项`;
+    return t("moveCopy.primaryReady", { mode: modeLabel.value, n: summary.ready });
   }
-  return saveMode.value === "move" ? "执行移动" : "执行复制";
+  return saveMode.value === "move" ? t("moveCopy.primaryMove") : t("moveCopy.primaryCopy");
 });
+
+function conflictPolicyLabel(): string {
+  if (conflictPolicy.value === "fail") return t("wb.save.conflictFail");
+  if (conflictPolicy.value === "skip") return t("wb.save.conflictSkip");
+  if (conflictPolicy.value === "suffix") return t("wb.save.conflictSuffix");
+  return t("wb.save.conflictReplace");
+}
 
 const primaryDisabled = computed(() => items.value.length === 0 || applying.value || adding.value);
 
 const footerHint = computed(() =>
-  saveMode.value === "move"
-    ? "把选中的文件与文件夹整体移动到输出目录；原位置不再保留，可在任务记录中撤销。"
-    : "原文件与文件夹保持不变，在输出目录生成副本；撤销本次会删除这些副本。",
+  saveMode.value === "move" ? t("moveCopy.footer.move") : t("moveCopy.footer.copy"),
 );
 
 /* ------------------------------ helpers ------------------------------- */
@@ -166,45 +172,45 @@ function clearItems() {
   preview.result = null;
 }
 
-const PLAN_CODE_TEXT: Record<string, string> = {
-  ready: "目标路径可用",
-  target_suffixed: "目标已存在，已自动加序号",
-  target_exists_replace: "目标已存在，执行前备份并替换",
-  target_exists_skipped: "目标已存在，按冲突策略跳过",
-  unchanged: "项目已在目标目录且名称相同，无需处理",
-  duplicate_target: "多个项目会落到同一个目标名称",
-  output_inside_source: "输出目录不能位于被移动/复制的文件夹内部",
-  target_parent_missing: "目标父目录不存在",
-  output_dir_invalid: "输出目录不可用",
-  not_found: "文件或文件夹不存在或已被移除",
-  unsupported_source: "不支持的项目类型",
-  identity_failed: "无法读取项目信息",
-  target_unchanged: "项目已在目标位置，无需处理",
+const PLAN_CODE_TEXT: Record<string, MessageKey> = {
+  ready: "moveCopy.code.ready",
+  target_suffixed: "moveCopy.code.target_suffixed",
+  target_exists_replace: "moveCopy.code.target_exists_replace",
+  target_exists_skipped: "moveCopy.code.target_exists_skipped",
+  unchanged: "moveCopy.code.unchanged",
+  duplicate_target: "moveCopy.code.duplicate_target",
+  output_inside_source: "moveCopy.code.output_inside_source",
+  target_parent_missing: "moveCopy.code.target_parent_missing",
+  output_dir_invalid: "moveCopy.code.output_dir_invalid",
+  not_found: "moveCopy.code.not_found",
+  unsupported_source: "moveCopy.code.unsupported_source",
+  identity_failed: "moveCopy.code.identity_failed",
+  target_unchanged: "moveCopy.code.target_unchanged",
 };
 
 function planReason(plan: PlanItem): string {
   const mapped = PLAN_CODE_TEXT[plan.code];
-  if (mapped) return mapped;
-  if (!plan.code) return plan.status === "ready" ? "目标路径可用" : "—";
+  if (mapped) return t(mapped);
+  if (!plan.code) return plan.status === "ready" ? t("moveCopy.code.ready") : "—";
   return describeCode(plan.code, plan.message) || plan.message || "—";
 }
 
 function planStatusLabel(plan: PlanItem): string {
   switch (plan.status) {
     case "ready":
-      if (plan.code === "target_suffixed") return "自动加序号";
-      if (plan.code === "target_exists_replace") return "将替换";
-      return saveMode.value === "move" ? "可移动" : "可复制";
+      if (plan.code === "target_suffixed") return t("tool.status.suffixed");
+      if (plan.code === "target_exists_replace") return t("tool.status.replace");
+      return saveMode.value === "move" ? t("moveCopy.status.readyMove") : t("moveCopy.status.readyCopy");
     case "conflict":
-      return "冲突";
+      return t("tool.status.conflict");
     case "error":
-      return "错误";
+      return t("tool.status.error");
     case "unchanged":
-      return "无需处理";
+      return t("tool.status.noAction");
     case "skipped":
-      return "已跳过";
+      return t("tool.status.skipped");
     default:
-      return "待预览";
+      return t("tool.pending.preview");
   }
 }
 
@@ -225,10 +231,10 @@ function planStatusClass(plan: PlanItem): string {
 }
 
 function pendingStatusLabel(): string {
-  if (!outputDir.value.trim()) return "待预览";
-  if (preview.error) return "预览失败";
-  if (preview.loading) return "计算中";
-  return "待预览";
+  if (!outputDir.value.trim()) return t("tool.pending.preview");
+  if (preview.error) return t("tool.pending.previewFailed");
+  if (preview.loading) return t("tool.pending.calculating");
+  return t("tool.pending.preview");
 }
 
 function pendingStatusClass(): string {
@@ -236,9 +242,9 @@ function pendingStatusClass(): string {
 }
 
 function pendingStatusReason(): string {
-  if (!outputDir.value.trim()) return "请先填写输出目录";
-  if (preview.error) return "请查看上方提示后重试";
-  return "等待预览结果…";
+  if (!outputDir.value.trim()) return t("tool.pending.noDir");
+  if (preview.error) return t("tool.pending.checkAbove");
+  return t("tool.pending.waiting");
 }
 
 function rowClass(row: MoveRow): string {
@@ -248,18 +254,19 @@ function rowClass(row: MoveRow): string {
 
 function previewError(error: unknown): string {
   if (error instanceof ApiError) {
-    const mapping: Record<string, string> = {
-      output_dir_missing: "输出目录不存在，请先创建或重新选择",
-      output_dir_invalid: "输出目录无效，请填写已存在的绝对路径",
-      invalid_output: "保存设置无效：移动/复制时需填写已存在的绝对路径输出目录",
-      invalid_conflict: "冲突处理设置无效",
-      no_items: "没有可处理的项目",
-      plan_blocked: "预览结果存在冲突或错误，无法执行；请检查列表后重试",
-      busy: "另一项文件操作正在进行，请稍后重试",
-      too_many_sources: "项目数量超过上限（100000 项），请分批处理",
-      output_inside_source: "输出目录不能位于要移动/复制的文件夹内部",
+    const mapping: Record<string, MessageKey> = {
+      output_dir_missing: "moveCopy.err.output_dir_missing",
+      output_dir_invalid: "moveCopy.err.output_dir_invalid",
+      invalid_output: "moveCopy.err.invalid_output",
+      invalid_conflict: "moveCopy.err.invalid_conflict",
+      no_items: "moveCopy.err.no_items",
+      plan_blocked: "moveCopy.err.plan_blocked",
+      busy: "moveCopy.err.busy",
+      too_many_sources: "moveCopy.err.too_many_sources",
+      output_inside_source: "moveCopy.err.output_inside_source",
     };
-    if (mapping[error.code]) return mapping[error.code];
+    const key = mapping[error.code];
+    if (key) return t(key);
   }
   return errorText(error);
 }
@@ -284,7 +291,7 @@ async function addPaths(rawPaths: string[], hint: AddHint): Promise<{ added: num
     try {
       const stat = await statPath(path);
       if (!stat.exists) {
-        ElMessage.warning(`路径不存在：${path}`);
+        ElMessage.warning(t("tool.msg.pathMissing", { path }));
         continue;
       }
       additions.push({
@@ -293,12 +300,12 @@ async function addPaths(rawPaths: string[], hint: AddHint): Promise<{ added: num
         is_directory: stat.is_directory,
       });
     } catch (error) {
-      ElMessage.warning(`无法读取路径「${path}」：${errorText(error)}`);
+      ElMessage.warning(t("tool.msg.pathReadFailed", { path, detail: errorText(error) }));
     }
   }
   const added = addItems(additions);
   if (additions.length > 0 && added === 0) {
-    ElMessage.info("所选项目已在列表中");
+    ElMessage.info(t("moveCopy.msg.alreadyListed"));
   }
   return { added, accepted: additions.length };
 }
@@ -317,7 +324,7 @@ async function pickPaths(mode: "file" | "folder") {
       picked = await pickNativePaths(mode, true);
     }
     if (picked === null) {
-      ElMessage.warning("系统选择框不可用，请在路径输入框中填写完整路径后点击“添加路径”");
+      ElMessage.warning(t("tool.msg.pickerUnavailable"));
       return;
     }
     if (picked.length === 0) return;
@@ -336,7 +343,7 @@ async function addPathInput() {
     .map((line) => line.trim())
     .filter(Boolean);
   if (raw.length === 0) {
-    ElMessage.warning("请输入文件或文件夹的完整路径");
+    ElMessage.warning(t("tool.msg.enterPath"));
     return;
   }
   adding.value = true;
@@ -368,7 +375,7 @@ async function pickOutputDir() {
       picked = await pickNativePaths("folder", false);
     }
     if (picked === null) {
-      ElMessage.warning("系统选择框不可用，请直接填写已存在的输出目录完整路径");
+      ElMessage.warning(t("tool.msg.outputPickerUnavailable"));
       return;
     }
     const dir = picked[0];
@@ -401,7 +408,7 @@ async function onDrop(event: DragEvent) {
   if (files.length === 0) return;
   const paths = files.map((file) => getDesktopPath(file)).filter(Boolean);
   if (paths.length === 0) {
-    ElMessage.warning("浏览器无法读取拖入文件的完整路径，请使用桌面端或点击“添加”按钮选择");
+    ElMessage.warning(t("tool.msg.dragUnavailable"));
     return;
   }
   adding.value = true;
@@ -439,7 +446,7 @@ async function runPreview(): Promise<PlanResult | null> {
   }
   if (!outputDir.value.trim()) {
     preview.loading = false;
-    preview.error = "请先填写输出目录（移动/复制都需要已存在的目标目录）";
+    preview.error = t("tool.err.needOutput");
     preview.result = null;
     return null;
   }
@@ -477,11 +484,11 @@ function refreshPreview() {
 async function executeMoveCopy() {
   if (applying.value || adding.value) return;
   if (items.value.length === 0) {
-    ElMessage.warning("请先添加要移动或复制的文件/文件夹");
+    ElMessage.warning(t("moveCopy.msg.addFirst"));
     return;
   }
   if (!outputDir.value.trim()) {
-    ElMessage.warning("请先填写输出目录（需为已存在的绝对路径）");
+    ElMessage.warning(t("tool.msg.outputRequired"));
     return;
   }
   window.clearTimeout(previewTimer);
@@ -490,29 +497,31 @@ async function executeMoveCopy() {
     if (preview.error) {
       ElMessage.warning(preview.error);
     } else if (preview.loading) {
-      ElMessage.info("预览正在更新，请稍候再试");
+      ElMessage.info(t("tool.msg.previewUpdating"));
     }
     return;
   }
   const summary = result.summary;
   if (summary.conflict > 0 || summary.error > 0) {
-    ElMessage.warning(`存在 ${summary.conflict} 项冲突、${summary.error} 项错误，请先调整冲突策略或移除问题项目`);
+    ElMessage.warning(t("moveCopy.msg.summaryConflict", { conflict: summary.conflict, error: summary.error }));
     return;
   }
   if (summary.ready === 0) {
-    ElMessage.info("当前没有可移动/复制的项目（可能都无需处理或被跳过）");
+    ElMessage.info(t("moveCopy.msg.nothingReady"));
     return;
   }
-  const label = modeLabel.value;
+  const modeLower = saveMode.value === "move" ? t("tool.mode.moveLower") : t("tool.mode.copyLower");
   const dir = outputDir.value.trim();
-  const message =
-    `将把 ${summary.ready} 项（文件与文件夹）${label}到：${dir}。` +
-    `${saveMode.value === "move" ? "原位置的文件与文件夹将不再保留；" : "原文件与文件夹保持不变；"}` +
-    "执行后可撤销，是否继续？";
+  const message = t("moveCopy.confirm.message", {
+    ready: summary.ready,
+    mode: modeLower,
+    dir,
+    keep: saveMode.value === "move" ? t("moveCopy.confirm.keepMove") : t("moveCopy.confirm.keepCopy"),
+  });
   try {
-    await ElMessageBox.confirm(message, `确认批量${label}`, {
-      confirmButtonText: `确认${label}`,
-      cancelButtonText: "再检查一下",
+    await ElMessageBox.confirm(message, t("moveCopy.confirm.title", { mode: modeLower }), {
+      confirmButtonText: t("moveCopy.confirm.ok", { mode: modeLower }),
+      cancelButtonText: t("tool.confirm.cancel"),
       type: "warning",
       distinguishCancelAndClose: true,
     });
@@ -531,7 +540,13 @@ async function executeMoveCopy() {
     );
     lastJob.value = job;
     if (job.state === "succeeded") {
-      resultText.value = `已${label} ${job.summary.done ?? 0} 项${job.summary.unchanged ? `，${job.summary.unchanged} 项无需处理` : ""}`;
+      const unchanged = job.summary.unchanged
+        ? t("tool.result.unchanged", { n: job.summary.unchanged })
+        : "";
+      resultText.value =
+        saveMode.value === "move"
+          ? t("moveCopy.result.successMove", { done: job.summary.done ?? 0, unchanged })
+          : t("moveCopy.result.successCopy", { done: job.summary.done ?? 0, unchanged });
       ElMessage.success(resultText.value);
       items.value = [];
       pathInput.value = "";
@@ -541,11 +556,15 @@ async function executeMoveCopy() {
       preview.result = null;
       preview.error = "";
     } else if (job.state === "partial") {
-      resultText.value = `部分完成：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("tool.result.partial", { done: job.summary.done ?? 0, failed: job.summary.failed ?? 0 });
       ElMessage.warning(resultText.value);
       schedulePreview(0);
     } else {
-      resultText.value = `任务${stateLabel(job.state)}：成功 ${job.summary.done ?? 0} 项，失败 ${job.summary.failed ?? 0} 项`;
+      resultText.value = t("tool.result.state", {
+        state: stateLabel(job.state),
+        done: job.summary.done ?? 0,
+        failed: job.summary.failed ?? 0,
+      });
       ElMessage.error(resultText.value);
       schedulePreview(0);
     }
@@ -556,7 +575,7 @@ async function executeMoveCopy() {
         preview.result = data;
         preview.error = "";
       }
-      ElMessage.warning("预览结果已变化（出现冲突或错误），已阻止执行；请检查列表后重试");
+      ElMessage.warning(t("tool.msg.previewChanged"));
       schedulePreview(0);
     } else {
       ElMessage.error(previewError(error));
@@ -569,14 +588,11 @@ async function executeMoveCopy() {
 async function undoLast() {
   if (!lastJob.value || undoing.value) return;
   const undoMode = lastJob.value.output_mode || "copy";
-  const undoMessage =
-    undoMode === "copy"
-      ? "撤销会删除本次复制到目标目录的文件与文件夹副本，原文件保持不变。是否继续？"
-      : "撤销会把本次移动的文件与文件夹移回原位置并恢复原名；若原位置已被占用则无法恢复。是否继续？";
+  const undoMessage = undoMode === "copy" ? t("moveCopy.undo.confirmCopy") : t("moveCopy.undo.confirmMove");
   try {
-    await ElMessageBox.confirm(undoMessage, "确认撤销", {
-      confirmButtonText: "撤销本次",
-      cancelButtonText: "取消",
+    await ElMessageBox.confirm(undoMessage, t("tool.undo.title"), {
+      confirmButtonText: t("wb.action.undo"),
+      cancelButtonText: t("tool.undo.cancel"),
       type: "warning",
     });
   } catch {
@@ -587,11 +603,10 @@ async function undoLast() {
     const job = await undoJob(lastJob.value.id);
     lastJob.value = job;
     if (job.state === "undo_partial") {
-      resultText.value = "部分项目未能撤销，请到任务记录查看详情";
+      resultText.value = t("tool.undo.partial");
       ElMessage.warning(resultText.value);
     } else {
-      resultText.value =
-        undoMode === "copy" ? "已删除本次复制到目标目录的副本" : "已撤销本次移动，文件与文件夹已回到原位置";
+      resultText.value = undoMode === "copy" ? t("moveCopy.undo.copyDone") : t("moveCopy.undo.moveDone");
       ElMessage.success(resultText.value);
     }
   } catch (error) {
@@ -610,7 +625,7 @@ function resetSettings() {
   saveMode.value = "copy";
   outputDir.value = "";
   conflictPolicy.value = "fail";
-  ElMessage.success("已重置移动/复制设置");
+  ElMessage.success(t("moveCopy.msg.reset"));
 }
 
 /* ------------------------------- watchers ----------------------------- */
@@ -629,26 +644,26 @@ onBeforeUnmount(() => {
       <section class="tool-center">
         <div class="center-head">
           <div class="center-title">
-            <h1>批量移动/复制 <span class="count">{{ items.length }}</span></h1>
-            <span class="center-sub">把文件与文件夹整体移动或复制到同一输出目录</span>
+            <h1>{{ t("moveCopy.title") }} <span class="count">{{ items.length }}</span></h1>
+            <span class="center-sub">{{ t("moveCopy.subtitle") }}</span>
           </div>
           <div class="center-actions">
-            <el-tooltip content="清空列表" placement="bottom">
+            <el-tooltip :content="t('wb.action.clear')" placement="bottom">
               <el-button
                 :icon="Delete"
                 :disabled="items.length === 0 || applying"
-                aria-label="清空列表"
+                :aria-label="t('wb.action.clear')"
                 @click="clearItems"
               />
             </el-tooltip>
-            <el-tooltip content="选择文件" placement="bottom">
+            <el-tooltip :content="t('moveCopy.tip.pickFile')" placement="bottom">
               <el-button :icon="Plus" :loading="adding" :disabled="applying" @click="pickPaths('file')">
-                添加文件
+                {{ t("wb.action.addFile") }}
               </el-button>
             </el-tooltip>
-            <el-tooltip content="选择文件夹（整体移动/复制，不展开内容）" placement="bottom">
+            <el-tooltip :content="t('moveCopy.tip.addFolder')" placement="bottom">
               <el-button :icon="FolderAdd" :loading="adding" :disabled="applying" @click="pickPaths('folder')">
-                添加文件夹
+                {{ t("wb.action.addFolder") }}
               </el-button>
             </el-tooltip>
             <el-button
@@ -670,7 +685,7 @@ onBeforeUnmount(() => {
               type="textarea"
               :autosize="{ minRows: 1, maxRows: 3 }"
               resize="none"
-              placeholder="输入完整路径，按 Enter 添加；每行一个"
+              :placeholder="t('tool.placeholder.path')"
               :disabled="adding || applying"
             />
           </div>
@@ -680,7 +695,7 @@ onBeforeUnmount(() => {
             :disabled="applying || !pathInput.trim()"
             @click="addPathInput"
           >
-            添加路径
+            {{ t("tool.action.addPath") }}
           </el-button>
         </div>
 
@@ -694,50 +709,43 @@ onBeforeUnmount(() => {
             :loading="undoing"
             @click="undoLast"
           >
-            撤销本次
+            {{ t("wb.action.undo") }}
           </el-button>
-          <el-button v-if="lastJob" size="small" text @click="goJob">任务详情</el-button>
-          <button type="button" class="banner-close" aria-label="关闭提示" @click="resultText = ''">×</button>
+          <el-button v-if="lastJob" size="small" text @click="goJob">{{ t("wb.action.jobDetail") }}</el-button>
+          <button type="button" class="banner-close" :aria-label="t('wb.action.closeBanner')" @click="resultText = ''">×</button>
         </div>
 
         <div v-if="items.length > 0" class="live-bar" :class="{ 'is-loading': preview.loading }">
           <div class="preview-summary">
-            <span class="summary-pill is-info">共 {{ items.length }} 项</span>
+            <span class="summary-pill is-info">{{ t("moveCopy.summary.total", { n: items.length }) }}</span>
             <template v-if="preview.result">
-              <span class="summary-pill is-ready">{{ preview.result.summary.ready }} {{ saveMode === "move" ? "可移动" : "可复制" }}</span>
-              <span class="summary-pill is-muted">{{ preview.result.summary.unchanged }} 未变化</span>
-              <span class="summary-pill is-muted">{{ preview.result.summary.skipped }} 跳过</span>
+              <span class="summary-pill is-ready">{{ saveMode === "move" ? t("moveCopy.summary.readyMove", { n: preview.result.summary.ready }) : t("moveCopy.summary.readyCopy", { n: preview.result.summary.ready }) }}</span>
+              <span class="summary-pill is-muted">{{ t("tool.summary.unchanged", { n: preview.result.summary.unchanged }) }}</span>
+              <span class="summary-pill is-muted">{{ t("tool.summary.skipped", { n: preview.result.summary.skipped }) }}</span>
               <span
                 class="summary-pill"
                 :class="preview.result.summary.conflict > 0 ? 'is-conflict' : 'is-muted'"
               >
-                {{ preview.result.summary.conflict }} 冲突
+                {{ t("tool.summary.conflict", { n: preview.result.summary.conflict }) }}
               </span>
               <span
                 class="summary-pill"
                 :class="preview.result.summary.error > 0 ? 'is-error' : 'is-muted'"
               >
-                {{ preview.result.summary.error }} 错误
+                {{ t("tool.summary.error", { n: preview.result.summary.error }) }}
               </span>
             </template>
             <span v-if="preview.loading" class="live-loading">
-              <el-icon class="is-loading"><Loading /></el-icon>正在计算预览…
+              <el-icon class="is-loading"><Loading /></el-icon>{{ t("tool.live.calculating") }}
             </span>
             <button type="button" class="link-btn" :disabled="preview.loading" @click="refreshPreview">
-              刷新预览
+              {{ t("tool.action.refreshPreview") }}
             </button>
           </div>
           <div v-if="preview.result" class="live-hint">
-            空规则：保持原名称，仅改变所在目录（文件夹整体搬运） · 方式：{{ saveMode === "copy" ? "复制" : "移动" }}到
-            {{ outputDir.trim() || "—" }} · 冲突策略：{{
-              conflictPolicy === "fail"
-                ? "默认失败（不覆盖）"
-                : conflictPolicy === "skip"
-                  ? "跳过已存在"
-                  : conflictPolicy === "suffix"
-                    ? "自动加序号"
-                    : "备份后替换"
-            }}
+            {{ t("moveCopy.hint.emptyRules") }} ·
+            {{ t("tool.hint.mode", { mode: saveMode === "copy" ? t("tool.mode.copyLower") : t("tool.mode.moveLower"), dir: outputDir.trim() || "—" }) }} ·
+            {{ t("tool.hint.conflict", { policy: conflictPolicyLabel() }) }}
           </div>
           <div v-if="preview.error" class="live-error">
             <el-icon><Warning /></el-icon>
@@ -754,16 +762,14 @@ onBeforeUnmount(() => {
             @drop="onDrop"
           >
             <span class="empty-art"><el-icon><CopyDocument /></el-icon></span>
-            <strong>点击添加文件或文件夹</strong>
-            <p>
-              把选中的文件与文件夹整体移动或复制到同一输出目录；文件夹会连同子文件夹一起搬运（不展开），执行前会实时预览目标路径与冲突。
-            </p>
+            <strong>{{ t("moveCopy.empty.title") }}</strong>
+            <p>{{ t("moveCopy.empty.body") }}</p>
             <div class="empty-actions">
               <el-button type="primary" plain :icon="Plus" :loading="adding" @click="pickPaths('file')">
-                添加文件
+                {{ t("wb.action.addFile") }}
               </el-button>
               <el-button type="primary" plain :icon="FolderAdd" :loading="adding" @click="pickPaths('folder')">
-                添加文件夹
+                {{ t("wb.action.addFolder") }}
               </el-button>
             </div>
           </div>
@@ -779,14 +785,14 @@ onBeforeUnmount(() => {
           >
             <div class="batch-row is-head move-row">
               <span class="col-index">#</span>
-              <span class="col-old">原名称 / 原路径</span>
-              <span class="col-target">目标路径</span>
-              <span class="col-status">状态 / 原因</span>
-              <span class="col-action">操作</span>
+              <span class="col-old">{{ t("tool.col.oldNamePath") }}</span>
+              <span class="col-target">{{ t("tool.col.target") }}</span>
+              <span class="col-status">{{ t("tool.col.statusReason") }}</span>
+              <span class="col-action">{{ t("tool.col.action") }}</span>
             </div>
             <div v-for="row in rows" :key="row.path" class="batch-row move-row" :class="rowClass(row)">
               <span class="col-index">{{ row.index + 1 }}</span>
-              <span class="col-old" data-label="原名称 / 原路径" :title="row.path">
+              <span class="col-old" :data-label="t('tool.col.oldNamePath')" :title="row.path">
                 <el-icon class="row-icon">
                   <component :is="row.isDirectory ? Folder : Document" />
                 </el-icon>
@@ -797,7 +803,7 @@ onBeforeUnmount(() => {
               </span>
               <span
                 class="col-target"
-                data-label="目标路径"
+                :data-label="t('tool.col.target')"
                 :class="{ 'is-empty': !row.plan?.target }"
                 :title="row.plan?.target || ''"
               >
@@ -809,7 +815,7 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-else>{{ row.plan ? "—" : pendingStatusReason() }}</template>
               </span>
-              <span class="col-status" data-label="状态">
+              <span class="col-status" :data-label="t('tool.col.status')">
                 <template v-if="row.plan">
                   <span class="status-tag" :class="planStatusClass(row.plan)">{{ planStatusLabel(row.plan) }}</span>
                   <span class="status-reason" :title="planReason(row.plan)">{{ planReason(row.plan) }}</span>
@@ -822,11 +828,11 @@ onBeforeUnmount(() => {
                 </template>
               </span>
               <span class="col-action">
-                <el-tooltip content="从列表移除" placement="top">
+                <el-tooltip :content="t('tool.action.remove')" placement="top">
                   <button
                     type="button"
                     class="row-remove"
-                    aria-label="从列表移除"
+                    :aria-label="t('tool.action.remove')"
                     @click="removeItem(row.path)"
                   >
                     <el-icon><Delete /></el-icon>
@@ -842,10 +848,10 @@ onBeforeUnmount(() => {
         <div class="panel-head">
           <div class="panel-title">
             <el-icon><CopyDocument /></el-icon>
-            <span>移动 / 复制设置</span>
+            <span>{{ t("moveCopy.settings") }}</span>
           </div>
-          <el-tooltip content="重置移动/复制设置" placement="bottom">
-            <button type="button" class="panel-reset" aria-label="重置移动/复制设置" @click="resetSettings">
+          <el-tooltip :content="t('moveCopy.reset')" placement="bottom">
+            <button type="button" class="panel-reset" :aria-label="t('moveCopy.reset')" @click="resetSettings">
               <el-icon><Refresh /></el-icon>
             </button>
           </el-tooltip>
@@ -853,53 +859,49 @@ onBeforeUnmount(() => {
 
         <div class="panel-scroll">
           <div class="panel-section">
-            <p class="p-hint">
-              文件与文件夹都会保持原名称、直接放到输出目录下；文件夹作为整体搬运（不展开子文件）。输出目录不能位于被移动/复制的文件夹内部。
-            </p>
+            <p class="p-hint">{{ t("moveCopy.hint.intro") }}</p>
             <div class="p-field">
-              <label class="p-label" for="moveOutputDir">输出目录</label>
+              <label class="p-label" for="moveOutputDir">{{ t("tool.field.outputDir") }}</label>
               <div class="save-dir-row">
                 <el-input
                   id="moveOutputDir"
                   v-model="outputDir"
-                  placeholder="选择或填写已存在的目标目录"
+                  :placeholder="t('tool.placeholder.outputDir')"
                   clearable
                 />
                 <el-button :icon="FolderOpened" :loading="pickingDir" :disabled="applying" @click="pickOutputDir">
-                  选择
+                  {{ t("wb.save.select") }}
                 </el-button>
               </div>
-              <p class="p-hint">需填写已存在的绝对路径；项目会直接放到这一层目录下。</p>
+              <p class="p-hint">{{ t("moveCopy.hint.outputDir") }}</p>
             </div>
             <div class="p-field">
-              <label class="p-label" for="moveSaveMode">保存方式</label>
+              <label class="p-label" for="moveSaveMode">{{ t("wb.save.mode") }}</label>
               <el-select id="moveSaveMode" v-model="saveMode" class="full-select">
-                <el-option label="复制到输出目录（原文件保留）" value="copy" />
-                <el-option label="移动到输出目录（原位置移除）" value="move" />
+                <el-option :label="t('tool.opt.saveCopy')" value="copy" />
+                <el-option :label="t('tool.opt.saveMove')" value="move" />
               </el-select>
             </div>
             <div class="p-field">
-              <label class="p-label" for="moveConflict">冲突策略</label>
+              <label class="p-label" for="moveConflict">{{ t("tool.field.conflict") }}</label>
               <el-select id="moveConflict" v-model="conflictPolicy" class="full-select">
-                <el-option label="默认失败（不覆盖）" value="fail" />
-                <el-option label="跳过已存在" value="skip" />
-                <el-option label="自动加序号" value="suffix" />
-                <el-option label="备份后替换" value="replace" />
+                <el-option :label="t('wb.save.conflictFail')" value="fail" />
+                <el-option :label="t('wb.save.conflictSkip')" value="skip" />
+                <el-option :label="t('wb.save.conflictSuffix')" value="suffix" />
+                <el-option :label="t('wb.save.conflictReplace')" value="replace" />
               </el-select>
               <p v-if="conflictPolicy === 'replace'" class="p-hint is-warning">
                 <el-icon><Warning /></el-icon>
-                目标已存在时会先把目标备份到数据目录 backups/&lt;任务号&gt;，撤销时可恢复。
+                {{ t("tool.warn.backup") }}
               </p>
-              <p v-else class="p-hint">
-                输出目录中已有同名文件或文件夹时的处理方式；默认“失败”不会覆盖任何项目，并会在预览中标注冲突。
-              </p>
+              <p v-else class="p-hint">{{ t("moveCopy.hint.conflict") }}</p>
             </div>
           </div>
         </div>
 
         <div class="panel-footer">
           <p class="p-hint">{{ footerHint }}</p>
-          <p class="p-hint">提示：若要把子文件夹里的文件集中到一层，请使用“展平整理”。</p>
+          <p class="p-hint">{{ t("moveCopy.hint.flattenTip") }}</p>
         </div>
       </aside>
     </div>

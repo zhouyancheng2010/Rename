@@ -2181,3 +2181,25 @@ a {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Console language toggle (injected by assets/i18n.js). */
+.lang-toggle {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.login-top .lang-toggle {
+  color: rgba(255, 255, 255, 0.9);
+  background: rgba(10, 14, 22, 0.42);
+  border-color: rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(8px);
+}
+
+.login-top .lang-toggle:hover {
+  color: #fff;
+  background: rgba(10, 14, 22, 0.62);
+  border-color: rgba(255, 255, 255, 0.34);
+}

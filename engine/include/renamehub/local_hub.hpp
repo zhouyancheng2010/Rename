@@ -38,10 +38,17 @@ class LocalHub {
                          std::string& message);
   nlohmann::json Stat(const std::string& path, int& http_status,
                       std::string& code, std::string& message);
+  // SEL-003: exclude_dirs is a comma/semicolon/newline separated list of
+  // directory names or glob patterns pruned from the walk (not returned and
+  // not descended into); max_depth is relative to `path` (0 = only entries
+  // directly inside path, 1 = also one level of subdirectories, -1 =
+  // unlimited). Both default to the previous unfiltered behaviour.
   nlohmann::json Scan(const std::string& path, bool recursive,
                       bool include_files, bool include_directories, int limit,
                       int& http_status, std::string& code,
-                      std::string& message);
+                      std::string& message,
+                      const std::string& exclude_dirs = std::string(),
+                      int max_depth = -1);
   nlohmann::json Collect(const nlohmann::json& request, bool apply,
                          int& http_status, std::string& code,
                          std::string& message);

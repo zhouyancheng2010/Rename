@@ -50,6 +50,7 @@ constexpr std::size_t kMaxDelimiterLength = 32;
 constexpr std::size_t kMaxRegexFilterPatterns = 64;
 constexpr std::size_t kMaxRegexFilterLength = 1024;
 constexpr int kMaxSplitFieldIndex = 999;
+constexpr int kMaxInsertPosition = 10000;
 constexpr std::size_t kMaxScriptLength = 4096;
 
 // RULE-003 regex safety limits.
@@ -988,6 +989,9 @@ struct RegexExecOutcome {
   std::size_t position = 0;
   std::size_t length = 0;
   std::string output;
+  // Stable error code for named-group syntax failures (RULE-003); empty for
+  // every other status so RegexFailureCode remains the fallback.
+  std::string code;
   std::string message;
 };
 
@@ -1011,6 +1015,219 @@ bool RunRegexJob(const std::shared_ptr<RegexTask>& task, int timeout_ms) {
   return RegexExecutor::Instance().Run(task, timeout_ms);
 }
 
+// ---------------------------------------------------------------------------
+// RULE-003 named capture groups.
+//
+// std::regex implements the ECMAScript grammar, which has no named groups.
+// Named groups are therefore rewritten to ordinary numbered groups before the
+// complexity guard and compilation, and ${name} / $<name> references in the
+// replacement are rewritten to $N. Numbering follows the ECMAScript rule: all
+// capturing groups (named and unnamed) share one left-to-right sequence, and
+// non-capturing groups/lookarounds do not consume a number.
+// ---------------------------------------------------------------------------
+
+bool IsRegexGroupNameStart(char ch) {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+}
+
+bool IsRegexGroupNameChar(char ch) {
+  return IsRegexGroupNameStart(ch) || (ch >= '0' && ch <= '9');
+}
+
+struct NamedGroupTable {
+  std::vector<std::pair<std::string, int>> groups;
+  int capture_count = 0;
+};
+
+bool TranslateNamedGroups(const std::string& pattern, std::string& output,
+                          NamedGroupTable& table, std::string& code,
+                          std::string& message) {
+  output.clear();
+  output.reserve(pattern.size());
+  table = NamedGroupTable{};
+  code.clear();
+  message.clear();
+  std::size_t index = 0;
+  bool in_class = false;
+  int group_index = 0;
+  while (index < pattern.size()) {
+    const char ch = pattern[index];
+    if (ch == '\\') {
+      output.push_back(ch);
+      ++index;
+      if (index < pattern.size()) {
+        output.push_back(pattern[index]);
+        ++index;
+      }
+      continue;
+    }
+    if (in_class) {
+      output.push_back(ch);
+      if (ch == ']') {
+        in_class = false;
+      }
+      ++index;
+      continue;
+    }
+    if (ch == '[') {
+      in_class = true;
+      output.push_back(ch);
+      ++index;
+      continue;
+    }
+    if (ch != '(') {
+      output.push_back(ch);
+      ++index;
+      continue;
+    }
+    if (index + 1 < pattern.size() && pattern[index + 1] == '?') {
+      if (index + 2 < pattern.size() && pattern[index + 2] == '<' &&
+          !(index + 3 < pattern.size() &&
+            (pattern[index + 3] == '=' || pattern[index + 3] == '!'))) {
+        // (?<name>...) named capturing group.
+        std::size_t cursor = index + 3;
+        const std::size_t name_start = cursor;
+        if (cursor < pattern.size() && IsRegexGroupNameStart(pattern[cursor])) {
+          ++cursor;
+          while (cursor < pattern.size() &&
+                 IsRegexGroupNameChar(pattern[cursor])) {
+            ++cursor;
+          }
+        }
+        if (cursor == name_start || cursor >= pattern.size() ||
+            pattern[cursor] != '>') {
+          code = "regex_group_name_invalid";
+          message =
+              "named capture group must look like (?<name>...) where name "
+              "matches [A-Za-z_][A-Za-z0-9_]*";
+          return false;
+        }
+        const std::string name = pattern.substr(name_start, cursor - name_start);
+        if (name.size() > 32) {
+          code = "regex_group_name_invalid";
+          message = "named capture group name is too long (max 32 characters)";
+          return false;
+        }
+        for (const auto& entry : table.groups) {
+          if (entry.first == name) {
+            code = "regex_group_name_duplicate";
+            message = "duplicate named capture group: " + name;
+            return false;
+          }
+        }
+        ++group_index;
+        table.groups.emplace_back(name, group_index);
+        output.push_back('(');
+        index = cursor + 1;
+        continue;
+      }
+      if (index + 2 < pattern.size() &&
+          (pattern[index + 2] == 'P' || pattern[index + 2] == '\'')) {
+        code = "regex_named_group_unsupported";
+        message =
+            pattern[index + 2] == 'P'
+                ? "Python-style (?P<name>...) named groups are not supported; "
+                  "use (?<name>...)"
+                : "(?'name'...) named groups are not supported; use "
+                  "(?<name>...)";
+        return false;
+      }
+      // Non-capturing groups and lookarounds keep their meaning; copy "(?"
+      // and continue with the following characters.
+      output.push_back('(');
+      output.push_back('?');
+      index += 2;
+      continue;
+    }
+    // Plain capturing group.
+    ++group_index;
+    output.push_back('(');
+    ++index;
+  }
+  table.capture_count = group_index;
+  if (group_index > kMaxRegexGroups) {
+    code = "regex_too_complex";
+    message = "regex_too_complex: regular expression has too many capture "
+              "groups (max " +
+              std::to_string(kMaxRegexGroups) + ")";
+    return false;
+  }
+  return true;
+}
+
+bool TranslateNamedReplacement(const std::string& replacement,
+                               const NamedGroupTable& table,
+                               std::string& output, std::string& code,
+                               std::string& message) {
+  output.clear();
+  output.reserve(replacement.size());
+  code.clear();
+  message.clear();
+  std::size_t index = 0;
+  while (index < replacement.size()) {
+    const char ch = replacement[index];
+    if (ch != '$') {
+      output.push_back(ch);
+      ++index;
+      continue;
+    }
+    if (index + 1 >= replacement.size()) {
+      output.push_back('$');
+      ++index;
+      continue;
+    }
+    const char next = replacement[index + 1];
+    if (next == '$') {
+      output += "$$";
+      index += 2;
+      continue;
+    }
+    if (next == '{' || next == '<') {
+      const char close = next == '{' ? '}' : '>';
+      const std::size_t end = replacement.find(close, index + 2);
+      if (end == std::string::npos) {
+        code = "regex_group_name_invalid";
+        message = std::string("unterminated named group reference in "
+                              "replacement (expected '") +
+                  close + "')";
+        return false;
+      }
+      const std::string name = replacement.substr(index + 2, end - index - 2);
+      bool valid = !name.empty() && IsRegexGroupNameStart(name[0]);
+      for (std::size_t offset = 1; valid && offset < name.size(); ++offset) {
+        valid = IsRegexGroupNameChar(name[offset]);
+      }
+      if (!valid) {
+        code = "regex_group_name_invalid";
+        message =
+            "named group reference must match [A-Za-z_][A-Za-z0-9_]*: " +
+            replacement.substr(index, end - index + 1);
+        return false;
+      }
+      int group_number = -1;
+      for (const auto& entry : table.groups) {
+        if (entry.first == name) {
+          group_number = entry.second;
+          break;
+        }
+      }
+      if (group_number < 0) {
+        code = "regex_group_name_unknown";
+        message = "replacement references an unknown named group: " + name;
+        return false;
+      }
+      output += "$" + std::to_string(group_number);
+      index = end + 1;
+      continue;
+    }
+    // $1..$9, $&, $', $` keep their std::regex meaning.
+    output.push_back('$');
+    output.push_back(next);
+    index += 2;
+  }
+  return true;
+}
+
 RegexExecOutcome CheckRegexPreconditions(const std::string& pattern,
                                          const std::string& input) {
   RegexExecOutcome outcome;
@@ -1032,17 +1249,29 @@ RegexExecOutcome CheckRegexPreconditions(const std::string& pattern,
 RegexExecOutcome ExecuteRegexSearch(const std::string& pattern,
                                     const std::string& input,
                                     bool continuous) {
-  RegexExecOutcome outcome = CheckRegexPreconditions(pattern, input);
+  RegexExecOutcome outcome;
+  std::string translated;
+  NamedGroupTable table;
+  std::string translateCode;
+  std::string translateMessage;
+  if (!TranslateNamedGroups(pattern, translated, table, translateCode,
+                            translateMessage)) {
+    outcome.status = RegexExecStatus::CompileError;
+    outcome.code = translateCode;
+    outcome.message = translateMessage;
+    return outcome;
+  }
+  outcome = CheckRegexPreconditions(translated, input);
   if (outcome.status != RegexExecStatus::Ok) {
     return outcome;
   }
   const int timeout_ms = g_regex_timeout_ms.load();
   auto result = std::make_shared<RegexRunResult>();
   auto task = std::make_shared<RegexTask>();
-  task->work = [pattern, input, continuous, result] {
+  task->work = [translated, input, continuous, result] {
     std::string compileError;
     const std::shared_ptr<const std::regex> expression =
-        RegexCache::Instance().Get(pattern, compileError);
+        RegexCache::Instance().Get(translated, compileError);
     if (!expression) {
       result->failed = true;
       result->error = compileError;
@@ -1086,7 +1315,27 @@ RegexExecOutcome ExecuteRegexReplace(const std::string& pattern,
                                      const std::string& input,
                                      const std::string& replacement,
                                      int timeout_override_ms = 0) {
-  RegexExecOutcome outcome = CheckRegexPreconditions(pattern, input);
+  RegexExecOutcome outcome;
+  std::string translatedPattern;
+  NamedGroupTable table;
+  std::string translateCode;
+  std::string translateMessage;
+  if (!TranslateNamedGroups(pattern, translatedPattern, table, translateCode,
+                            translateMessage)) {
+    outcome.status = RegexExecStatus::CompileError;
+    outcome.code = translateCode;
+    outcome.message = translateMessage;
+    return outcome;
+  }
+  std::string translatedReplacement;
+  if (!TranslateNamedReplacement(replacement, table, translatedReplacement,
+                                 translateCode, translateMessage)) {
+    outcome.status = RegexExecStatus::CompileError;
+    outcome.code = translateCode;
+    outcome.message = translateMessage;
+    return outcome;
+  }
+  outcome = CheckRegexPreconditions(translatedPattern, input);
   if (outcome.status != RegexExecStatus::Ok) {
     return outcome;
   }
@@ -1094,17 +1343,18 @@ RegexExecOutcome ExecuteRegexReplace(const std::string& pattern,
       timeout_override_ms > 0 ? timeout_override_ms : g_regex_timeout_ms.load();
   auto result = std::make_shared<RegexRunResult>();
   auto task = std::make_shared<RegexTask>();
-  task->work = [pattern, input, replacement, result] {
+  task->work = [translatedPattern, input, translatedReplacement, result] {
     std::string compileError;
     const std::shared_ptr<const std::regex> expression =
-        RegexCache::Instance().Get(pattern, compileError);
+        RegexCache::Instance().Get(translatedPattern, compileError);
     if (!expression) {
       result->failed = true;
       result->error = compileError;
       return;
     }
     try {
-      result->output = std::regex_replace(input, *expression, replacement);
+      result->output =
+          std::regex_replace(input, *expression, translatedReplacement);
     } catch (const std::regex_error& error) {
       result->failed = true;
       result->error = error.what();
@@ -1138,8 +1388,24 @@ bool ValidateRegex(const std::string& pattern, std::string& message,
     }
     return false;
   }
+  // RULE-003: rewrite named groups to numbered ones first. Syntax errors
+  // (bad/duplicate names, unsupported named-group dialects) get their own
+  // stable codes; complexity analysis and compilation then see a plain
+  // ECMAScript pattern.
+  std::string translated;
+  NamedGroupTable table;
+  std::string translateCode;
+  std::string translateMessage;
+  if (!TranslateNamedGroups(pattern, translated, table, translateCode,
+                            translateMessage)) {
+    message = translateMessage;
+    if (code != nullptr) {
+      *code = translateCode;
+    }
+    return false;
+  }
   std::string reason;
-  if (!AnalyzeRegexComplexity(pattern, reason)) {
+  if (!AnalyzeRegexComplexity(translated, reason)) {
     message = "regex_too_complex: " + reason;
     if (code != nullptr) {
       *code = "regex_too_complex";
@@ -1147,7 +1413,7 @@ bool ValidateRegex(const std::string& pattern, std::string& message,
     return false;
   }
   try {
-    const std::regex compiled(pattern, std::regex::ECMAScript);
+    const std::regex compiled(translated, std::regex::ECMAScript);
     (void)compiled;
     return true;
   } catch (const std::regex_error& error) {
@@ -1848,6 +2114,287 @@ bool GetModifiedLocalTime(const std::filesystem::path& source, std::tm& out) {
 #endif
 }
 
+// RULE-010: created/accessed/modified timestamps. FileIdentity only carries
+// the last-write time, so the full set is read directly with Win32 GetFileTime
+// (the same API the Hub uses). FILE_FLAG_BACKUP_SEMANTICS lets directories be
+// opened too. On non-Windows builds only the modified time is available;
+// created/accessed stay 0 and the caller falls back to modified.
+struct SourceTimeSet {
+  std::int64_t modified = 0;
+  std::int64_t created = 0;
+  std::int64_t accessed = 0;
+};
+
+bool ReadSourceTimeSet(const std::filesystem::path& source,
+                       SourceTimeSet& out) {
+  out = SourceTimeSet{};
+#ifdef _WIN32
+  HANDLE handle = CreateFileW(
+      source.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  FILETIME created{};
+  FILETIME accessed{};
+  FILETIME modified{};
+  const BOOL ok = GetFileTime(handle, &created, &accessed, &modified);
+  CloseHandle(handle);
+  if (!ok) {
+    return false;
+  }
+  const auto toInt = [](const FILETIME& value) {
+    ULARGE_INTEGER parts;
+    parts.LowPart = value.dwLowDateTime;
+    parts.HighPart = value.dwHighDateTime;
+    return static_cast<std::int64_t>(parts.QuadPart);
+  };
+  out.created = toInt(created);
+  out.accessed = toInt(accessed);
+  out.modified = toInt(modified);
+  return true;
+#else
+  std::error_code error;
+  const auto fileTime = std::filesystem::last_write_time(source, error);
+  if (error) {
+    return false;
+  }
+  const auto systemTime =
+      std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+          fileTime - std::filesystem::file_time_type::clock::now() +
+          std::chrono::system_clock::now());
+  const std::time_t seconds = std::chrono::system_clock::to_time_t(systemTime);
+  out.modified =
+      (static_cast<std::int64_t>(seconds) + 11644473600LL) * 10000000LL;
+  return true;
+#endif
+}
+
+bool FileTimeToTm(std::int64_t filetime, bool utc, std::tm& out) {
+  out = std::tm{};
+  if (filetime <= 0) {
+    return false;
+  }
+#ifdef _WIN32
+  ULARGE_INTEGER value;
+  value.QuadPart = static_cast<ULONGLONG>(filetime);
+  FILETIME raw;
+  raw.dwLowDateTime = value.LowPart;
+  raw.dwHighDateTime = value.HighPart;
+  FILETIME converted = raw;
+  if (!utc) {
+    if (!FileTimeToLocalFileTime(&raw, &converted)) {
+      return false;
+    }
+  }
+  SYSTEMTIME systemTime;
+  if (!FileTimeToSystemTime(&converted, &systemTime)) {
+    return false;
+  }
+  out.tm_year = static_cast<int>(systemTime.wYear) - 1900;
+  out.tm_mon = static_cast<int>(systemTime.wMonth) - 1;
+  out.tm_mday = static_cast<int>(systemTime.wDay);
+  out.tm_hour = static_cast<int>(systemTime.wHour);
+  out.tm_min = static_cast<int>(systemTime.wMinute);
+  out.tm_sec = static_cast<int>(systemTime.wSecond);
+  out.tm_isdst = utc ? 0 : -1;
+  return true;
+#else
+  const std::time_t seconds =
+      static_cast<std::time_t>(filetime / 10000000LL - 11644473600LL);
+  std::tm converted{};
+#ifdef _MSC_VER
+  if (utc ? gmtime_s(&converted, &seconds) != 0
+          : localtime_s(&converted, &seconds) != 0) {
+    return false;
+  }
+#else
+  if ((utc ? gmtime_r(&seconds, &converted)
+           : localtime_r(&seconds, &converted)) == nullptr) {
+    return false;
+  }
+#endif
+  out = converted;
+  return true;
+#endif
+}
+
+// Resolves the requested timestamp for the date rule and {date:...} template
+// variable. A missing/unreadable source timestamp falls back to the modified
+// time (e.g. FAT volumes that report no accessed time); when the modified
+// time is unavailable too the caller reports date_unavailable.
+bool GetSourceTime(const std::filesystem::path& source,
+                   const std::string& sourceKind, const std::string& timezone,
+                   std::tm& out) {
+  out = std::tm{};
+  SourceTimeSet times;
+  if (!ReadSourceTimeSet(source, times)) {
+    return false;
+  }
+  std::int64_t value = times.modified;
+  if (sourceKind == "created") {
+    value = times.created;
+  } else if (sourceKind == "accessed") {
+    value = times.accessed;
+  }
+  if (value <= 0) {
+    value = times.modified;
+  }
+  if (value <= 0) {
+    return false;
+  }
+  return FileTimeToTm(value, timezone == "utc", out);
+}
+
+struct TemplateDateSpec {
+  std::string source = "modified";
+  std::string timezone = "local";
+  std::string format;
+};
+
+// Parses the argument of {date:...}. Leading colon segments may name the
+// timestamp source (modified/created/accessed) and the time zone (local/utc)
+// in either order; everything after them is the date format, so literal
+// formats such as HH:mm:ss keep working. Examples:
+//   ""                       -> modified, local, yyyyMMdd
+//   "yyyyMMdd"               -> modified, local, yyyyMMdd
+//   "created"                -> created, local, yyyyMMdd
+//   "created:yyyyMMdd"       -> created, local, yyyyMMdd
+//   "utc:yyyy-MM-dd"         -> modified, utc, yyyy-MM-dd
+//   "accessed:utc:HH:mm:ss"  -> accessed, utc, HH:mm:ss
+bool ParseTemplateDateArgument(const std::string& argument,
+                               TemplateDateSpec& spec, std::string& message) {
+  spec = TemplateDateSpec{};
+  std::string remaining = argument;
+  bool sawSource = false;
+  bool sawTimezone = false;
+  for (int step = 0; step < 2; ++step) {
+    const std::size_t colon = remaining.find(':');
+    const std::string head =
+        colon == std::string::npos ? remaining : remaining.substr(0, colon);
+    const bool isSource =
+        head == "modified" || head == "created" || head == "accessed";
+    const bool isTimezone = head == "local" || head == "utc";
+    if (isSource && !sawSource) {
+      spec.source = head;
+      sawSource = true;
+    } else if (isTimezone && !sawTimezone) {
+      spec.timezone = head;
+      sawTimezone = true;
+    } else {
+      break;
+    }
+    if (colon == std::string::npos) {
+      remaining.clear();
+      break;
+    }
+    remaining = remaining.substr(colon + 1);
+  }
+  spec.format = remaining;
+  if (!spec.format.empty()) {
+    std::string dateMessage;
+    if (!ValidateDateFormat(spec.format, dateMessage)) {
+      message = dateMessage;
+      return false;
+    }
+  }
+  return true;
+}
+
+// RULE-016: strict UTF-8 check for imported name tables. Returns false and
+// fills bad_offset on overlong sequences, surrogates, truncated sequences,
+// code points above U+10FFFF and raw NUL bytes.
+bool ValidateUtf8Bytes(const std::string& text, std::size_t& bad_offset) {
+  bad_offset = 0;
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    if (lead == 0) {
+      bad_offset = index;
+      return false;
+    }
+    if (lead < 0x80) {
+      ++index;
+      continue;
+    }
+    std::size_t length = 0;
+    std::uint32_t value = 0;
+    std::uint32_t minimum = 0;
+    if ((lead & 0xE0) == 0xC0) {
+      length = 2;
+      value = lead & 0x1F;
+      minimum = 0x80;
+    } else if ((lead & 0xF0) == 0xE0) {
+      length = 3;
+      value = lead & 0x0F;
+      minimum = 0x800;
+    } else if ((lead & 0xF8) == 0xF0) {
+      length = 4;
+      value = lead & 0x07;
+      minimum = 0x10000;
+    } else {
+      bad_offset = index;
+      return false;
+    }
+    if (index + length > text.size()) {
+      bad_offset = index;
+      return false;
+    }
+    for (std::size_t offset = 1; offset < length; ++offset) {
+      const unsigned char continuation =
+          static_cast<unsigned char>(text[index + offset]);
+      if ((continuation & 0xC0) != 0x80) {
+        bad_offset = index + offset;
+        return false;
+      }
+      value = (value << 6) | (continuation & 0x3F);
+    }
+    if (value < minimum || value > 0x10FFFF ||
+        (value >= 0xD800 && value <= 0xDFFF)) {
+      bad_offset = index;
+      return false;
+    }
+    index += length;
+  }
+  return true;
+}
+
+// Strips a leading UTF-8 BOM and validates the imported text. UTF-16/UTF-32
+// BOMs and raw NUL bytes are rejected with a readable hint instead of being
+// silently mangled.
+bool ValidateImportText(const std::string& text, std::string& cleaned,
+                        std::string& code, std::string& message) {
+  cleaned = text;
+  code.clear();
+  message.clear();
+  if (cleaned.size() >= 2 &&
+      ((static_cast<unsigned char>(cleaned[0]) == 0xFF &&
+        static_cast<unsigned char>(cleaned[1]) == 0xFE) ||
+       (static_cast<unsigned char>(cleaned[0]) == 0xFE &&
+        static_cast<unsigned char>(cleaned[1]) == 0xFF))) {
+    code = "name_import_invalid_utf8";
+    message =
+        "imported text looks like UTF-16 (BOM detected); save it as UTF-8";
+    return false;
+  }
+  if (cleaned.size() >= 3 &&
+      static_cast<unsigned char>(cleaned[0]) == 0xEF &&
+      static_cast<unsigned char>(cleaned[1]) == 0xBB &&
+      static_cast<unsigned char>(cleaned[2]) == 0xBF) {
+    cleaned.erase(0, 3);
+  }
+  std::size_t bad_offset = 0;
+  if (!ValidateUtf8Bytes(cleaned, bad_offset)) {
+    code = "name_import_invalid_utf8";
+    message = "imported text is not valid UTF-8 (first invalid byte at offset " +
+              std::to_string(bad_offset) +
+              "); save the file as UTF-8 without NUL bytes";
+    return false;
+  }
+  return true;
+}
+
 std::vector<std::string> SplitLines(const std::string& text) {
   std::vector<std::string> lines;
   std::size_t start = 0;
@@ -2166,12 +2713,11 @@ bool ParseTemplate(const std::string& text,
           }
         }
       } else if (token.name == "date") {
-        if (!token.argument.empty()) {
-          std::string dateMessage;
-          if (!ValidateDateFormat(token.argument, dateMessage)) {
-            message = dateMessage;
-            return false;
-          }
+        TemplateDateSpec spec;
+        std::string dateMessage;
+        if (!ParseTemplateDateArgument(token.argument, spec, dateMessage)) {
+          message = dateMessage;
+          return false;
         }
       } else if (token.name == "pinyin") {
         if (!token.argument.empty() && token.argument != "full" &&
@@ -2523,6 +3069,15 @@ std::size_t NextParentCounter(std::size_t op_index, const char* kind,
 
 }  // namespace
 
+// Stable RULE-003 error codes that ParseRuleSet must surface unchanged
+// (syntax errors keep the historical invalid_rules code).
+bool IsStableRegexErrorCode(const std::string& code) {
+  return code == "regex_too_complex" || code == "regex_group_name_invalid" ||
+         code == "regex_group_name_duplicate" ||
+         code == "regex_group_name_unknown" ||
+         code == "regex_named_group_unsupported";
+}
+
 bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
                   std::string& code, std::string& message) {
   out.ops.clear();
@@ -2566,8 +3121,8 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       if (ok) {
         std::string regexCode;
         ok = ValidateRegex(op.pattern, field_message, &regexCode);
-        if (!ok && regexCode == "regex_too_complex") {
-          field_code = "regex_too_complex";
+        if (!ok && IsStableRegexErrorCode(regexCode)) {
+          field_code = regexCode;
         }
       }
     } else if (op.type == "strip_suffix") {
@@ -2580,8 +3135,8 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       if (ok) {
         std::string regexCode;
         ok = ValidateRegex(op.pattern, field_message, &regexCode);
-        if (!ok && regexCode == "regex_too_complex") {
-          field_code = "regex_too_complex";
+        if (!ok && IsStableRegexErrorCode(regexCode)) {
+          field_code = regexCode;
         }
       }
     } else if (op.type == "parent_name") {
@@ -2607,19 +3162,65 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       if (ok) {
         std::string regexCode;
         ok = ValidateRegex(op.pattern, field_message, &regexCode);
-        if (!ok && regexCode == "regex_too_complex") {
-          field_code = "regex_too_complex";
+        if (!ok && IsStableRegexErrorCode(regexCode)) {
+          field_code = regexCode;
         }
       }
       if (ok) {
         ok = ReadStringField(item, "replacement", op.replacement, false,
                              kMaxPatternLength, field_message);
       }
+      if (ok) {
+        // Validate ${name} / $<name> references against the named groups at
+        // parse time so typos fail before any file is inspected.
+        std::string translatedPattern;
+        NamedGroupTable table;
+        std::string namedCode;
+        std::string namedMessage;
+        if (!TranslateNamedGroups(op.pattern, translatedPattern, table,
+                                  namedCode, namedMessage)) {
+          ok = false;
+          field_code = namedCode;
+          field_message = namedMessage;
+        } else if (!TranslateNamedReplacement(op.replacement, table,
+                                              translatedPattern, namedCode,
+                                              namedMessage)) {
+          ok = false;
+          field_code = namedCode;
+          field_message = namedMessage;
+        }
+      }
     } else if (op.type == "case") {
       ok = ReadEnumField(item, "mode", {"lower", "upper", "title", "capitalize"},
                          "lower", op.mode, field_message);
     } else if (op.type == "add_prefix" || op.type == "add_suffix") {
       ok = ReadStringField(item, "text", op.text, true, 256, field_message);
+    } else if (op.type == "insert_at") {
+      // RULE-001: insert text at a code-point position. position is an
+      // integer (0-based; negative counts from the end; out-of-range values
+      // clamp to the start/end) or the string "start"/"end".
+      ok = ReadStringField(item, "text", op.text, true, 256, field_message);
+      if (ok) {
+        ok = ReadEnumField(item, "target", {"stem", "full"}, "stem", op.target,
+                           field_message);
+      }
+      if (ok && item.contains("position") && !item["position"].is_null() &&
+          item["position"].is_string()) {
+        const std::string positionText = item["position"].get<std::string>();
+        if (positionText == "start") {
+          op.insert_position = 0;
+        } else if (positionText == "end") {
+          op.insert_position = kMaxInsertPosition;
+        } else {
+          ok = false;
+          field_message =
+              "position must be an integer, \"start\" or \"end\"";
+        }
+      } else if (ok) {
+        ok = ReadIntField(item, "position", -kMaxInsertPosition,
+                          kMaxInsertPosition, 0, op.insert_position,
+                          field_message);
+      }
     } else if (op.type == "trim") {
       ok = ReadEnumField(item, "mode", {"both", "start", "end"}, "both",
                          op.mode, field_message);
@@ -2667,82 +3268,147 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       ok = ReadStringField(item, "text", op.text, true, kMaxNameListLength,
                            field_message);
       if (ok) {
-        const std::vector<std::string> lines = SplitLines(op.text);
-        bool any = false;
-        for (const std::string& line : lines) {
-          const std::string trimmed = TrimSpaces(line);
-          if (trimmed.empty()) {
-            continue;
-          }
-          any = true;
-          std::string reason;
-          if (trimmed.size() > 512 ||
-              !ValidateFileNameUtf8(trimmed, reason)) {
-            ok = false;
-            field_message = "invalid imported name: " + trimmed;
-            break;
-          }
-        }
-        if (ok && !any) {
+        std::string cleaned;
+        std::string importCode;
+        std::string importMessage;
+        if (!ValidateImportText(op.text, cleaned, importCode, importMessage)) {
           ok = false;
-          field_message = "name list must contain at least one name";
+          field_code = importCode;
+          field_message = importMessage;
+        } else {
+          op.text = cleaned;
+          const std::vector<std::string> lines = SplitLines(cleaned);
+          bool any = false;
+          for (std::size_t lineIndex = 0; lineIndex < lines.size();
+               ++lineIndex) {
+            const std::string trimmed = TrimSpaces(lines[lineIndex]);
+            if (trimmed.empty()) {
+              continue;
+            }
+            any = true;
+            std::string reason;
+            if (trimmed.size() > 512 ||
+                !ValidateFileNameUtf8(trimmed, reason)) {
+              ok = false;
+              field_code = "name_list_invalid_name";
+              field_message = "line " + std::to_string(lineIndex + 1) +
+                              ": invalid imported name: " + trimmed +
+                              (reason.empty() ? "" : " (" + reason + ")");
+              break;
+            }
+          }
+          if (ok && !any) {
+            ok = false;
+            field_code = "name_list_empty";
+            field_message = "name list must contain at least one name";
+          }
         }
       }
     } else if (op.type == "name_map") {
       ok = ReadStringField(item, "text", op.text, true, kMaxNameListLength,
                            field_message);
       if (ok) {
-        const std::vector<std::string> lines = SplitLines(op.text);
-        for (const std::string& line : lines) {
-          const std::string trimmed = TrimSpaces(line);
-          if (trimmed.empty()) {
-            continue;
-          }
-          std::size_t separator = trimmed.find("=>");
-          std::size_t separatorLength = 2;
-          if (separator == std::string::npos) {
-            separator = trimmed.find('\t');
-            separatorLength = 1;
-          }
-          if (separator == std::string::npos) {
-            ok = false;
-            field_message =
-                "mapping lines must use old=>new or a tab separator";
-            break;
-          }
-          const std::string oldName =
-              TrimSpaces(trimmed.substr(0, separator));
-          const std::string newName =
-              TrimSpaces(trimmed.substr(separator + separatorLength));
-          std::string reason;
-          if (oldName.empty() || newName.empty()) {
-            ok = false;
-            field_message = "mapping lines must not have empty names";
-            break;
-          }
-          if (!ValidateFileNameUtf8(newName, reason)) {
-            ok = false;
-            field_message = "invalid mapped name: " + newName;
-            break;
-          }
-          op.name_map.emplace_back(oldName, newName);
-        }
-        if (ok && op.name_map.empty()) {
+        std::string cleaned;
+        std::string importCode;
+        std::string importMessage;
+        if (!ValidateImportText(op.text, cleaned, importCode, importMessage)) {
           ok = false;
-          field_message = "name map must contain at least one mapping";
-        }
-        if (ok) {
-          std::sort(op.name_map.begin(), op.name_map.end(),
-                    [](const auto& left, const auto& right) {
-                      return left.first < right.first;
-                    });
-          for (std::size_t index = 1; index < op.name_map.size(); ++index) {
-            if (op.name_map[index].first == op.name_map[index - 1].first) {
+          field_code = importCode;
+          field_message = importMessage;
+        } else {
+          op.text = cleaned;
+          const std::vector<std::string> lines = SplitLines(cleaned);
+          std::unordered_map<std::string, std::size_t> firstLineByKey;
+          for (std::size_t lineIndex = 0; lineIndex < lines.size();
+               ++lineIndex) {
+            const std::string trimmed = TrimSpaces(lines[lineIndex]);
+            if (trimmed.empty()) {
+              continue;
+            }
+            const std::string lineLabel =
+                "line " + std::to_string(lineIndex + 1);
+            std::size_t separator = trimmed.find("=>");
+            std::size_t separatorLength = 2;
+            bool tabSeparated = false;
+            if (separator == std::string::npos) {
+              separator = trimmed.find('\t');
+              separatorLength = 1;
+              tabSeparated = true;
+            }
+            if (separator == std::string::npos) {
               ok = false;
+              field_code = "name_map_missing_column";
               field_message =
-                  "duplicate mapping key: " + op.name_map[index].first;
+                  lineLabel +
+                  ": mapping lines must use old=>new or a tab separator";
               break;
             }
+            if (tabSeparated) {
+              // CSV/TSV rows with more than two columns are ambiguous; the
+              // frontend rejects them too with name_map_extra_columns.
+              std::size_t tabCount = 0;
+              for (const char character : trimmed) {
+                if (character == '\t') {
+                  ++tabCount;
+                }
+              }
+              if (tabCount > 1) {
+                ok = false;
+                field_code = "name_map_extra_columns";
+                field_message = lineLabel +
+                                ": mapping row has more than two columns";
+                break;
+              }
+            }
+            const std::string oldName =
+                TrimSpaces(trimmed.substr(0, separator));
+            const std::string newName =
+                TrimSpaces(trimmed.substr(separator + separatorLength));
+            if (oldName.empty()) {
+              ok = false;
+              field_code = "name_map_missing_key";
+              field_message =
+                  lineLabel + ": mapping line is missing the old name (key)";
+              break;
+            }
+            if (newName.empty()) {
+              ok = false;
+              field_code = "name_map_missing_value";
+              field_message =
+                  lineLabel + ": mapping line is missing the new name";
+              break;
+            }
+            std::string reason;
+            if (!ValidateFileNameUtf8(newName, reason)) {
+              ok = false;
+              field_code = "name_map_invalid_name";
+              field_message = lineLabel + ": invalid mapped name: " + newName +
+                              (reason.empty() ? "" : " (" + reason + ")");
+              break;
+            }
+            const auto existing = firstLineByKey.find(oldName);
+            if (existing != firstLineByKey.end()) {
+              ok = false;
+              field_code = "name_map_duplicate_key";
+              field_message =
+                  lineLabel + ": duplicate mapping key: " + oldName +
+                  " (first defined on line " +
+                  std::to_string(existing->second) + ")";
+              break;
+            }
+            firstLineByKey.emplace(oldName, lineIndex + 1);
+            op.name_map.emplace_back(oldName, newName);
+          }
+          if (ok && op.name_map.empty()) {
+            ok = false;
+            field_code = "name_map_empty";
+            field_message = "name map must contain at least one mapping";
+          }
+          if (ok) {
+            std::sort(op.name_map.begin(), op.name_map.end(),
+                      [](const auto& left, const auto& right) {
+                        return left.first < right.first;
+                      });
           }
         }
       }
@@ -2801,6 +3467,15 @@ bool ParseRuleSet(const nlohmann::json& rules, RuleSet& out,
       if (ok) {
         ok = ReadStringField(item, "separator", op.separator, false, 16,
                              field_message);
+      }
+      if (ok) {
+        ok = ReadEnumField(item, "source",
+                           {"modified", "created", "accessed"}, "modified",
+                           op.source, field_message);
+      }
+      if (ok) {
+        ok = ReadEnumField(item, "timezone", {"local", "utc"}, "local",
+                           op.timezone, field_message);
       }
     } else if (op.type == "template") {
       ok = ReadStringField(item, "text", op.text, true, kMaxTemplateLength,
@@ -2881,7 +3556,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
           op.pattern.empty() ? std::string(kDefaultStripPattern) : op.pattern;
       const RegexExecOutcome exec = ExecuteRegexSearch(pattern, stem, true);
       if (exec.status != RegexExecStatus::Ok) {
-        outcome.code = RegexFailureCode(exec.status);
+        outcome.code =
+            exec.code.empty() ? RegexFailureCode(exec.status) : exec.code;
         outcome.message = exec.message;
         return outcome;
       }
@@ -2894,7 +3570,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
                                       : op.pattern;
       const RegexExecOutcome exec = ExecuteRegexSearch(pattern, stem, false);
       if (exec.status != RegexExecStatus::Ok) {
-        outcome.code = RegexFailureCode(exec.status);
+        outcome.code =
+            exec.code.empty() ? RegexFailureCode(exec.status) : exec.code;
         outcome.message = exec.message;
         return outcome;
       }
@@ -2916,7 +3593,8 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       const RegexExecOutcome exec =
           ExecuteRegexReplace(op.pattern, stem, op.replacement);
       if (exec.status != RegexExecStatus::Ok) {
-        outcome.code = RegexFailureCode(exec.status);
+        outcome.code =
+            exec.code.empty() ? RegexFailureCode(exec.status) : exec.code;
         outcome.message = exec.message;
         return outcome;
       }
@@ -2927,6 +3605,54 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
       stem = op.text + stem;
     } else if (op.type == "add_suffix") {
       stem = stem + op.text;
+    } else if (op.type == "insert_at") {
+      // RULE-001: insert text at a Unicode code-point position. The position
+      // is resolved against the target (stem or full name) and clamped to
+      // its bounds; negative positions count from the end.
+      const auto resolveIndex = [](int position, std::size_t length) {
+        if (position >= 0) {
+          const std::size_t positive = static_cast<std::size_t>(position);
+          return positive < length ? positive : length;
+        }
+        const std::size_t fromEnd =
+            static_cast<std::size_t>(-static_cast<long long>(position));
+        if (fromEnd >= length) {
+          return std::size_t{0};
+        }
+        return length - fromEnd;
+      };
+      const auto insertInto = [&](const std::string& target) {
+        std::vector<std::string> raw;
+        DecodeUtf8Codes(target, raw);
+        const std::size_t index = resolveIndex(op.insert_position, raw.size());
+        std::string result;
+        result.reserve(target.size() + op.text.size());
+        for (std::size_t i = 0; i < index; ++i) {
+          result += raw[i];
+        }
+        result += op.text;
+        for (std::size_t i = index; i < raw.size(); ++i) {
+          result += raw[i];
+        }
+        return result;
+      };
+      if (op.target == "full" && !isDirectory) {
+        // Insert into the complete name (extension included), then split the
+        // result again so later rules keep their stem/extension semantics.
+        const std::string inserted = insertInto(stem + extension);
+        const FsPath insertedPath = Utf8ToPath(inserted);
+        const std::string insertedExtension =
+            PathToUtf8(insertedPath.extension());
+        if (!insertedExtension.empty()) {
+          stem = PathToUtf8(insertedPath.stem());
+          extension = insertedExtension;
+        } else {
+          stem = inserted;
+          extension.clear();
+        }
+      } else {
+        stem = insertInto(stem);
+      }
     } else if (op.type == "trim") {
       stem = TrimAscii(stem, op.mode.empty() ? "both" : op.mode);
     } else if (op.type == "numbering") {
@@ -3041,14 +3767,19 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
         extension = normalized.empty() ? std::string() : "." + normalized;
       }
     } else if (op.type == "date") {
-      std::tm modified{};
-      if (!GetModifiedLocalTime(source, modified)) {
+      std::tm timestamp{};
+      if (!GetSourceTime(source, op.source.empty() ? "modified" : op.source,
+                         op.timezone.empty() ? "local" : op.timezone,
+                         timestamp)) {
         outcome.code = "date_unavailable";
-        outcome.message = "could not read source modified time";
+        outcome.message = "could not read source " +
+                          (op.source.empty() ? std::string("modified")
+                                             : op.source) +
+                          " time";
         return outcome;
       }
       const std::string value = FormatDateTime(
-          modified, op.format.empty() ? kDefaultDateFormat : op.format);
+          timestamp, op.format.empty() ? kDefaultDateFormat : op.format);
       if (op.position == "suffix") {
         stem = stem + op.separator + value;
       } else {
@@ -3133,15 +3864,24 @@ NameOutcome ApplyRuleSet(const std::filesystem::path& source,
           rendered +=
               FormatNumber(static_cast<int>(context.item_index + 1), padding);
         } else if (token.name == "date") {
-          std::tm modified{};
-          if (!GetModifiedLocalTime(source, modified)) {
+          TemplateDateSpec spec;
+          std::string specMessage;
+          if (!ParseTemplateDateArgument(token.argument, spec, specMessage)) {
+            outcome.code = "invalid_rule";
+            outcome.message = specMessage;
+            return outcome;
+          }
+          std::tm timestamp{};
+          if (!GetSourceTime(source, spec.source, spec.timezone, timestamp)) {
             outcome.code = "date_unavailable";
-            outcome.message = "could not read source modified time";
+            outcome.message =
+                "could not read source " + spec.source + " time";
             return outcome;
           }
           rendered += FormatDateTime(
-              modified,
-              token.argument.empty() ? kDefaultDateFormat : token.argument);
+              timestamp,
+              spec.format.empty() ? std::string(kDefaultDateFormat)
+                                  : spec.format);
         } else if (token.name == "size") {
           const std::optional<FileIdentity> identity =
               GetFileIdentity(source);
@@ -3459,16 +4199,20 @@ bool MatchesRegexFilters(const std::string& file_name,
   }
   const auto runPattern = [&](const std::string& pattern, bool& matched) {
     const RegexExecOutcome exec = ExecuteRegexSearch(pattern, file_name, false);
-    if (exec.status != RegexExecStatus::Ok) {
-      included = false;
-      message = exec.message;
-      if (code != nullptr) {
-        *code = exec.status == RegexExecStatus::CompileError
-                    ? "invalid_filters"
-                    : RegexFailureCode(exec.status);
+      if (exec.status != RegexExecStatus::Ok) {
+        included = false;
+        message = exec.message;
+        if (code != nullptr) {
+          if (!exec.code.empty()) {
+            *code = exec.code;
+          } else {
+            *code = exec.status == RegexExecStatus::CompileError
+                        ? "invalid_filters"
+                        : RegexFailureCode(exec.status);
+          }
+        }
+        return false;
       }
-      return false;
-    }
     matched = exec.matched;
     return true;
   };
@@ -3525,7 +4269,7 @@ bool ScriptRegexReplace(const std::string& input, const std::string& pattern,
   const RegexExecOutcome exec =
       ExecuteRegexReplace(pattern, input, replacement, budget);
   if (exec.status != RegexExecStatus::Ok) {
-    code = RegexFailureCode(exec.status);
+    code = exec.code.empty() ? RegexFailureCode(exec.status) : exec.code;
     message = exec.message;
     return false;
   }

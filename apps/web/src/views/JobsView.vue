@@ -255,6 +255,15 @@ const counts = computed(() => {
   return result;
 });
 
+// Control endpoints (pause/resume/cancel/retry) return the compact job view:
+// metadata, progress and counts without the per-item array. The full item
+// list is fetched lazily through GET /jobs/{id} when the drawer needs it.
+const detailItemCount = computed(() => {
+  const job = detail.value;
+  if (!job) return 0;
+  return job.item_count ?? job.items?.length ?? job.progress?.total ?? 0;
+});
+
 const detailStats = computed(() => {
   const job = detail.value;
   if (!job) return [];
@@ -271,7 +280,7 @@ const detailStats = computed(() => {
   ].filter((entry) => entry.value > 0);
   return entries.length > 0
     ? entries
-    : [{ key: "total", label: t("jobs.detail.stat.total"), value: job.items.length }];
+    : [{ key: "total", label: t("jobs.detail.stat.total"), value: detailItemCount.value }];
 });
 
 const detailSourceDir = computed(() => {
@@ -456,7 +465,7 @@ async function undoCurrent() {
   try {
     await ElMessageBox.confirm(
       t("jobs.undoConfirm.message", {
-        n: detail.value.items.filter((item) => item.status === "done").length,
+        n: detail.value.summary?.done ?? detail.value.items.filter((item) => item.status === "done").length,
       }),
       t("jobs.undoConfirm.title"),
       {
@@ -509,7 +518,15 @@ async function afterJobAction(job: Job, message: string, level: "success" | "war
   else if (level === "info") ElMessage.info(message);
   else ElMessage.success(message);
   if (detail.value && detail.value.id === job.id) {
-    detail.value = job;
+    if (job.items_omitted) {
+      // Keep the rows already loaded in the drawer and refresh the full job in
+      // the background; the compact response still carries the new state and
+      // counts, so the header/stats update immediately.
+      detail.value = { ...detail.value, ...job, items: detail.value.items };
+      void loadDetail(job.id, true);
+    } else {
+      detail.value = job;
+    }
   }
   await loadJobs(true);
 }
@@ -909,7 +926,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <p v-if="detail" class="drawer-sub">
-            {{ t("jobs.detail.created", { time: formatDate(detail.created_at), count: detail.items.length }) }}
+            {{ t("jobs.detail.created", { time: formatDate(detail.created_at), count: detailItemCount }) }}
             <span class="drawer-full-id mono" :title="activeJobId"> · {{ activeJobId }}</span>
           </p>
           <p v-if="detailMeta.length > 0" class="drawer-meta">

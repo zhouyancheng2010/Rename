@@ -2101,7 +2101,8 @@ TEST_CASE("advanced metadata parsers fail safely on corrupt or truncated input")
   CHECK(badIptcInfo.title == "IPTC Title");
   CHECK(badIptcInfo.description.empty());
 
-  // Compressed iTXt is skipped (zlib is not linked), no crash.
+  // Compressed iTXt with an invalid zlib payload is skipped safely. Valid
+  // zlib-compressed iTXt/zTXt streams are covered by test_metadata_v3.cpp.
   const std::string compressedPng = MakePng({
       {"iTXt", PngItxtPayload("XML:com.adobe.xmp", "not-zlib", true)},
   });

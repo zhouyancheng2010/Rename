@@ -71,6 +71,7 @@ export type RuleType =
   | "pinyin"
   | "extension"
   | "split_template"
+  | "insert_at"
   | "script";
 
 export interface ApiRule {
@@ -87,8 +88,16 @@ export interface ApiRule {
   step?: number;
   padding?: number;
   separator?: string;
-  position?: "prefix" | "suffix" | "only";
+  // numbering/delete_position/date use prefix|suffix|only; RULE-001 insert_at
+  // uses a zero-based code-point index (negative counts from the end) or the
+  // string aliases "start"/"end".
+  position?: "prefix" | "suffix" | "only" | number | string;
+  // RULE-001 insert_at: "stem" (default) or "full".
+  target?: "stem" | "full";
   format?: string;
+  // RULE-010 date rule: timestamp source and time zone.
+  source?: "modified" | "created" | "accessed";
+  timezone?: "local" | "utc";
   seed?: string;
   counter_scope?: "global" | "parent";
   random_length?: number;
@@ -115,6 +124,13 @@ export interface Filters {
   modified_before?: number;
   readonly?: boolean;
   hidden?: boolean;
+  // SEL-003: maximum nesting depth relative to the source root (0 = only
+  // entries directly inside the root, -1/absent = unlimited).
+  max_depth?: number;
+  // SEL-003: directory names or glob patterns to prune (case-insensitive).
+  exclude_dirs?: string[];
+  // SEL-003: absolute source root used by max_depth/exclude_dirs.
+  base_dir?: string;
 }
 
 export interface PlanItem {
@@ -136,9 +152,18 @@ export interface PlanSummary {
   skipped: number;
 }
 
+// SEL-007: non-blocking plan warning (e.g. protected_path_warning). Only
+// present when there is something to warn about.
+export interface PlanWarning {
+  code: string;
+  message: string;
+  paths: string[];
+}
+
 export interface PlanResult {
   items: PlanItem[];
   summary: PlanSummary;
+  warnings?: PlanWarning[];
 }
 
 export interface JobItem {
@@ -178,6 +203,10 @@ export interface Job {
   rules: ApiRule[];
   items: JobItem[];
   summary: Record<string, number>;
+  // Present on compact control responses (pause/resume/cancel/retry): the
+  // per-item array is omitted and item_count carries the total.
+  item_count?: number;
+  items_omitted?: boolean;
 }
 
 export interface JobSummary {
@@ -296,6 +325,7 @@ export function scanDirectory(
   includeFiles: boolean,
   includeDirectories: boolean,
   limit = 5000,
+  options?: { excludeDirs?: string[]; maxDepth?: number },
 ): Promise<ScanResult> {
   const query = new URLSearchParams({
     path,
@@ -304,6 +334,12 @@ export function scanDirectory(
     include_dirs: includeDirectories ? "1" : "0",
     limit: String(limit),
   });
+  if (options?.excludeDirs && options.excludeDirs.length > 0) {
+    query.set("exclude_dirs", options.excludeDirs.join(";"));
+  }
+  if (options?.maxDepth !== undefined && options.maxDepth >= 0) {
+    query.set("max_depth", String(options.maxDepth));
+  }
   return request<ScanResult>(`/fs/scan?${query.toString()}`);
 }
 
@@ -331,7 +367,10 @@ function hasFilters(filters?: Filters): boolean {
     Boolean(filters.modified_after) ||
     Boolean(filters.modified_before) ||
     Boolean(filters.readonly) ||
-    Boolean(filters.hidden)
+    Boolean(filters.hidden) ||
+    (filters.max_depth !== undefined && filters.max_depth >= 0) ||
+    (filters.exclude_dirs?.length ?? 0) > 0 ||
+    Boolean(filters.base_dir)
   );
 }
 
@@ -639,12 +678,15 @@ export interface ExtractRequest {
   output_dir: string;
   file_name: string;
   format?: string;
+  // SEL-003: exclude_dirs/max_depth/base_dir applied to the exported list.
+  filters?: Filters;
 }
 
 export interface ExtractResult {
   file: string;
   count: number;
   columns: string[];
+  filtered?: number;
 }
 
 export function extractNames(body: ExtractRequest): Promise<ExtractResult> {

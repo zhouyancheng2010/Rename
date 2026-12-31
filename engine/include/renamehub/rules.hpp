@@ -46,6 +46,69 @@ namespace rh {
 //              {counter:parent:2} pads the parent-local counter.
 //   {uuid}: UUID v4 derived from seed + item_index, matching numbering mode
 //           "uuid"; {uuid:<seed>} overrides the seed for that reference.
+//
+// RULE-001 insert_at (new rule type, inserted at a code-point position):
+//   {"type":"insert_at","position":<int>,"text":"...","target":"stem|full"}
+//   position: zero-based Unicode code-point index. Negative values count from
+//             the end (-1 inserts before the last code point). Positions
+//             outside the target are clamped to its start/end, so an
+//             oversized position appends and -100000 prepends. The accepted
+//             JSON range is -10000..10000. The string aliases "start" (0) and
+//             "end" (append) are also accepted.
+//   text:     inserted text (1..256 bytes, required and non-empty).
+//   target:   "stem" (default) inserts into the file stem and keeps the
+//             original extension; "full" inserts into the complete name
+//             (including the extension) and re-splits the result into
+//             stem/extension so later rules behave consistently. Folders are
+//             always treated as a single name (no extension).
+//
+// RULE-003 named capture groups:
+//   regex_replace (and strip_prefix/strip_suffix, which only search) accept
+//   (?<name>...) named groups. The replacement string accepts ${name} and
+//   $<name> in addition to the existing $1..$9 / $& / $' / $` / $$ syntax.
+//   Names must match [A-Za-z_][A-Za-z0-9_]* (max 32 characters) and be
+//   unique. Named groups share the left-to-right numbering of unnamed
+//   capturing groups. Unsupported syntax is reported with a stable code:
+//     regex_group_name_invalid      malformed name or unterminated reference
+//     regex_group_name_duplicate    the same name is declared twice
+//     regex_group_name_unknown      replacement references an undeclared name
+//     regex_named_group_unsupported (?P<name>...) or (?'name'...) syntax
+//   The existing regex complexity guard, input-length limit and timeout
+//   worker run on the translated pattern exactly as before.
+//
+// RULE-010 date sources and time zones:
+//   date rule: {"type":"date","source":"modified|created|accessed",
+//               "timezone":"local|utc","format":"yyyyMMdd",...}
+//   source defaults to "modified"; timezone defaults to "local" (the
+//   behaviour of earlier versions). "utc" formats the raw UTC timestamp.
+//   When the requested timestamp is missing (0) or cannot be read, the rule
+//   falls back to the modified time; when that is unavailable too the item
+//   fails with date_unavailable.
+//   template: {date} and {date:<format>} keep working; the new forms are
+//   {date:<source>}, {date:<source>:<format>}, {date:utc:<format>},
+//   {date:local:<format>} and {date:<source>:<utc|local>:<format>}. The
+//   source/timezone keywords are only recognised as the leading colon
+//   segments, so a literal format such as HH:mm:ss keeps working. Unknown
+//   format tokens are emitted literally; empty format falls back to
+//   yyyyMMdd; formats containing braces or longer than 64 bytes are rejected
+//   when the rule is parsed.
+//
+// RULE-016 name import (name_list / name_map) error codes:
+//   The imported text is validated when the rule set is parsed. A UTF-8 BOM
+//   at the start is stripped, CRLF/LF and blank lines are ignored. Stable
+//   codes (message includes the 1-based line number):
+//     name_import_invalid_utf8   text is not valid UTF-8 or contains NUL
+//     name_list_empty            no usable names
+//     name_map_empty             no usable mappings
+//     name_map_missing_column    a mapping line has no => / tab separator
+//     name_map_missing_key       mapping line has an empty old name
+//     name_map_missing_value     mapping line has an empty new name
+//     name_map_duplicate_key     the same old name is mapped twice
+//     name_map_extra_columns     a tab-separated mapping row has >2 columns
+//     name_list_invalid_name     imported name is not a valid Windows name
+//     name_map_invalid_name      mapped new name is not a valid Windows name
+//   Blank lines are skipped; a list shorter than the batch still reports
+//   name_list_exhausted at apply time (unchanged).
 
 struct RuleOp {
   std::string type;
@@ -80,6 +143,13 @@ struct RuleOp {
   // The rearrangement template lives in `text` and uses {0}, {1}, ... {N}.
   std::string delimiter;
   bool trim_fields = false;
+  // RULE-001 insert_at: zero-based code-point insertion position (negative
+  // counts from the end) and whether to insert into the stem or full name.
+  int insert_position = 0;
+  std::string target = "stem";
+  // RULE-010 date rule: timestamp source and time zone ("local" or "utc").
+  std::string source = "modified";
+  std::string timezone = "local";
   // script (RULE-017): source of a restricted sandbox script. The script
   // receives the current name through whitelisted functions (name(), ext(),
   // full(), parent(), index(), ...) and must return the complete new file

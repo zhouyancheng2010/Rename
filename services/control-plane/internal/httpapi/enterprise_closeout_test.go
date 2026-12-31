@@ -662,23 +662,43 @@ func TestApprovalGetAndAuditExportByOrganization(t *testing.T) {
 
 /* -------------------------------- WebAuthn -------------------------------- */
 
-func TestWebAuthnInterfaceIsExplicitlyUnavailable(t *testing.T) {
+func TestWebAuthnDisabledByDefault(t *testing.T) {
 	server, _, adminToken := enterpriseServer(t, nil)
 	response := performRequest(server, http.MethodGet, "/api/v1/auth/webauthn", "", adminToken)
 	expectStatus(t, "webauthn status", response, http.StatusOK)
 	data := decodeData(t, response)
-	if data["available"] != false || data["supported"] != false {
-		t.Fatalf("WebAuthn must be reported as unavailable: %v", data)
+	if data["available"] != false || data["enabled"] != false || data["supported"] != false {
+		t.Fatalf("WebAuthn must be reported as disabled by default: %v", data)
 	}
 	if credentials, ok := data["credentials"].([]any); !ok || len(credentials) != 0 {
 		t.Fatalf("expected empty credential list: %v", data["credentials"])
 	}
-	if note, _ := data["note"].(string); note == "" || !strings.Contains(strings.ToLower(note), "not implemented") {
-		t.Fatalf("webauthn note should state the limitation: %q", note)
+	if note, _ := data["note"].(string); note == "" || !strings.Contains(strings.ToLower(note), "disabled") {
+		t.Fatalf("webauthn note should state that the feature is disabled: %q", note)
 	}
-	response = performRequest(server, http.MethodPost, "/api/v1/auth/webauthn/register", "{}", adminToken)
-	expectStatus(t, "webauthn register", response, http.StatusNotImplemented)
-	expectErrorCode(t, "webauthn register", response, "webauthn_not_implemented")
+	// Every ceremony endpoint returns an explicit webauthn_disabled error.
+	for _, path := range []string{
+		"/api/v1/auth/webauthn/register",
+		"/api/v1/auth/webauthn/register/options",
+		"/api/v1/auth/webauthn/register/verify",
+		"/api/v1/auth/webauthn/login/options",
+		"/api/v1/auth/webauthn/login/verify",
+	} {
+		response = performRequest(server, http.MethodPost, path, "{}", adminToken)
+		expectStatus(t, "webauthn disabled "+path, response, http.StatusForbidden)
+		expectErrorCode(t, "webauthn disabled "+path, response, "webauthn_disabled")
+	}
+	// Login options are anonymous; when disabled they still fail explicitly.
+	response = performRequest(server, http.MethodPost, "/api/v1/auth/webauthn/login/options", "{}", "")
+	expectStatus(t, "anonymous disabled login options", response, http.StatusForbidden)
+	expectErrorCode(t, "anonymous disabled login options", response, "webauthn_disabled")
+	// The status endpoint still requires authentication.
 	response = performRequest(server, http.MethodGet, "/api/v1/auth/webauthn", "", "")
 	expectStatus(t, "anonymous webauthn status", response, http.StatusUnauthorized)
+	// SSO status advertises WebAuthn availability.
+	response = performRequest(server, http.MethodGet, "/api/v1/auth/sso/status", "", "")
+	expectStatus(t, "sso status", response, http.StatusOK)
+	if decodeData(t, response)["webauthn_available"] != false {
+		t.Fatalf("sso status must report webauthn_available=false when disabled")
+	}
 }

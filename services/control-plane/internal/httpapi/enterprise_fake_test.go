@@ -1088,6 +1088,11 @@ func (s *fakeStore) CreateAgentWithOptions(_ context.Context, input store.AgentC
 		if existing.agent.Name == input.Name {
 			return store.Agent{}, store.ErrAgentNameExists
 		}
+		if input.MTLSFingerprint != "" && existing.agent.RevokedAt == nil &&
+			existing.agent.Status != store.AgentStatusRevoked &&
+			existing.agent.MTLSFingerprint == input.MTLSFingerprint {
+			return store.Agent{}, store.ErrAgentMTLSFingerprintInUse
+		}
 	}
 	agent := store.Agent{
 		ID:                        fmt.Sprintf("agt_%04d", len(s.agentOrder)+1),
@@ -1101,6 +1106,7 @@ func (s *fakeStore) CreateAgentWithOptions(_ context.Context, input store.AgentC
 		PathScopes:                copyStrings(input.PathScopes),
 		RegisteredRoots:           []string{},
 		CreatedAt:                 s.entNow(),
+		MTLSFingerprint:           input.MTLSFingerprint,
 	}
 	s.agents[agent.ID] = &fakeAgent{agent: agent, regHash: input.RegistrationCodeHash}
 	s.agentOrder = append(s.agentOrder, agent.ID)
