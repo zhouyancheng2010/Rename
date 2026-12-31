@@ -2,11 +2,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 生成时间 | 2026-12-30T21:56:21+08:00 |
+| 生成时间 | 2026-12-31T12:08:55+08:00 |
 | 产品版本 | 0.1.0（来源：`VERSION`） |
-| Git 提交 | `e8659516e293332a26ab6aed4f952b297ad619cb`（2026-12-30T21:37:47+08:00） |
+| Git 提交 | `0871acba5df5fc4e1a5f265dafabdb53e633d4f7`（2026-12-31T11:35:16+08:00） |
 | 工作区 | 干净 |
-| 对应 SBOM | `SBOM/cyclonedx.json`（SHA256 `efc94ba5e0326707d4ce09bf77f01bff3b8d664c62814aed3bd14fdeb3e2ee40`） |
+| 对应 SBOM | `SBOM/cyclonedx.json`（SHA256 `6484f3b047b29de13fbb52955267c06d7576c37e17bd44bf533498a851ab7cd2`） |
 | 审查状态 | **草稿，未经法务复核；不构成法律意见或合规结论** |
 | 生成脚本 | `scripts/release-sbom.ps1`（只读本地文件，不联网，不读取 `.env`/含部署口令文件） |
 
@@ -44,18 +44,18 @@
 
 | 组件 | 版本 | 角色 | 路径/产物 | SHA256 | 许可证 | 备注 |
 |---|---|---|---|---|---|---|
-| RenameHub central control plane (Go rh-server) | 0.1.0 | control-plane | `build/bin/control-plane/` | `b1ab141fdded4eab8aa95955630c566557729aa98c8cf81e9e8e20798cc7c184` | NOASSERTION（项目未声明） | First-party component; product license not declared. Docker image digest is listed separately. |
+| RenameHub central control plane (Go rh-server) | 0.1.0 | control-plane | `build/bin/control-plane/` | `566c49be6f4256cef42ff26e5ef4b5f7b67a0da62e634d194e6849c0644289c4` | NOASSERTION（项目未声明） | First-party component; product license not declared. Docker image digest is listed separately. |
 | RenameHub desktop shell (Electron) | 0.1.0 | desktop-shell | `apps/desktop` | — | NOASSERTION（项目未声明） | First-party source; Electron runtime and Chromium are listed separately. |
-| RenameHub Docker/Web bundle (images tar + Synology compose) | 0.1.0 | docker-web-bundle | `artifacts/docker-synology/renamehub-docker-0.1.0` | `b2871f129d919200af1ad5fa0fcdacaa4098322dc677ae51c3e2425a3c891e32` | NOASSERTION（项目未声明） | docker-compose.yml and DEPLOY-NOTES.txt contain generated deployment passwords. They are hashed only, never copied into this SBOM, and must NOT be uploaded to the acceptance platform; deliver a redacted/no-secret template instead. |
-| RenameHub Local Hub (C++ engine + HTTP hub) | 0.1.0 | hub | `build/bin/Release/rh-hub.exe` | `13e286a7449d83c445acb72d282eda7bb9ac89156417a45060bf4dd25b65a4f7` | NOASSERTION（项目未声明） | First-party component. No project LICENSE file is present in the repository; product licensing terms must be confirmed by legal review. |
-| RenameHub MSI installer | 0.1.0 | installer-msi | `artifacts/win/RenameHub-0.1.0.msi` | `ddac8fcf6a8ab65253312b887238638cdd1355fd5ced63fd9f6386434db6a6ee` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHub NSIS installer (setup.exe) | 0.1.0 | installer-nsis | `artifacts/win/RenameHub-0.1.0-setup.exe` | `42d0b548120022cf1b2b79d9418afa4ceaaf8af1da4ad78ddd9d3d911e3397e4` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHub single-file portable (portable.exe) | 0.1.0 | installer-portable-single | `artifacts/win/RenameHub-0.1.0-portable.exe` | `18c33cf650184949608fe60fa8546edf0ce9dd792212189b8bac83becf27c1e7` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHub ZIP portable | 0.1.0 | installer-portable-zip | `artifacts/win/RenameHub-0.1.0-win-x64-portable.zip` | `8d2f7104d2e653b438c23ad90c7a41d4870724faa91815db6821f5529d8868b6` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
-| RenameHubAgent Windows service (rh-service) | 0.1.0 | service | `build/bin/Release/rh-service.exe` | `771e6d9e3a90b8f49c4e3ab2ae852c69268e04d55d76bbf4bb9b7648b43e6650` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
+| RenameHub Docker/Web bundle (images tar + Synology compose) | 0.1.0 | docker-web-bundle | `artifacts/docker-synology/renamehub-docker-0.1.0` | `171d3585627364bd49413f40da206c235991b2c04a0fbb092342c532639b991a` | NOASSERTION（项目未声明） | docker-compose.yml and DEPLOY-NOTES.txt contain generated deployment passwords. They are hashed only, never copied into this SBOM, and must NOT be uploaded to the acceptance platform; deliver a redacted/no-secret template instead. |
+| RenameHub Local Hub (C++ engine + HTTP hub) | 0.1.0 | hub | `build/bin/Release/rh-hub.exe` | `2cf278d36222eda14af81d5b639adb3423f511a8893a267351e5b8ad6181c67f` | NOASSERTION（项目未声明） | First-party component. No project LICENSE file is present in the repository; product licensing terms must be confirmed by legal review. |
+| RenameHub MSI installer | 0.1.0 | installer-msi | `artifacts/win/RenameHub-0.1.0.msi` | `83fdaec2d7fdd8ac7dbe6a5af49618e6d5efc5a9073e1a7be9fab6a18afba658` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHub NSIS installer (setup.exe) | 0.1.0 | installer-nsis | `artifacts/win/RenameHub-0.1.0-setup.exe` | `cec7adf2086eaf04e6a7e2ce6c49aceeacf44ee05625e2b866c4ffac4a74e187` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHub single-file portable (portable.exe) | 0.1.0 | installer-portable-single | `artifacts/win/RenameHub-0.1.0-portable.exe` | `23a488b39396f1e8b6a0dd442b2ea3f59f8c48b484d9b774ca63f6a1ca5366c0` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHub ZIP portable | 0.1.0 | installer-portable-zip | `artifacts/win/RenameHub-0.1.0-win-x64-portable.zip` | `47d035d7a8287dff141f7f4d7d99c45a3b292cbfaa4a3c62fc90b318b2ec9d48` | NOASSERTION（项目未声明） | Unsigned test package; not for formal release. Built artifact listed with SHA-256; see release-manifest.json for provenance. |
+| RenameHubAgent Windows service (rh-service) | 0.1.0 | service | `build/bin/Release/rh-service.exe` | `a82093f977c7a67f625b2a2b69f7fc266495e0f800405546f768709eb1bbc05a` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
 | RenameHubShellExt (classic Explorer context menu) | 0.1.0 | shell-extension | `build/bin/Release/RenameHubShellExt.dll` | `bd08daf623904210256f11f5b8399e3409f4722d2f4c4d1c4e14ef0bcfda56f0` | NOASSERTION（项目未声明） | First-party component; product license not declared. |
 | RenameHub first-party source inventory (round-1 modules, scripts and packaging) | 0.1.0 | source-inventory | `engine/src; engine/include; services/control-plane; apps/web/src; apps/desktop; scripts; packaging` | — | NOASSERTION（项目未声明） | Source inventory for traceability; not a build artifact and not distributed in the packages. |
-| RenameHub web workbench (Vue 3 SPA) | 0.1.0 | web-spa | `apps/web/dist` | `97121f569c4499fd8f36e6315bbcf342be3687c005a847a46069fffc9ae40bf9` | NOASSERTION（项目未声明） | First-party component; built assets under apps/web/dist; product license not declared. |
+| RenameHub web workbench (Vue 3 SPA) | 0.1.0 | web-spa | `apps/web/dist` | `79a6693a6797399f8b60c68aed16937247a2c2fe8b0c99a2a7970aeeac4b587a` | NOASSERTION（项目未声明） | First-party component; built assets under apps/web/dist; product license not declared. |
 
 > 安装包与 Docker 包的完整 SHA256、大小、构建时间与来源见 `artifacts/release/release-manifest.json`。`docker-compose.yml` 与 `DEPLOY-NOTES.txt` 含部署口令，**不随本清单分发**，仅记录哈希。
 
@@ -235,7 +235,7 @@
 
 | 镜像 | 角色 | Image ID / Digest | 基础镜像 | 许可证 | 备注 |
 |---|---|---|---|---|---|
-| `renamehub-control-plane:0.1.0` | runtime-image | `sha256:23a4d5097f1a7e5680ad6ba2eeb505989434cbf9cf801285591d653611f03b33` | golang:1.27.5-bookworm (build) -> debian:bookworm-slim (runtime) | NOASSERTION（混合） | Control-plane image built from services/control-plane; Dockerfile uses a Go build stage and a Debian slim runtime stage. Image build-id is not embedded as a label; verify /api/v1/health in the running container. Container base images include OS packages under mixed licenses (e.g. GPL/LGPL for Debian/Alpine userland, PostgreSQL license for Postgres); legal review required. This SBOM does not enumerate image layers. |
+| `renamehub-control-plane:0.1.0` | runtime-image | `sha256:9b211cc9f420599777cebc6d4fc0498ce9ec43c62f1c467bca51a91f16ed5341` | golang:1.27.5-bookworm (build) -> debian:bookworm-slim (runtime) | NOASSERTION（混合） | Control-plane image built from services/control-plane; Dockerfile uses a Go build stage and a Debian slim runtime stage. Image build-id is not embedded as a label; verify /api/v1/health in the running container. Container base images include OS packages under mixed licenses (e.g. GPL/LGPL for Debian/Alpine userland, PostgreSQL license for Postgres); legal review required. This SBOM does not enumerate image layers. |
 | `renamehub-postgres:16-alpine` | runtime-image | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` | docker.m.daocloud.io/library/postgres:16-alpine | NOASSERTION（混合） | PostgreSQL 16 Alpine image shipped in the tar; local tag of the upstream postgres:16-alpine image. Container base images include OS packages under mixed licenses (e.g. GPL/LGPL for Debian/Alpine userland, PostgreSQL license for Postgres); legal review required. This SBOM does not enumerate image layers. |
 | `postgres:16-alpine (upstream mirror)` | runtime-base | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` | official postgres:16-alpine | NOASSERTION（混合） | Upstream base for the shipped postgres image; same digest as renamehub-postgres:16-alpine when both are present. Container base images include OS packages under mixed licenses (e.g. GPL/LGPL for Debian/Alpine userland, PostgreSQL license for Postgres); legal review required. This SBOM does not enumerate image layers. |
 | `golang:1.27.5-bookworm (build base)` | build-base | `sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e` | Debian bookworm + Go 1.27.5 | NOASSERTION（混合） | Build-stage base only; not included in the shipped tar (only its build output is). Container base images include OS packages under mixed licenses (e.g. GPL/LGPL for Debian/Alpine userland, PostgreSQL license for Postgres); legal review required. This SBOM does not enumerate image layers. |
@@ -280,4 +280,4 @@
 
 ---
 
-_本文件由 `scripts/release-sbom.ps1` 于 2026-12-30T21:56:21+08:00 自动生成；基于本地文件与元数据，不构成法律意见。_
+_本文件由 `scripts/release-sbom.ps1` 于 2026-12-31T12:08:55+08:00 自动生成；基于本地文件与元数据，不构成法律意见。_

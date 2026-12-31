@@ -1,10 +1,10 @@
 {
     "bomFormat":  "CycloneDX",
     "specVersion":  "1.5",
-    "serialNumber":  "urn:uuid:4f9eca4a-d0ed-464e-81fc-2d5c6668e313",
+    "serialNumber":  "urn:uuid:8b6d4057-8b85-433f-bbeb-5f5c04241a81",
     "version":  1,
     "metadata":  {
-                     "timestamp":  "2026-12-30T21:56:21+08:00",
+                     "timestamp":  "2026-12-31T12:08:55+08:00",
                      "tools":  {
                                    "components":  [
                                                       {
@@ -64,7 +64,7 @@
                                                           },
                                                           {
                                                               "name":  "renamehub:git_commit",
-                                                              "value":  "e8659516e293332a26ab6aed4f952b297ad619cb"
+                                                              "value":  "0871acba5df5fc4e1a5f265dafabdb53e633d4f7"
                                                           },
                                                           {
                                                               "name":  "renamehub:git_dirty",
@@ -72,7 +72,7 @@
                                                           },
                                                           {
                                                               "name":  "renamehub:generated_at",
-                                                              "value":  "2026-12-30T21:56:21+08:00"
+                                                              "value":  "2026-12-31T12:08:55+08:00"
                                                           },
                                                           {
                                                               "name":  "renamehub:legal_review",
@@ -87,11 +87,11 @@
                                         },
                                         {
                                             "name":  "renamehub:generated_at",
-                                            "value":  "2026-12-30T21:56:21+08:00"
+                                            "value":  "2026-12-31T12:08:55+08:00"
                                         },
                                         {
                                             "name":  "renamehub:git_commit",
-                                            "value":  "e8659516e293332a26ab6aed4f952b297ad619cb"
+                                            "value":  "0871acba5df5fc4e1a5f265dafabdb53e633d4f7"
                                         },
                                         {
                                             "name":  "renamehub:git_dirty",
@@ -132,7 +132,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "13e286a7449d83c445acb72d282eda7bb9ac89156417a45060bf4dd25b65a4f7"
+                                              "content":  "2cf278d36222eda14af81d5b639adb3423f511a8893a267351e5b8ad6181c67f"
                                           }
                                       ],
                            "properties":  [
@@ -162,11 +162,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:cmake_git_commit",
-                                                  "value":  "e865951"
+                                                  "value":  "0871acb"
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T21:39:24+08:00"
+                                                  "value":  "2026-12-31T11:37:36+08:00"
                                               }
                                           ]
                        },
@@ -186,7 +186,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "771e6d9e3a90b8f49c4e3ab2ae852c69268e04d55d76bbf4bb9b7648b43e6650"
+                                              "content":  "a82093f977c7a67f625b2a2b69f7fc266495e0f800405546f768709eb1bbc05a"
                                           }
                                       ],
                            "properties":  [
@@ -278,7 +278,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "b1ab141fdded4eab8aa95955630c566557729aa98c8cf81e9e8e20798cc7c184"
+                                              "content":  "566c49be6f4256cef42ff26e5ef4b5f7b67a0da62e634d194e6849c0644289c4"
                                           },
                                           {
                                               "alg":  "SHA-256",
@@ -336,7 +336,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "97121f569c4499fd8f36e6315bbcf342be3687c005a847a46069fffc9ae40bf9"
+                                              "content":  "79a6693a6797399f8b60c68aed16937247a2c2fe8b0c99a2a7970aeeac4b587a"
                                           }
                                       ],
                            "properties":  [
@@ -366,7 +366,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_sha256",
-                                                  "value":  "3e6721e51860ef9483f6e352535d32c2a0022b0b020c33d370d530a50978598d"
+                                                  "value":  "4e4dd24cb740c1dfc41e9d4e072705507620443bc8cd456445244a01e1df2847"
                                               },
                                               {
                                                   "name":  "renamehub:tree_file_count",
@@ -378,7 +378,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T21:39:57+08:00"
+                                                  "value":  "2026-12-31T11:38:54+08:00"
                                               }
                                           ]
                        },
@@ -482,7 +482,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_src_sha256",
-                                                  "value":  "b773c9b3d49645d45038feb3f2b8be6985e82b413df2912979589de01a7bf05a"
+                                                  "value":  "c41c2fe800e13d832777bf48cbb139334b84b4f4152a6c966ea37069a48bc1dd"
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_src_file_count",
@@ -494,7 +494,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_include_sha256",
-                                                  "value":  "32bb3a513d24943241f02386ae1a3a0d2ab0bddca80a263768ef571848e48744"
+                                                  "value":  "2b3925b25c208909f516e9ca5df91540d2e3244c373565e8455f0d85bcbfacb2"
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_include_file_count",
@@ -506,11 +506,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_tests_sha256",
-                                                  "value":  "07f8bf47a13f33d5568ee1a469203420b467d390269881780b5ba2b195871f8c"
+                                                  "value":  "60e7eeb4b5b45370978786125cd576e52f578ff359b5ffe4da52d09d83632e36"
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_tests_file_count",
-                                                  "value":  "10"
+                                                  "value":  "13"
                                               },
                                               {
                                                   "name":  "renamehub:tree_engine_shell_path",
@@ -530,11 +530,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_control_plane_sha256",
-                                                  "value":  "932c099536d84a1052e8c8df1cbf59cb8fbfbd2c3a8d94678ea87a6f1a59b723"
+                                                  "value":  "26448174d49d46c302e25e6d59c4cd880c63c04780f0ca1059fbad6b6adcf40f"
                                               },
                                               {
                                                   "name":  "renamehub:tree_control_plane_file_count",
-                                                  "value":  "84"
+                                                  "value":  "101"
                                               },
                                               {
                                                   "name":  "renamehub:tree_web_spa_src_path",
@@ -542,7 +542,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_web_spa_src_sha256",
-                                                  "value":  "250aa2eacaca22f0f4a0b4193cefd5ee2a7fb0769fd40f10a91e27aba9720b03"
+                                                  "value":  "ec88eaa412ba3868bfdbb47c97af47a16efd62ffbe6114394a6ad44f7d7d4958"
                                               },
                                               {
                                                   "name":  "renamehub:tree_web_spa_src_file_count",
@@ -554,11 +554,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_web_ui_scripts_sha256",
-                                                  "value":  "075e1a2b515d442aa337c896ebeefd524b66bafbbf944d3d9580962c5130a3a7"
+                                                  "value":  "15a34eec63eda71a74eb3057b5943f980d59c482408ca01100d553c853fbe5ad"
                                               },
                                               {
                                                   "name":  "renamehub:tree_web_ui_scripts_file_count",
-                                                  "value":  "23"
+                                                  "value":  "25"
                                               },
                                               {
                                                   "name":  "renamehub:tree_desktop_src_path",
@@ -566,11 +566,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_desktop_src_sha256",
-                                                  "value":  "a6edb2caff1b19f89c16e13b6e1793cad729da61ce287f26a54d5a27d7854828"
+                                                  "value":  "91cda326138727f4a2c34fb24b19298bd6eab226edf7d170977d70a62b7798ef"
                                               },
                                               {
                                                   "name":  "renamehub:tree_desktop_src_file_count",
-                                                  "value":  "3"
+                                                  "value":  "4"
                                               },
                                               {
                                                   "name":  "renamehub:tree_desktop_scripts_path",
@@ -578,11 +578,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_desktop_scripts_sha256",
-                                                  "value":  "a7f955dacf43ed5ab199cfc0b950a9b590f996112f986083800c435c533e4a97"
+                                                  "value":  "516ef7e9c2f169877df8ff6ae8b877e2e6182ea4e0e44e048a65ecb4fcbb287e"
                                               },
                                               {
                                                   "name":  "renamehub:tree_desktop_scripts_file_count",
-                                                  "value":  "5"
+                                                  "value":  "6"
                                               },
                                               {
                                                   "name":  "renamehub:tree_scripts_path",
@@ -590,11 +590,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:tree_scripts_sha256",
-                                                  "value":  "6cf50df8d9b7af92e48e9b779c3707bbb853a534f27ae7127d46639280b62310"
+                                                  "value":  "fba37f7b6fe043504857991f8c2d716b881e367a36ff3b23f7f318e64423fd22"
                                               },
                                               {
                                                   "name":  "renamehub:tree_scripts_file_count",
-                                                  "value":  "28"
+                                                  "value":  "32"
                                               },
                                               {
                                                   "name":  "renamehub:tree_packaging_path",
@@ -633,7 +633,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "42d0b548120022cf1b2b79d9418afa4ceaaf8af1da4ad78ddd9d3d911e3397e4"
+                                              "content":  "cec7adf2086eaf04e6a7e2ce6c49aceeacf44ee05625e2b866c4ffac4a74e187"
                                           }
                                       ],
                            "properties":  [
@@ -663,7 +663,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T21:45:42+08:00"
+                                                  "value":  "2026-12-31T11:44:35+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -686,7 +686,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "18c33cf650184949608fe60fa8546edf0ce9dd792212189b8bac83becf27c1e7"
+                                              "content":  "23a488b39396f1e8b6a0dd442b2ea3f59f8c48b484d9b774ca63f6a1ca5366c0"
                                           }
                                       ],
                            "properties":  [
@@ -716,7 +716,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T21:50:26+08:00"
+                                                  "value":  "2026-12-31T11:49:35+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -739,7 +739,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "ddac8fcf6a8ab65253312b887238638cdd1355fd5ced63fd9f6386434db6a6ee"
+                                              "content":  "83fdaec2d7fdd8ac7dbe6a5af49618e6d5efc5a9073e1a7be9fab6a18afba658"
                                           }
                                       ],
                            "properties":  [
@@ -769,7 +769,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T21:53:20+08:00"
+                                                  "value":  "2026-12-31T11:54:00+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -792,7 +792,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "8d2f7104d2e653b438c23ad90c7a41d4870724faa91815db6821f5529d8868b6"
+                                              "content":  "47d035d7a8287dff141f7f4d7d99c45a3b292cbfaa4a3c62fc90b318b2ec9d48"
                                           }
                                       ],
                            "properties":  [
@@ -822,7 +822,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:built_at",
-                                                  "value":  "2026-12-30T21:53:47+08:00"
+                                                  "value":  "2026-12-31T11:54:38+08:00"
                                               },
                                               {
                                                   "name":  "renamehub:signing_status",
@@ -846,7 +846,7 @@
                            "hashes":  [
                                           {
                                               "alg":  "SHA-256",
-                                              "content":  "b2871f129d919200af1ad5fa0fcdacaa4098322dc677ae51c3e2425a3c891e32"
+                                              "content":  "171d3585627364bd49413f40da206c235991b2c04a0fbb092342c532639b991a"
                                           }
                                       ],
                            "properties":  [
@@ -880,27 +880,27 @@
                                               },
                                               {
                                                   "name":  "renamehub:tar_sha256",
-                                                  "value":  "b2871f129d919200af1ad5fa0fcdacaa4098322dc677ae51c3e2425a3c891e32"
+                                                  "value":  "171d3585627364bd49413f40da206c235991b2c04a0fbb092342c532639b991a"
                                               },
                                               {
                                                   "name":  "renamehub:compose_sha256",
-                                                  "value":  "23c84ef1895a8df259f60e8190121df8cb862d899ae1c11435dddbc6e26ce2a0"
+                                                  "value":  "e2746bf6e2b4cb8f2e27f134458ea7e8f9ec10875741703630a5428c34e8623b"
                                               },
                                               {
                                                   "name":  "renamehub:compose_size",
-                                                  "value":  "1116"
+                                                  "value":  "3082"
                                               },
                                               {
                                                   "name":  "renamehub:deploy_notes_sha256",
-                                                  "value":  "b68d2699c653aa1f9dfec1cdb6c9ec1334ddef46ec29aeeb37903a22dda3857d"
+                                                  "value":  "0de3619878b34802fe42141ab5a3f733ae70c7c7478444bc53251e78b1011fda"
                                               },
                                               {
                                                   "name":  "renamehub:deploy_notes_size",
-                                                  "value":  "2285"
+                                                  "value":  "2879"
                                               },
                                               {
                                                   "name":  "renamehub:sums_sha256",
-                                                  "value":  "b8c0ab713622b5ef60ec8363bb92a8c8f6aede51139ae4fc89292d45af41f68c"
+                                                  "value":  "9e7f3024c3804505046b5100c68de05c0263052dc23681f6dfe1495a29b7e557"
                                               },
                                               {
                                                   "name":  "renamehub:contains_deployment_secrets",
@@ -7811,7 +7811,7 @@
                            "bom-ref":  "container:renamehub-control-plane@0.1.0",
                            "type":  "container",
                            "name":  "renamehub-control-plane:0.1.0",
-                           "version":  "sha256:23a4d5097f1a7e5680ad6ba2eeb505989434cbf9cf801285591d653611f03b33",
+                           "version":  "sha256:9b211cc9f420599777cebc6d4fc0498ce9ec43c62f1c467bca51a91f16ed5341",
                            "description":  "Docker image: renamehub-control-plane:0.1.0",
                            "licenses":  [
                                             {
@@ -7851,11 +7851,11 @@
                                               },
                                               {
                                                   "name":  "renamehub:image_id",
-                                                  "value":  "sha256:23a4d5097f1a7e5680ad6ba2eeb505989434cbf9cf801285591d653611f03b33"
+                                                  "value":  "sha256:9b211cc9f420599777cebc6d4fc0498ce9ec43c62f1c467bca51a91f16ed5341"
                                               },
                                               {
                                                   "name":  "renamehub:repo_digests",
-                                                  "value":  "renamehub-control-plane@sha256:23a4d5097f1a7e5680ad6ba2eeb505989434cbf9cf801285591d653611f03b33"
+                                                  "value":  "renamehub-control-plane@sha256:9b211cc9f420599777cebc6d4fc0498ce9ec43c62f1c467bca51a91f16ed5341"
                                               },
                                               {
                                                   "name":  "renamehub:base",
@@ -7867,7 +7867,7 @@
                                               },
                                               {
                                                   "name":  "renamehub:created",
-                                                  "value":  "2026-12-30T06:17:52.20598234Z"
+                                                  "value":  "2026-12-31T03:59:44.949966059Z"
                                               },
                                               {
                                                   "name":  "renamehub:arch",
