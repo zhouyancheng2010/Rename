@@ -1310,7 +1310,7 @@ if ($cmakeCommit -and $git.commit_short -and ($cmakeCommit -ne $git.commit_short
 }
 if ($artifactCommit -and $git.commit_short -and ($artifactCommit -ne $git.commit_short)) {
   $afterText = if ($commitsAfterBinary.Count -gt 0) { ($commitsAfterBinary -join ' | ') } else { 'none' }
-  $warnings.Add("Binary/build provenance: packages were built at binary commit " + $binaryCommit + " while HEAD is " + $git.commit_short + ". Commits after the binary: " + $afterText + ". The MSI (built 18:26) already included the AllowSameVersionUpgrades wxs change that was committed later as 842e0c0; the workspace also contains uncommitted round-2 work. Rebuild all artifacts from the final clean commit before candidate freeze.")
+  $warnings.Add("Binary/build provenance: packages were built at binary commit " + $binaryCommit + " while HEAD is " + $git.commit_short + ". Commits after the binary: " + $afterText + ". Rebuild all artifacts from the final clean commit before candidate freeze.")
 }
 if ($tests.test_runs_predate_head -eq $true) { $warnings.Add("Archived test run predates the current HEAD commit; rerun tests after final commit.") }
 if ($tests.install_logs_predate_head -eq $true) { $warnings.Add("Install-verification logs predate the current HEAD commit; rerun install verification after final commit.") }
