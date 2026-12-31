@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   Generate artifacts/release/release-manifest.json and its SHA256 for RenameHub.
