@@ -1341,7 +1341,7 @@ $provenance = [ordered]@{
   packages_predate_head = $packagesPredateHead
   tests_predate_head = $tests.test_runs_predate_head
   install_logs_predate_head = $tests.install_logs_predate_head
-  note = "如实记录本地产物与当前 HEAD 的时间/提交关系：Windows 包于 18:11-18:27 在二进制提交 2b278be 上构建（MSI 18:26 已含当时工作区的 AllowSameVersionUpgrades 修复，该修复于 18:40 提交为 842e0c0；HEAD 另含文档提交 936756d）；二进制提交之后没有业务代码变更进入 HEAD，但工作区 dirty（第 2 轮并行开发）。候选冻结前必须从最终干净提交一次性重建全部产物并重跑测试/安装验证。"
+  note = ("如实记录本地产物与当前 HEAD 的时间/提交关系：当前包体由二进制提交 " + $binaryCommit + " 构建，HEAD 为 " + $git.commit_short + "；二进制提交之后进入 HEAD 的提交数 " + @($commitsAfterBinary).Count + "（若仅为文档/脚本/SBOM 变更则业务二进制等价，但候选冻结前仍必须从最终干净提交一次性重建全部产物并重跑测试/安装验证）。")
 }
 
 $signing['readiness'] = [ordered]@{
