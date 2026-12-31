@@ -2,6 +2,7 @@
 
 > 工作名 **RenameHub**（正式品牌待定）。  
 > AcceptanceHub 项目：`RENAME`（外部开发角色：`dev`）。
+> 源码仓库：<https://github.com/zhouyancheng2010/Rename>（MIT License）；发布包：<https://github.com/zhouyancheng2010/Rename/releases/tag/v0.1.0>。
 
 ## 当前状态
 
@@ -23,6 +24,7 @@
 - 远程/集团 Web：中央 Go 服务处理容器挂载目录，或通过已授权 Agent 处理端点目录；跨机器 Web 不能直接读取另一台电脑的本地磁盘。
 - 资源管理器右键：经典 Windows 菜单默认注册；Windows 11 一级菜单的稀疏 MSIX 方案已实现并经测试，安装器默认不自动启用（需受信任签名证书）。
 - 操作系统：Windows 10 22H2 x64 与 Windows 11 x64 纳入 V1.0（Win10 22H2 需 ESU/风险确认）；Windows 7/8/8.1/XP 不支持，不另立传统客户端。
+- 许可证：项目代码采用 **MIT License**（仓库根 `LICENSE`）；第三方依赖许可证见 `THIRD_PARTY_LICENSES.md`（仍需法务复核）。
 - 性能：支持 500GB 以上大型目录，界面不冻结；500GB 是容量，扫描/预览瓶颈还取决于文件数量、目录深度和介质类型。
 - 安全默认：预览与执行使用同一 C++ 规则引擎；默认不覆盖、不删除；批量操作不承诺整批原子回滚，提供逐项日志与事务日志。
 
